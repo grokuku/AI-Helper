@@ -222,7 +222,14 @@ var GALLERY_VIDEO_PREVIEW_DELAY = 100;
 var galleryVideoPreviewEls = new Set();
 
 // Valeurs de tri exposées par le backend (GET /api/media?sort=).
-var GALLERY_SORTS = ['created_at_desc', 'created_at_asc', 'name_asc', 'size_desc'];
+// Union FERMÉE des 6 tris de ``backend/routes/media.py::_SORT_SQL`` : c'est
+// aussi la liste qui valide l'état persisté (localStorage), donc une valeur
+// ajoutée ici DOIT exister dans le <select> de index.html et dans le backend.
+var GALLERY_SORTS = [
+  'created_at_desc', 'created_at_asc',
+  'name_asc', 'name_desc',
+  'size_desc', 'size_asc',
+];
 
 // Longueur maximale d'un tag (miroir de TAG_MAX_LEN côté backend).
 var GALLERY_TAG_MAX_LEN = 50;
@@ -2308,6 +2315,16 @@ function galleryNormalizeScroll(v) {
 }
 
 /**
+ * Normalise une valeur de tri : un tri inconnu/obsolète retombe sur le défaut.
+ * PUR (testable sans DOM).
+ * @param {*} v
+ * @returns {string}
+ */
+function galleryNormalizeSort(v) {
+  return (typeof v === 'string' && GALLERY_SORTS.indexOf(v) !== -1) ? v : 'created_at_desc';
+}
+
+/**
  * Normalise l'état persisté lu : toute valeur invalide/obsolète est ramenée à
  * son DÉFAUT (aucun throw). PUR — exporté pour les tests.
  * @param {*} raw objet JSON (potentiellement corrompu)
@@ -2315,7 +2332,7 @@ function galleryNormalizeScroll(v) {
 function galleryNormalizePersistedState(raw) {
   var d = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
   var kind = (typeof d.kind === 'string' && GALLERY_KINDS.indexOf(d.kind) !== -1) ? d.kind : '';
-  var sort = (typeof d.sort === 'string' && GALLERY_SORTS.indexOf(d.sort) !== -1) ? d.sort : 'created_at_desc';
+  var sort = galleryNormalizeSort(d.sort);
   return {
     view: (d.view === 'trash') ? 'trash' : 'normal',
     sort: sort,
@@ -2415,8 +2432,8 @@ function galleryReadFilterInputs() {
   var q = galleryInputValue('gallery-search');
   var from = galleryInputValue('gallery-filter-from');
   var to = galleryInputValue('gallery-filter-to');
-  var sort = galleryInputValue('gallery-filter-sort');
-  galleryState.sort = sort || 'created_at_desc';
+  var sort = galleryNormalizeSort(galleryInputValue('gallery-filter-sort'));
+  galleryState.sort = sort;
 
   var filters = {};
   if (kind) filters.kind = kind;
@@ -4109,6 +4126,7 @@ window.AppGallery = {
   // restauration — exposés pour les tests headless.
   readPersistedState: galleryReadPersistedState,
   normalizePersistedState: galleryNormalizePersistedState,
+  normalizeSort: galleryNormalizeSort,
   persistState: galleryPersistState,
   restoreState: galleryRestoreState,
   // MINIATURES ANIMÉES des vidéos : arrêt global (onglet masqué) + compte.
