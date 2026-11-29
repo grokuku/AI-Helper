@@ -1070,6 +1070,35 @@
             Réinitialiser
           </button>
         </div>
+        <!-- EXPORT : format de fichier + qualité. Rangée PLEINE LARGEUR (comme
+             les filtres) : le choix s'applique à TOUS les téléchargements de la
+             galerie — action rapide d'une cellule, panneau d'infos, visionneuse
+             ET export groupé. « Original » (défaut) ne change rien : aucun
+             paramètre n'est envoyé, le fichier est servi tel quel. Les formats
+             listés sont EXACTEMENT ceux du backend (parité verrouillée par
+             frontend/js/test_gallery_export.mjs). -->
+        <div class="px-4 py-2 shrink-0 flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-slate-700 text-xs"
+             id="gallery-export-bar">
+          <label for="gallery-export-format" class="text-slate-500 dark:text-slate-400">Export</label>
+          <select id="gallery-export-format" class="gallery-filter-select"
+                  aria-label="Format de fichier à l'export"
+                  title="Format de fichier utilisé pour les téléchargements de la galerie">
+            <option value="">Original (sans conversion)</option>
+            <option value="png">PNG</option>
+            <option value="jpg">JPG</option>
+            <option value="webp">WEBP</option>
+            <option value="tiff">TIFF</option>
+          </select>
+          <div id="gallery-export-quality-group" class="hidden items-center gap-2">
+            <label for="gallery-export-quality" class="text-slate-500 dark:text-slate-400">Qualité</label>
+            <input type="range" id="gallery-export-quality" min="10" max="100" step="5" value="90"
+                   class="w-40 h-1 accent-indigo-500" aria-label="Qualité de compression (JPEG / WEBP uniquement)">
+            <span id="gallery-export-quality-value" class="text-xs text-slate-500 dark:text-slate-400"
+                  style="min-width:2rem">90</span>
+          </div>
+          <span id="gallery-export-hint" class="text-[10px] text-slate-400 dark:text-slate-500 flex-1"
+                role="status" aria-live="polite">Fichiers téléchargés tels quels (aucune conversion).</span>
+        </div>
         <!-- Corps : grille virtualisée (gauche) + colonne droite (infos + actions) -->
         <div class="flex-1 flex overflow-hidden min-h-0">
           <!-- ZONE GALERIE : `min-w-0` = elle PEUT rétrécir sous sa taille de

@@ -9,6 +9,8 @@ Flow (calqué sur ``routes/files.py``) :
   2. POST /api/media/chunk         → append un chunk au fichier temporaire
   3. POST /api/media/complete      → range le fichier sous media/<user>/… + métadonnées
   4. GET  /api/media/<id>/download → sert le média (propriétaire ou admin)
+  4bis. GET /api/media/<id>/export   → sert une IMAGE reconvertie à la volée
+                                      (PNG/JPG/WEBP/TIFF + ?quality=), sans cache
   5. GET  /api/media/<id>/thumbnail → vignette (cache LOCAL persistant + navigateur)
   6. GET  /api/media/<id>/metadata → dimensions/durée/codec + prompt/workflow
   7. GET  /api/media               → liste paginée + filtres/tri (galerie)
@@ -82,6 +84,47 @@ THUMB_ERROR_CACHE_CONTROL = "no-store, max-age=0"
 FFPROBE_TIMEOUT = 30
 FFMPEG_TIMEOUT = 60
 
+# ── Export : conversion À LA VOLÉE (format de fichier choisi dans l'UI) ──
+# Liste FERMÉE des formats de SORTIE servis par GET /api/media/<id>/export.
+# C'est la SOURCE DE VÉRITÉ du vocabulaire d'export : le front
+# (``frontend/js/app-gallery.js`` `GALLERY_EXPORT_FORMATS` + les <option> de
+# ``index.html``) est ÉPINGLÉ dessus par ``frontend/js/test_gallery_export.mjs``
+# (parité vérifiée DANS LES DEUX SENS) — ajouter un format ici sans l'exposer
+# dans l'UI, ou l'inverse, fait échouer la suite. C'est exactement la dérive
+# qui avait produit le bug WAV/MP3 du pack ComfyUI (option d'UI que le backend
+# refusait).
+# Formats retenus : ceux que Pillow sait ÉCRIRE sans dépendance supplémentaire
+# (disponibilité du codec re-vérifiée à CHAQUE requête via ``PIL.features`` :
+# un build sans libwebp rend un 503 explicite, jamais un fichier corrompu).
+#
+# ``tiff`` (PHASE F — alignement avec le pack ComfyUI, qui exportait déjà TIFF) :
+# même UNION de formats image que le pack, épinglée inter-dépôts par
+# ``backend/tests/test_export_format_parity_cross_host.py``. TIFF est SANS PERTE
+# ici (compression LZW, cf. ``_export_image_file``) : il n'entre donc PAS dans
+# ``EXPORT_QUALITY_FORMATS`` et ``?quality=`` y est IGNORÉ comme pour PNG.
+EXPORT_IMAGE_FORMATS = ("png", "jpg", "webp", "tiff")
+# Formats acceptant ``?quality=`` : JPEG et WEBP sont AVEC perte, PNG et TIFF
+# sont sans perte (la qualité y est sans objet → paramètre IGNORÉ, pas d'erreur).
+EXPORT_QUALITY_FORMATS = ("jpg", "webp")
+EXPORT_QUALITY_DEFAULT = 90
+EXPORT_QUALITY_MIN = 1
+EXPORT_QUALITY_MAX = 100
+# Codec Pillow associé à chaque format (nom de ``PIL.features`` ; PNG ne dépend
+# d'aucun codec optionnel). Sert à la vérification DYNAMIQUE de
+# ``_export_codec_available`` : nommer le codec évite d'inventer un nom de
+# feature (``features.check("tiff")`` n'existe pas — c'est ``libtiff``).
+_EXPORT_CODEC_FEATURE = {"jpg": "jpg", "webp": "webp", "tiff": "libtiff"}
+# Niveau de compression PNG (0-9) : 6 = bon compromis temps/taille.
+EXPORT_PNG_COMPRESS_LEVEL = 6
+# Compression TIFF : LZW (sans perte, décodée nativement par Pillow, Photoshop et
+# les visionneuses système — même choix que le pack ComfyUI).
+EXPORT_TIFF_COMPRESSION = "tiff_lzw"
+# Extension produite par format (= nom de fichier téléchargé, cf. route).
+_EXPORT_EXT = {"png": ".png", "jpg": ".jpg", "webp": ".webp", "tiff": ".tiff"}
+# Une réponse d'export n'est JAMAIS mise en cache : elle résulte d'un
+# transcodage à la volée (aucune vignette ni dérivé persisté à réutiliser).
+EXPORT_CACHE_CONTROL = "no-store, max-age=0"
+
 # Types de médias acceptés et extensions autorisées par type.
 MEDIA_KINDS = ("image", "video", "audio")
 
@@ -114,6 +157,7 @@ _MIME_BY_EXT = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
+    ".tiff": "image/tiff",
     ".gif": "image/gif",
     ".mp4": "video/mp4",
     ".webm": "video/webm",
@@ -1214,6 +1258,167 @@ def _metadata_json(row):
         "tags": tags,
         "tags_detail": tags_detail,
     }
+
+
+# ── Export : conversion À LA VOLÉE (format de fichier de l'UI) ────────
+#
+# Compromis assumé : la conversion part de L'ORIGINAL, jamais du cache de
+# vignettes. Le cache de vignettes plafonne à 512 px et ne contient qu'un JPEG
+# ré-encodé à quality=82 : l'utiliser pour un export DÉGRADERAIT le fichier
+# livré. Aucun nouveau cache n'est créé (un cache d'exports devrait être indexé
+# par (id, format, quality), avec éviction et croissance disque non bornée pour
+# un bénéfice nul : l'export est une action EXPLICITE et RARE, une par fichier).
+# Coût par export : 1 lecture du storage + 1 transcodage Pillow, puis
+# suppression du fichier temporaire (aucun dérivé ne survit à la requête).
+
+
+def _export_error(message, code, status=400):
+    """Réponse d'erreur d'export (JSON + ``code`` stable + aucun cache).
+
+    Même forme que les erreurs de vignette (``/thumbnail``) : un ``code``
+    machine-lisible pour le diagnostic, un ``error`` en français pour l'UI, et
+    ``Cache-Control: no-store`` pour qu'aucun cache (navigateur ou
+    intermédiaire) ne fige un refus ni un échec transitoire.
+    """
+    resp = jsonify({"error": message, "code": code})
+    resp.status_code = status
+    resp.headers["Cache-Control"] = EXPORT_CACHE_CONTROL
+    return resp
+
+
+def _export_format_error(raw):
+    """Valide ``?format=`` : ``(format, None)`` ou ``(None, message)``.
+
+    Validation STRICTE (aucun repli silencieux, contrairement au pack ComfyUI
+    qui replie une vidéo sur mp4 et un audio sur wav) : un format absent ou
+    inconnu est un 400 explicite listant les formats acceptés. L'alias
+    ``jpeg`` n'est PAS accepté : une seule graphie par format, pour que la
+    parité UI ↔ backend reste vérifiable mécaniquement.
+    """
+    if raw is None or not str(raw).strip():
+        return None, (
+            "Paramètre 'format' manquant "
+            f"(formats acceptés : {', '.join(EXPORT_IMAGE_FORMATS)})"
+        )
+    fmt = str(raw).strip().lower()
+    if fmt not in EXPORT_IMAGE_FORMATS:
+        return None, (
+            f"Format d'export inconnu : '{fmt}' "
+            f"(formats acceptés : {', '.join(EXPORT_IMAGE_FORMATS)})"
+        )
+    return fmt, None
+
+
+def _export_quality_error(raw, fmt):
+    """Valide ``?quality=`` pour ``fmt`` : ``(qualité, None)`` ou ``(None, msg)``.
+
+    Pour un format SANS PERTE (PNG, TIFF), la qualité est sans objet : le
+    paramètre est IGNORÉ (``(None, None)``) plutôt que refusé — l'UI ne l'envoie
+    pas, et un client qui le passerait ne doit pas casser. Absent → défaut ; non
+    entier ou hors bornes → 400 explicite (jamais de clamp silencieux : une
+    qualité rognée en douce produirait un fichier différent de la demande).
+    """
+    if fmt not in EXPORT_QUALITY_FORMATS:
+        return None, None
+    if raw is None or not str(raw).strip():
+        return EXPORT_QUALITY_DEFAULT, None
+    try:
+        quality = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None, (
+            f"Qualité invalide : '{raw}' n'est pas un entier "
+            f"({EXPORT_QUALITY_MIN}-{EXPORT_QUALITY_MAX})"
+        )
+    if quality < EXPORT_QUALITY_MIN or quality > EXPORT_QUALITY_MAX:
+        return None, (
+            f"Qualité hors bornes : {quality} "
+            f"(attendu {EXPORT_QUALITY_MIN}-{EXPORT_QUALITY_MAX})"
+        )
+    return quality, None
+
+
+def _export_codec_available(fmt):
+    """Le Pillow INSTALLÉ sait-il écrire ``fmt`` ? (dégradation propre)
+
+    Détection DYNAMIQUE (aucun cache), comme ``_pillow_available`` : installer
+    un Pillow compilé avec libwebp prend effet sans redémarrer Flask. PNG est
+    toujours disponible (l'écriture PNG ne dépend pas d'un codec optionnel) ;
+    JPEG, WEBP et TIFF dépendent du build — le nom de la feature est lu dans
+    ``_EXPORT_CODEC_FEATURE`` (TIFF = ``libtiff``, pas ``tiff``).
+    """
+    if not _pillow_available():
+        return False
+    feature = _EXPORT_CODEC_FEATURE.get(fmt)
+    if feature is None:
+        # Format sans codec optionnel (PNG) : rien à vérifier.
+        return True
+    try:
+        from PIL import features
+        return bool(features.check(feature))
+    except Exception:
+        return False
+
+
+def _export_flatten_rgb(im):
+    """Aplatit une image à transparence sur fond BLANC (JPEG n'a pas d'alpha).
+
+    ``Image.convert('RGB')`` jetterait le canal alpha sans composer : les zones
+    transparentes prendraient la couleur résiduelle du pixel (souvent du noir),
+    alors qu'un PNG exporté en JPEG doit rester lisible sur fond clair.
+    """
+    from PIL import Image
+
+    has_alpha = im.mode in ("RGBA", "LA") or (
+        im.mode == "P" and "transparency" in im.info
+    )
+    if has_alpha:
+        rgba = im.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.split()[-1])
+        return background
+    if im.mode != "RGB":
+        return im.convert("RGB")
+    return im
+
+
+def _export_image_file(src_path, out_path, fmt, quality=None):
+    """Convertit ``src_path`` vers ``out_path`` au format ``fmt`` (Pillow).
+
+    Orientation EXIF appliquée (``exif_transpose``) : le fichier livré est
+    DROIT, sinon une photo portrait ressortirait couchée. Les métadonnées
+    (EXIF/ICC/textes) ne sont PAS recopiées : voir la docstring de la route
+    ``media_export`` (le prompt/workflow de la galerie ne vit pas dans le
+    fichier mais en base, et reste servi par ``/metadata``).
+
+    Retourne ``True`` si le fichier a bien été écrit et n'est pas vide.
+    """
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(src_path) as im:
+            im.load()
+            im = ImageOps.exif_transpose(im)
+            if fmt == "jpg":
+                _export_flatten_rgb(im).save(
+                    out_path, "JPEG", quality=quality, optimize=True, progressive=True
+                )
+            elif fmt == "webp":
+                if im.mode not in ("RGB", "RGBA"):
+                    im = im.convert("RGBA" if "A" in im.getbands() else "RGB")
+                im.save(out_path, "WEBP", quality=quality, method=4)
+            elif fmt == "tiff":
+                # TIFF SANS PERTE (LZW, aligné sur le pack ComfyUI) : ``quality``
+                # n'a pas de sens ici et n'est donc pas transmis (même politique
+                # que PNG — le paramètre est IGNORÉ en amont, jamais appliqué).
+                # Aucune conversion de mode : Pillow écrit RGB/RGBA/L/P/LA/CMYK
+                # en TIFF tel quel (vérifié), donc aucun pixel n'est dégradé.
+                im.save(out_path, "TIFF", compression=EXPORT_TIFF_COMPRESSION)
+            else:
+                im.save(out_path, "PNG", compress_level=EXPORT_PNG_COMPRESS_LEVEL)
+        return os.path.isfile(out_path) and os.path.getsize(out_path) > 0
+    except Exception as e:
+        logging.warning("[media] export Pillow échoué (%s, format=%s) : %s", src_path, fmt, e)
+        return False
 
 
 # ── Corbeille (soft delete) : helpers ────────────────────────────────
@@ -2339,6 +2544,153 @@ def media_download(media_id):
         raise
 
     response.call_on_close(_cleanup_local_tmp)
+    return response
+
+
+@app.route('/api/media/<int:media_id>/export', methods=['GET'])
+def media_export(media_id):
+    """Exporte une IMAGE dans le format choisi par l'UI (PNG/JPG/WEBP/TIFF).
+
+    Pourquoi une route SÉPARÉE de ``/download`` : ``/download`` est un contrat
+    DÉJÀ consommé ailleurs (``urlFor`` de la visionneuse, ``<video src>`` de
+    l'aperçu au survol, champ ``url`` de la liste) et sert l'ORIGINAL, octet pour
+    octet, avec support Range/ETag. Y greffer une conversion ferait dépendre ces
+    usages de paramètres optionnels et rendrait un ``?format=`` inoffensif mais
+    piégeux (un ``<video>`` ne peut pas être converti en JPG). Une route dédiée
+    suit la convention du dépôt (une route par préoccupation : ``/download``,
+    ``/thumbnail``, ``/metadata``) et laisse ``/download`` STRICTEMENT inchangé.
+
+    Paramètres :
+      - ``format``  (obligatoire) : ``png`` | ``jpg`` | ``webp`` | ``tiff`` —
+        liste fermée
+        ``EXPORT_IMAGE_FORMATS`` (source de vérité épinglée par le test de
+        parité du front ET par le test inter-hôtes). Absent ou inconnu →
+        **400** explicite.
+      - ``quality`` (optionnel) : 1-100, défaut 90, appliqué à ``jpg``/``webp``
+        (IGNORÉ pour ``png`` et ``tiff``, tous deux sans perte). Non entier ou
+        hors bornes → **400**.
+
+    Types de média : **images uniquement**. Une vidéo ou un audio n'est PAS
+    converti ici, et la demande rend **400** (format incohérent avec le type,
+    même règle que le pack ComfyUI) : ce dépôt n'a AUCUNE enveloppe de
+    transcodage (ffmpeg n'y sert qu'à extraire UNE frame JPEG pour la vignette,
+    ``_ffmpeg_thumbnail``, avec un timeout de 60 s). Transcoder un fichier
+    d'upload (jusqu'à 50 Go) dans un worker Flask SYNCHRONE exposerait le
+    serveur à un déni de service, et le MP3 exigerait un encodeur (lame) dont
+    la présence n'est pas garantie — cf. le bug WAV/MP3 du pack. L'UI télécharge
+    donc les vidéos/audios dans leur format d'origine, sans conversion.
+
+    Compromis coût/qualité : conversion **À LA VOLÉE depuis l'ORIGINAL**, jamais
+    depuis le cache de vignettes (qui plafonne à 512 px et ré-encode en JPEG
+    q=82 : l'utiliser dégraderait l'export). Aucun nouveau cache n'est créé ;
+    le fichier converti vit dans ``TEMP_DIR`` pour la durée de la réponse et est
+    supprimé à la fermeture (``call_on_close``), comme ``/download``.
+
+    MÉTADONNÉES : un export converti NE CONSERVE PAS l'EXIF/ICC ni un quelconque
+    bloc texte (Pillow réécrit l'image, sans copie des métadonnées). Ce n'est
+    pas une perte pour la galerie : le prompt et le workflow ne sont PAS dans le
+    fichier, ils vivent en base (``media_files.prompt_text`` /
+    ``workflow_json``) et restent servis par ``/api/media/<id>/metadata``. Seule
+    l'orientation EXIF est APPLIQUÉE (pixels redressés) pour que l'image livrée
+    soit droite sans dépendre d'une métadonnée.
+
+    Corbeille : un média corbeillé reste exportable par son propriétaire (même
+    règle que ``/download`` et ``/thumbnail``).
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    user_id = _get_current_user_id()
+
+    row = _fetch_media(media_id)
+    err = _media_owner_guard(row, user_id)
+    if err:
+        return err
+
+    fmt, fmt_error = _export_format_error(request.args.get('format'))
+    if fmt_error:
+        return _export_error(fmt_error, 'export_format_invalid')
+
+    # Cohérence format ↔ TYPE : aucune conversion vidéo/audio ici (cf. docstring).
+    if row['kind'] != 'image':
+        return _export_error(
+            f"Le format '{fmt}' ne s'applique pas à un média de type "
+            f"'{row['kind']}' : l'export avec conversion ne concerne que les images "
+            f"(formats acceptés : {', '.join(EXPORT_IMAGE_FORMATS)})",
+            'export_format_incompatible',
+        )
+
+    quality, quality_error = _export_quality_error(request.args.get('quality'), fmt)
+    if quality_error:
+        return _export_error(quality_error, 'export_quality_invalid')
+
+    # Codec réellement présent dans CE build Pillow ? (dégradation propre :
+    # un déploiement sans libwebp rend un 503 explicite, pas un fichier cassé.)
+    if not _export_codec_available(fmt):
+        logging.warning(
+            "[media] export indisponible id=%s format=%s (Pillow=%s)",
+            media_id, fmt, _pillow_available(),
+        )
+        return _export_error(
+            f"Conversion '{fmt}' indisponible sur ce serveur "
+            "(Pillow ou codec absent dans ce déploiement)",
+            'export_unavailable',
+            503,
+        )
+
+    storage = get_storage()
+    token = secrets.token_hex(6)
+    src_tmp = os.path.join(TEMP_DIR, f"exp_src_{media_id}_{token}{row['ext'] or ''}")
+    out_ext = _EXPORT_EXT[fmt]
+    out_tmp = os.path.join(TEMP_DIR, f"exp_out_{media_id}_{token}{out_ext}")
+
+    def _cleanup_export_tmp():
+        for path in (src_tmp, out_tmp):
+            with contextlib.suppress(Exception):
+                os.remove(path)
+
+    if not storage.download(row['final_path'], src_tmp):
+        _cleanup_export_tmp()
+        return _export_error(
+            'Échec du téléchargement depuis le stockage',
+            'source_unavailable',
+            500,
+        )
+
+    try:
+        converted = _export_image_file(src_tmp, out_tmp, fmt, quality)
+    finally:
+        # La source n'est plus utile dès la conversion faite (ou tentée).
+        with contextlib.suppress(OSError):
+            os.remove(src_tmp)
+
+    if not converted:
+        _cleanup_export_tmp()
+        return _export_error(
+            "Conversion de l'image impossible (fichier illisible ou tronqué)",
+            'generation_failed',
+            500,
+        )
+
+    # Nom téléchargé : radical d'origine + extension RÉELLEMENT produite (le
+    # nom ne peut pas mentir sur le contenu).
+    stem = row['filename'] or f"media-{media_id}"
+    download_name = f"{stem}{out_ext}"
+    try:
+        response = send_file(
+            out_tmp,
+            as_attachment=True,
+            download_name=download_name,
+            mimetype=_MIME_BY_EXT.get(out_ext, 'application/octet-stream'),
+            conditional=False,
+            max_age=0,
+        )
+    except Exception:
+        _cleanup_export_tmp()
+        raise
+
+    response.headers['Cache-Control'] = EXPORT_CACHE_CONTROL
+    response.call_on_close(_cleanup_export_tmp)
     return response
 
 

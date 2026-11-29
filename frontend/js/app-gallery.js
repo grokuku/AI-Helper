@@ -234,6 +234,47 @@ var GALLERY_SORTS = [
 // Longueur maximale d'un tag (miroir de TAG_MAX_LEN côté backend).
 var GALLERY_TAG_MAX_LEN = 50;
 
+/* ── Export : FORMAT de fichier + QUALITÉ (galerie web) ─────────────────────
+ *
+ * Liste FERMÉE, miroir EXACT de ``EXPORT_IMAGE_FORMATS`` du backend
+ * (backend/routes/media.py), consommée par `GET /api/media/<id>/export`.
+ * `frontend/js/test_gallery_export.mjs` vérifie la parité DANS LES DEUX SENS :
+ *   (a) cette liste ↔ source Python ;
+ *   (b) les <option> de index.html ↔ cette liste ;
+ *   (c) les libellés ↔ cette liste.
+ * Ajouter un format d'un seul côté fait donc échouer la suite : c'est ce
+ * contrôle qui aurait évité le bug WAV/MP3 du pack ComfyUI (une option d'UI
+ * que le backend refusait).
+ *
+ * PHASE F : `tiff` entre ici en même temps que dans le pack ComfyUI, qui
+ * exportait déjà TIFF. La cohérence INTER-HÔTES (même union d'images des deux
+ * côtés) est épinglée par ``backend/tests/test_export_format_parity_cross_host.py``.
+ *
+ * La valeur `''` (DÉFAUT) signifie ORIGINAL : aucun paramètre `format` n'est
+ * envoyé, le fichier est servi tel quel par `/download` — comportement
+ * historique inchangé, y compris pour les vidéos et les audios (aucune
+ * conversion n'existe côté backend pour ces types).
+ */
+var GALLERY_EXPORT_FORMATS = ['png', 'jpg', 'webp', 'tiff'];
+// Formats acceptant une QUALITÉ (miroir de ``EXPORT_QUALITY_FORMATS``) : PNG et
+// TIFF sont sans perte, la qualité y est sans objet (paramètre JAMAIS envoyé).
+var GALLERY_EXPORT_QUALITY_FORMATS = ['jpg', 'webp'];
+// Libellés affichés (liste fermée locale : aucune valeur serveur en HTML).
+var GALLERY_EXPORT_FORMAT_LABELS = { png: 'PNG', jpg: 'JPG', webp: 'WEBP', tiff: 'TIFF' };
+// Persistance : clés DÉDIÉES (même motif que GALLERY_DISPLAY_KEY /
+// GALLERY_VIEW_MODE_KEY — préférences locales, jamais dans users.settings, dont
+// le POST REMPLACE tout l'objet). L'état de travail (GALLERY_STATE_KEY) n'est
+// pas touché : sa forme reste inchangée.
+var GALLERY_EXPORT_FORMAT_KEY = 'gallery-export-format';
+var GALLERY_EXPORT_QUALITY_KEY = 'gallery-export-quality';
+// Bornes du slider de qualité : SOUS-ENSEMBLE assumé des bornes backend
+// (1-100). En dessous de 10 un JPEG est inutilisable, et le backend REFUSE
+// (400) toute valeur hors de SES bornes : l'UI ne propose donc que du valide.
+var GALLERY_EXPORT_QUALITY_MIN = 10;
+var GALLERY_EXPORT_QUALITY_MAX = 100;
+var GALLERY_EXPORT_QUALITY_STEP = 5;
+var GALLERY_EXPORT_QUALITY_DEFAULT = 90;
+
 /* ── Helpers purs (testables sans DOM) ───────────────────────────────────── */
 
 /**
@@ -555,6 +596,11 @@ var galleryState = {
   lastRequest: null,
   lastDownload: null,
   lastDownloadBatch: [],
+  // EXPORT : format de fichier choisi ('' = original) + qualité (JPEG/WEBP).
+  // Préférences LOCALES persistées à part de l'état de travail (cf. clés
+  // GALLERY_EXPORT_*_KEY) : elles ne relancent AUCUNE requête de liste.
+  exportFormat: '',
+  exportQuality: GALLERY_EXPORT_QUALITY_DEFAULT,
   // Observable de test : dernier changement de tags d'un média (add/remove).
   lastTagsRequest: null,
   // Presets compatibles vision (cache de session) pour l'auto-tag IA.
@@ -1077,6 +1123,9 @@ function galleryInit() {
   galleryBindKeyHandler();
   galleryBindLightboxEvents();
   galleryBindFilterControls();
+  // EXPORT : sélecteur de format + qualité (préférences locales, aucun réseau).
+  galleryBindExportControls();
+  galleryRestoreExportPrefs();
   galleryUpdateViewToggle();
   galleryUpdateActionBar();
   galleryUpdateFoldersButton();
@@ -1434,7 +1483,9 @@ function galleryCellRenderer() {
       el.appendChild(fav);
       var actions = document.createElement('div');
       actions.className = 'gallery-cell-actions';
-      actions.appendChild(makeAction('download', '⤓', "Télécharger l'original"));
+      // Titre HONNÊTE : le fichier livré respecte le format d'export choisi
+      // dans la barre (et non forcément l'original).
+      actions.appendChild(makeAction('download', '⤓', "Télécharger (format d'export de la galerie)"));
       actions.appendChild(makeAction('delete', '🗑', 'Mettre à la corbeille'));
       actions.appendChild(makeAction('restore', '♻', 'Restaurer'));
       actions.appendChild(makeAction('purge', '✖', 'Supprimer définitivement'));
@@ -2105,7 +2156,7 @@ function galleryInjectLightboxControls() {
     if (!ov) continue;
     if (!ov.querySelector('.gallery-lightbox-download')) {
       ov.appendChild(galleryLightboxControlButton(
-        'gallery-lightbox-download', '⤓', "Télécharger l'original", 70,
+        'gallery-lightbox-download', '⤓', "Télécharger (format d'export de la galerie)", 70,
         function () {
           var cur = galleryState.lightboxItem ||
             ((galleryState.lightbox && galleryState.lightbox.current) ? galleryState.lightbox.current() : null);
@@ -3841,20 +3892,231 @@ function galleryBulkPurge(warningText) {
   });
 }
 
-/* ── Téléchargement de l'original ────────────────────────────────────────── */
+/* ── Export : format de fichier + qualité (préférences LOCALES) ──────────── */
 
 /**
- * Télécharge l'original d'UN média via l'ancre `download` (même origine).
+ * Normalise un format d'export : `''` (= original, défaut) ou un format
+ * supporté. PUR (testable sans DOM) : toute valeur inconnue retombe sur
+ * `''`, jamais sur un format que le backend refuserait.
+ * @param {*} fmt valeur brute (localStorage, <select>, paramètre)
+ * @returns {string} '' | 'png' | 'jpg' | 'webp' | 'tiff'
+ */
+function galleryNormalizeExportFormat(fmt) {
+  if (fmt === undefined || fmt === null) return '';
+  var v = String(fmt).trim().toLowerCase();
+  return (GALLERY_EXPORT_FORMATS.indexOf(v) === -1) ? '' : v;
+}
+
+/**
+ * Normalise une qualité d'export (entier borné). PUR.
+ * Valeur absente / non numérique → défaut (90) ; hors bornes → borne.
+ */
+function galleryNormalizeExportQuality(q) {
+  var n = parseInt(q, 10);
+  if (!isFinite(n)) return GALLERY_EXPORT_QUALITY_DEFAULT;
+  return Math.max(GALLERY_EXPORT_QUALITY_MIN, Math.min(GALLERY_EXPORT_QUALITY_MAX, n));
+}
+
+/** Le format accepte-t-il une qualité ? PUR (`jpg`/`webp` seulement : PNG et
+ * TIFF sont sans perte). */
+function galleryExportUsesQuality(fmt) {
+  return GALLERY_EXPORT_QUALITY_FORMATS.indexOf(galleryNormalizeExportFormat(fmt)) !== -1;
+}
+
+/** Libellé affiché d'un format (`''` = original). PUR, liste fermée. */
+function galleryExportFormatLabel(fmt) {
+  var v = galleryNormalizeExportFormat(fmt);
+  return v ? (GALLERY_EXPORT_FORMAT_LABELS[v] || v.toUpperCase()) : 'original';
+}
+
+/**
+ * Le format choisi s'applique-t-il à CE média ? PUR.
+ *
+ * L'export avec conversion concerne les IMAGES uniquement : le backend répond
+ * 400 pour une vidéo/un audio (aucune enveloppe de transcodage dans ce dépôt).
+ * Le front ne demande donc JAMAIS un format image pour un autre type — il
+ * télécharge l'original, comme avant.
+ */
+function galleryExportAppliesTo(item, fmt) {
+  return !!item && item.kind === 'image' && galleryNormalizeExportFormat(fmt) !== '';
+}
+
+/** Format d'export mémorisé (localStorage), replié sur le DÉFAUT (original). */
+function galleryReadExportFormat() {
+  var saved = '';
+  try { saved = localStorage.getItem(GALLERY_EXPORT_FORMAT_KEY) || ''; } catch (e) { saved = ''; }
+  return galleryNormalizeExportFormat(saved);
+}
+
+/** Qualité d'export mémorisée (localStorage), repliée sur le DÉFAUT (90). */
+function galleryReadExportQuality() {
+  var saved = '';
+  try { saved = localStorage.getItem(GALLERY_EXPORT_QUALITY_KEY) || ''; } catch (e) { saved = ''; }
+  return galleryNormalizeExportQuality(saved);
+}
+
+/**
+ * Reflète l'état d'export sur le DOM (sélecteur, groupe « qualité », libellés).
+ * Aucun réseau : changer de format ne relance aucune requête de liste.
+ * Tous les textes écrits ici viennent de LISTES FERMÉES locales (jamais d'une
+ * valeur serveur) et passent par `textContent` — aucun HTML injecté.
+ */
+function galleryRenderExportControls() {
+  var fmt = galleryNormalizeExportFormat(galleryState.exportFormat);
+  var select = galleryById('gallery-export-format');
+  if (select && select.value !== fmt) select.value = fmt;
+
+  var usesQuality = galleryExportUsesQuality(fmt);
+  var group = galleryById('gallery-export-quality-group');
+  if (group) {
+    // Bascule DÉTERMINISTE (jamais les deux classes à la fois) : `hidden` masque,
+    // `flex` révèle — aucune dépendance à l'ordre de génération du CSS.
+    group.classList.toggle('hidden', !usesQuality);
+    group.classList.toggle('flex', usesQuality);
+  }
+
+  var slider = galleryById('gallery-export-quality');
+  if (slider) {
+    slider.min = String(GALLERY_EXPORT_QUALITY_MIN);
+    slider.max = String(GALLERY_EXPORT_QUALITY_MAX);
+    slider.step = String(GALLERY_EXPORT_QUALITY_STEP);
+    if (slider.value !== String(galleryState.exportQuality)) {
+      slider.value = String(galleryState.exportQuality);
+    }
+    slider.disabled = !usesQuality;
+  }
+  var valueEl = galleryById('gallery-export-quality-value');
+  if (valueEl) valueEl.textContent = String(galleryState.exportQuality);
+
+  var hint = galleryById('gallery-export-hint');
+  if (hint) {
+    hint.textContent = !fmt
+      ? 'Fichiers téléchargés tels quels (aucune conversion).'
+      : ('Images reconverties en ' + galleryExportFormatLabel(fmt)
+         + (usesQuality ? ' (qualité ' + galleryState.exportQuality + ')' : '')
+         + ' ; vidéos et audio téléchargés dans leur format d\'origine.');
+  }
+
+  // Le bouton d'export GROUPÉ annonce le format appliqué (une seule source de
+  // vérité : l'état, pas le libellé du <select>).
+  var bulkBtn = galleryById('gallery-action-download');
+  if (bulkBtn) {
+    bulkBtn.textContent = '\u2913 Télécharger' + (fmt ? ' en ' + galleryExportFormatLabel(fmt) : '');
+    bulkBtn.title = fmt
+      ? ('Télécharger la sélection (images converties en ' + galleryExportFormatLabel(fmt)
+         + ', autres types dans leur format d\'origine)')
+      : 'Télécharger les originaux sélectionnés';
+  }
+}
+
+/**
+ * Applique (et PERSISTE) le format d'export choisi.
+ * @param {string} fmt '' (original) ou un format supporté
+ * @returns {string} le format effectivement retenu
+ */
+function gallerySetExportFormat(fmt) {
+  galleryState.exportFormat = galleryNormalizeExportFormat(fmt);
+  try { localStorage.setItem(GALLERY_EXPORT_FORMAT_KEY, galleryState.exportFormat); } catch (e) { /* ignore */ }
+  galleryRenderExportControls();
+  return galleryState.exportFormat;
+}
+
+/**
+ * Applique (et PERSISTE) la qualité d'export (JPEG/WEBP).
+ * @param {number|string} q qualité demandée (bornée à l'intervalle de l'UI)
+ * @returns {number} la qualité effectivement retenue
+ */
+function gallerySetExportQuality(q) {
+  galleryState.exportQuality = galleryNormalizeExportQuality(q);
+  try { localStorage.setItem(GALLERY_EXPORT_QUALITY_KEY, String(galleryState.exportQuality)); } catch (e) { /* ignore */ }
+  galleryRenderExportControls();
+  return galleryState.exportQuality;
+}
+
+/** Restaure les préférences d'export mémorisées (au démarrage de l'onglet). */
+function galleryRestoreExportPrefs() {
+  galleryState.exportFormat = galleryReadExportFormat();
+  galleryState.exportQuality = galleryReadExportQuality();
+  galleryRenderExportControls();
+  return galleryState.exportFormat;
+}
+
+/** Branche le sélecteur de format et le slider de qualité (une seule fois). */
+function galleryBindExportControls() {
+  var select = galleryById('gallery-export-format');
+  if (select && !select.__galleryExportBound) {
+    select.__galleryExportBound = true;
+    select.addEventListener('change', function () { gallerySetExportFormat(select.value); });
+  }
+  var slider = galleryById('gallery-export-quality');
+  if (slider && !slider.__galleryExportBound) {
+    slider.__galleryExportBound = true;
+    slider.addEventListener('input', function () { gallerySetExportQuality(slider.value); });
+  }
+}
+
+/* ── Téléchargement de l'original / de l'export ──────────────────────────── */
+
+/**
+ * URL d'un média pour l'EXPORT dans un format donné (`''` = original).
+ *
+ * PUR (testable sans DOM). Ordre des paramètres STABLE (format puis quality),
+ * comme `galleryMediaUrl` : les tests de non-régression s'appuient dessus.
+ *
+ * Quand le format ne s'applique pas (format `''`, ou média non image), on
+ * renvoie l'URL `/download` historique — vidéos et audios ne sont jamais
+ * convertis (le backend répondrait 400).
+ */
+function galleryExportUrlFor(item, fmt, quality) {
+  if (!item) return null;
+  var base = galleryDownloadUrl(item);
+  fmt = galleryNormalizeExportFormat(fmt);
+  if (!galleryExportAppliesTo(item, fmt)) return base;
+  var url = galleryApiBase() + '/media/' + encodeURIComponent(item.id)
+    + '/export?format=' + fmt;
+  if (galleryExportUsesQuality(fmt)) {
+    url += '&quality=' + galleryNormalizeExportQuality(quality);
+  }
+  return url;
+}
+
+/** URL d'export de CE média avec les préférences courantes de l'onglet. */
+function galleryExportUrl(item) {
+  return galleryExportUrlFor(item, galleryState.exportFormat, galleryState.exportQuality);
+}
+
+/**
+ * Nom de fichier téléchargé, extension RÉELLEMENT produite.
+ *
+ * `clip.png` exporté en JPG devient `clip.jpg` : le nom ne doit pas mentir sur
+ * le contenu (sinon l'OS ouvrirait le fichier avec la mauvaise application).
+ * PUR ; sans conversion, le nom d'origine est rendu tel quel.
+ */
+function galleryExportFilename(item, fmt) {
+  var name = (item && item.filename) ? String(item.filename) : '';
+  fmt = galleryNormalizeExportFormat(fmt);
+  if (!name || !galleryExportAppliesTo(item, fmt)) return name;
+  var dot = name.lastIndexOf('.');
+  var stem = (dot > 0) ? name.slice(0, dot) : name;
+  return stem + '.' + fmt;
+}
+
+/**
+ * Télécharge UN média via l'ancre `download` (même origine).
+ *
+ * Le format choisi s'applique ici (grille, panneau d'infos, visionneuse,
+ * export groupé) : c'est le POINT UNIQUE de passage, donc impossible qu'un des
+ * quatre chemins télécharge encore l'original quand un format est sélectionné.
  * Mémorise l'URL dans `state.lastDownload` (observable de test).
  */
 function galleryDownloadItem(item) {
   if (!item) return null;
-  var url = galleryDownloadUrl(item);
+  var url = galleryExportUrl(item);
   galleryState.lastDownload = url;
   try {
     var a = document.createElement('a');
     a.href = url;
-    a.download = item.filename || '';
+    a.download = galleryExportFilename(item, galleryState.exportFormat) || '';
     a.rel = 'noopener';
     a.style.display = 'none';
     if (document.body) document.body.appendChild(a);
@@ -3869,12 +4131,13 @@ function galleryDownloadItem(item) {
  * backend. On enchaîne les téléchargements (1er immédiat — geste utilisateur,
  * suivants décalés de 400 ms) pour ne pas se faire bloquer. Limite documentée :
  * certains navigateurs exigent un geste par fichier / peuvent en bloquer.
+ * CHAQUE fichier part au format choisi (via `galleryDownloadItem`).
  * Mémorise la séquence dans `state.lastDownloadBatch` (observable de test).
  */
 function galleryDownloadItems(items) {
   items = (items || []).filter(Boolean);
   var urls = [];
-  for (var i = 0; i < items.length; i++) urls.push(galleryDownloadUrl(items[i]));
+  for (var i = 0; i < items.length; i++) urls.push(galleryExportUrl(items[i]));
   galleryState.lastDownloadBatch = urls.slice();
   if (!items.length) return urls;
   galleryDownloadItem(items[0]);
@@ -3891,7 +4154,19 @@ function galleryBulkDownload() {
   var items = gallerySelectedItems();
   if (!items.length) return [];
   var urls = galleryDownloadItems(items);
-  galleryToast(items.length + ' téléchargement' + (items.length > 1 ? 's' : '') + ' lancé' + (items.length > 1 ? 's' : ''), 'info');
+  var fmt = galleryNormalizeExportFormat(galleryState.exportFormat);
+  var converted = 0;
+  for (var i = 0; i < items.length; i++) {
+    if (galleryExportAppliesTo(items[i], fmt)) converted++;
+  }
+  var msg = items.length + ' téléchargement' + (items.length > 1 ? 's' : '') + ' lancé' + (items.length > 1 ? 's' : '');
+  if (converted > 0) {
+    msg += ' en ' + galleryExportFormatLabel(fmt)
+      + (converted < items.length
+        ? ' (' + (items.length - converted) + ' dans leur format d\'origine)'
+        : '');
+  }
+  galleryToast(msg, 'info');
   return urls;
 }
 
@@ -4109,6 +4384,22 @@ window.AppGallery = {
   thumbRetryUrl: galleryThumbRetryUrl,
   downloadUrl: galleryDownloadUrl,
   mediaUrl: galleryMediaUrl,
+  // EXPORT (format de fichier + qualité) : helpers purs + état/persistance.
+  exportUrl: galleryExportUrl,
+  exportUrlFor: galleryExportUrlFor,
+  exportFilename: galleryExportFilename,
+  normalizeExportFormat: galleryNormalizeExportFormat,
+  normalizeExportQuality: galleryNormalizeExportQuality,
+  exportFormatLabel: galleryExportFormatLabel,
+  exportUsesQuality: galleryExportUsesQuality,
+  exportAppliesTo: galleryExportAppliesTo,
+  setExportFormat: gallerySetExportFormat,
+  setExportQuality: gallerySetExportQuality,
+  readExportFormat: galleryReadExportFormat,
+  readExportQuality: galleryReadExportQuality,
+  restoreExportPrefs: galleryRestoreExportPrefs,
+  bindExportControls: galleryBindExportControls,
+  renderExportControls: galleryRenderExportControls,
   infoFields: galleryInfoFields,
   infoBlocks: galleryInfoBlocks,
   previewFields: galleryPreviewFields,
@@ -4221,6 +4512,16 @@ window.AppGallery = {
     PRELOAD_CANCEL_STALE_ROWS: GALLERY_PRELOAD_CANCEL_STALE_ROWS,
     THUMB_CACHE_CAPACITY: GALLERY_THUMB_CACHE_CAPACITY,
     THUMB_CONCURRENCY: GALLERY_THUMB_CONCURRENCY,
+    // EXPORT : listes fermées (miroir du backend) + clés et bornes de qualité.
+    EXPORT_FORMATS: GALLERY_EXPORT_FORMATS.slice(),
+    EXPORT_QUALITY_FORMATS: GALLERY_EXPORT_QUALITY_FORMATS.slice(),
+    EXPORT_FORMAT_LABELS: JSON.parse(JSON.stringify(GALLERY_EXPORT_FORMAT_LABELS)),
+    EXPORT_FORMAT_KEY: GALLERY_EXPORT_FORMAT_KEY,
+    EXPORT_QUALITY_KEY: GALLERY_EXPORT_QUALITY_KEY,
+    EXPORT_QUALITY_MIN: GALLERY_EXPORT_QUALITY_MIN,
+    EXPORT_QUALITY_MAX: GALLERY_EXPORT_QUALITY_MAX,
+    EXPORT_QUALITY_STEP: GALLERY_EXPORT_QUALITY_STEP,
+    EXPORT_QUALITY_DEFAULT: GALLERY_EXPORT_QUALITY_DEFAULT,
   },
   state: galleryState,
 };
