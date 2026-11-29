@@ -764,6 +764,10 @@ def _create_post_migration_tables(conn):
             -- Favori / « à exposer » : UN SEUL drapeau (0/1), pensé pour la
             -- future galerie publique épurée (n'affiche que favorite=1).
             favorite INTEGER NOT NULL DEFAULT 0,
+            -- Révision de vignette : incrémentée à chaque régénération ; entre
+            -- dans l'ETag ET dans l'URL (``?v=``) pour invalider le cache
+            -- navigateur (cf. ``_migrate_media_files``).
+            thumb_rev INTEGER NOT NULL DEFAULT 0,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users(id)
         )
@@ -924,6 +928,14 @@ def _migrate_media_files(conn):
         # Favori / « à exposer » (flag unique) : 0 par défaut → compat arrière
         # (les médias existants deviennent non favoris).
         ("favorite", "INTEGER NOT NULL DEFAULT 0"),
+        # Révision de vignette : incrémentée par
+        # ``POST /api/media/thumbnails/regenerate``. Elle entre dans l'ETag ET
+        # dans l'URL de vignette (``?v=``) — les autres composantes de la clé
+        # (id, taille, final_path) étant FIGÉES, c'est la SEULE façon de faire
+        # changer l'URL et donc d'invalider le cache navigateur « immutable »
+        # d'une vignette régénérée. 0 pour toutes les lignes existantes =
+        # URL/ETag d'origine (aucune régression).
+        ("thumb_rev", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if col not in cols:
             conn.execute(f"ALTER TABLE media_files ADD COLUMN {col} {ddl}")

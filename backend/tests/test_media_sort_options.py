@@ -173,13 +173,18 @@ def test_empty_sort_is_default(client, make_token, media_storage):
 
 
 def test_default_list_contract_unchanged(client, make_token, media_storage):
-    """Sans paramètre : réponse identique à l'historique (clés + ordre id DESC)."""
+    """Sans paramètre : réponse identique à l'historique (clés + ordre id DESC).
+
+    Seule évolution admise : ``total_all`` — clé ADDITIVE (total hors filtres,
+    pour la barre d'état « X sur Y »), qui vaut ``total`` sans filtre.
+    """
     headers = _headers(make_token, "sort-reg")
     _seed(client, headers)
 
     body = client.get("/api/media", headers=headers).get_json()
-    assert set(body.keys()) == {"items", "total", "page", "limit"}
+    assert set(body.keys()) == {"items", "total", "total_all", "page", "limit"}
     assert body["total"] == 3
+    assert body["total_all"] == 3
     assert body["page"] == 1 and body["limit"] == 50
     assert [i["filename"] for i in body["items"]] == ["charlie.png", "Bravo.png", "alpha.png"], (
         "ordre par défaut (id DESC) modifié"

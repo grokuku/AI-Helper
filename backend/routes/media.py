@@ -44,6 +44,7 @@ Contraintes :
 import base64
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import re
@@ -80,6 +81,11 @@ THUMB_MAX_AGE = 31536000
 # resservir l'échec — p.ex. après installation de Pillow, la vignette resterait
 # cassée. `no-store` est la directive la plus stricte (aucune conservation).
 THUMB_ERROR_CACHE_CONTROL = "no-store, max-age=0"
+# Régénération des vignettes (POST /api/media/thumbnails/regenerate) : borne du
+# mode « all » — au-delà, la requête est REFUSÉE (400) au lieu d'effacer un
+# cache massif sur une simple faute de frappe. Le mode ``ids`` reste borné par
+# ``MAX_BULK_IDS`` (comme tous les traitements groupés).
+THUMB_REGEN_ALL_MAX = 1000
 # Bornes temporelles des sous-processus ffmpeg/ffprobe (sécurité DoS).
 FFPROBE_TIMEOUT = 30
 FFMPEG_TIMEOUT = 60
@@ -124,6 +130,24 @@ _EXPORT_EXT = {"png": ".png", "jpg": ".jpg", "webp": ".webp", "tiff": ".tiff"}
 # Une réponse d'export n'est JAMAIS mise en cache : elle résulte d'un
 # transcodage à la volée (aucune vignette ni dérivé persisté à réutiliser).
 EXPORT_CACHE_CONTROL = "no-store, max-age=0"
+# ── Export : MÉTADONNÉES EMBARQUÉES (prompt/workflow dans le fichier) ──
+# Formats qui savent EMBARQUER les métadonnées : **PNG uniquement**, comme
+# ComfyUI. Le PNG accepte des chunks texte (``tEXt``/``iTXt``) que Pillow écrit
+# nativement via ``PngImagePlugin.PngInfo`` ; JPEG/WEBP/TIFF n'ont AUCUN
+# emplacement texte libre équivalent (l'EXIF JPEG ne porte pas de champs
+# multi-lignes arbitraires, WEBP n'expose rien de tel et TIFF demanderait des
+# tags privés). Ces formats sont donc REFUSÉS (400 explicite) plutôt que servis
+# avec une métadonnée silencieusement absente : c'est exactement ce que
+# ``GET /api/media/export/capabilities`` expose pour que l'UI puisse désactiver
+# l'option HONNÊTEMENT (aucun bouton qui mente).
+EXPORT_METADATA_FORMATS = ("png",)
+# Champs texte embarqués, dans l'ordre d'écriture — noms identiques à ceux de
+# ComfyUI (``parameters`` = prompt lisible style A1111, ``prompt`` = JSON du
+# prompt, ``workflow`` = JSON du workflow).
+EXPORT_METADATA_FIELDS = ("parameters", "prompt", "workflow")
+# Paramètre de la route d'export (« inclure les métadonnées ? »), DÉFAUT 0 =
+# comportement historique à l'octet près (aucun chunk texte écrit).
+EXPORT_METADATA_PARAM = "include_metadata"
 
 # Types de médias acceptés et extensions autorisées par type.
 MEDIA_KINDS = ("image", "video", "audio")
@@ -149,6 +173,26 @@ _SAFE_EXT_RE = re.compile(r"^\.[A-Za-z0-9]{1,8}$")
 TAG_MAX_LEN = 50
 # Borne de sécurité du nombre de tags traités par requête (anti-DoS payload).
 MAX_TAGS = 200
+# Sémantique du filtre MULTI-tags (``?tags=a,b&tags_mode=…``) :
+#   - ``any`` (DÉFAUT, comportement historique à l'octet près) : UNION — un
+#     média ressort dès qu'il porte AU MOINS un des tags demandés ;
+#   - ``all`` : INTERSECTION — un média doit porter TOUS les tags demandés
+#     (``GROUP BY media_id HAVING COUNT(DISTINCT tag) = n``).
+# Toute autre valeur → 400 (validation stricte, cohérente avec ``kind`` /
+# ``sort`` / ``status``) : une faute de frappe ne doit pas changer la
+# sémantique en silence.
+TAGS_MODES = ("any", "all")
+# Portées de la recherche ``?q=`` (``?q_scope=…``). ``filename`` est le DÉFAUT
+# et reproduit exactement le comportement historique. Les portées ``prompt`` /
+# ``workflow`` / ``all`` sont OPT-IN EXPLICITE : ``LIKE '%x%'`` sur une colonne
+# TEXT n'a AUCUN index utilisable, chaque ligne de l'utilisateur est donc
+# examinée. Re-mesuré sur 30 000 lignes (base temporaire, médiane de 7 requêtes
+# HTTP, cas 0-résultat) : sans ``q`` 78 ms ; ``filename`` 147 ms ; ``prompt``
+# 154 ms ; ``workflow`` 142 ms ; ``all`` 191 ms — soit ×1,8-2,4 par rapport à la
+# liste sans recherche, et seulement +0 à +44 ms par rapport à ``filename`` (le
+# coût dominant est la lecture des lignes, pas la comparaison de texte). Ce coût
+# est ACCEPTÉ : il n'est payé que si l'appelant écrit la portée, jamais subi.
+Q_SCOPES = ("filename", "prompt", "workflow", "all")
 _TAG_ALLOWED_RE = re.compile(r"^[\w \-.\+#&/()'@]+$", re.UNICODE)
 _TAG_SPACES_RE = re.compile(r"\s+")
 
@@ -750,6 +794,16 @@ def _media_json(row, tag_rows=None):
     ``duration_ms`` (ffprobe ; ``None`` si l'outil est absent) : il alimente le
     visuel « vidéo » de repli (▶ + durée) quand la vignette n'est pas
     produisible, sans requête supplémentaire.
+
+    ``ext`` est exposé tel quel (avec son point initial, ``""`` si absent) : il
+    est la clé du filtre ``?formats=`` et de ``GET /api/media/formats``, sans
+    quoi l'UI devrait recalculer l'extension depuis ``filename``.
+
+    ``thumb`` porte la RÉVISION de vignette de la ligne (``?v=<thumb_rev>``) dès
+    que celle-ci est non nulle : après ``POST /api/media/thumbnails/regenerate``
+    l'URL change, donc le navigateur redemande l'image au lieu de resservir
+    l'ancienne version « immutable » de son cache. À ``thumb_rev = 0`` (jamais
+    régénéré) l'URL est EXACTEMENT celle d'avant (aucun ``?v=``).
     """
     media_id = row["id"]
     if tag_rows is None:
@@ -761,9 +815,11 @@ def _media_json(row, tag_rows=None):
         "path": row["final_path"] or "",
         "filename": filename,
         "subfolder": row["subfolder"] or "",
+        "ext": row["ext"] or "",
         "size": row["size"] or 0,
         "url": f"/api/media/{media_id}/download",
-        "thumb": f"/api/media/{media_id}/thumbnail",
+        "thumb": _thumb_url(row),
+        "thumb_rev": _thumb_rev(row),
         "thumb_available": _kind_can_have_thumbnail(row["kind"]),
         "created_at": row["created_at"] or "",
         "has_prompt": bool(row["has_prompt"]),
@@ -965,19 +1021,61 @@ def _thumbnail_cache_path(row, size):
     )
 
 
-def _thumbnail_etag(row, size):
-    """ETag stable (l'URL est immuable), SANS quotes : version pour invalidation.
+def _thumb_rev(row):
+    """Révision de vignette d'une ligne (``0`` si la colonne est absente).
 
-    L'empreinte couvre ``thumb:v1:<id>:<size>:<final_path>``. Le contenu d'un
-    média est IMMUABLE (uploadé une seule fois, ``final_path`` figé pour un id
-    donné) : la vignette d'un (média, taille) ne peut donc pas changer sans
-    changer d'URL. ``thumb:v1`` est une VERSION DE STRATÉGIE de génération :
-    toute modification de ``_generate_thumbnail`` (outil/format/qualité) doit
-    incrémenter ce préfixe — sinon un ``304`` pourrait resservir une vignette
-    produite par l'ancienne génération.
+    Compteur entier porté par ``media_files.thumb_rev``, incrémenté par
+    ``POST /api/media/thumbnails/regenerate``. Il rend l'invalidation
+    NAVIGATEUR possible : sans lui, l'ETag et l'URL d'une vignette ne dépendent
+    que de ``(id, size, final_path)`` — tous figés — donc une vignette
+    régénérée serait « immutable » un an et le navigateur resservirait
+    l'ancienne image. Tolérant : une ligne sans la colonne (base non migrée,
+    test qui fabrique un dict) vaut ``0``.
+    """
+    try:
+        return int(row["thumb_rev"] or 0)
+    except (IndexError, KeyError, TypeError, ValueError):
+        return 0
+
+
+def _thumb_url(row):
+    """URL de la vignette, suffixée de sa RÉVISION si elle est non nulle.
+
+    ``/api/media/<id>/thumbnail`` tant que ``thumb_rev = 0`` (URL historique,
+    à l'octet près) puis ``/api/media/<id>/thumbnail?v=<rev>`` après une
+    régénération : c'est l'URL qui doit CHANGER pour que le cache navigateur
+    (``immutable``) soit contourné. La route accepte et ignore ``?v=`` — c'est
+    l'ETag (seul identifiant de contenu) qui fait foi.
+    """
+    rev = _thumb_rev(row)
+    base = f"/api/media/{row['id']}/thumbnail"
+    return f"{base}?v={rev}" if rev else base
+
+
+def _thumb_cache_paths(row):
+    """Chemins ABSOLUS LOCAUX des vignettes d'un média, TOUTES tailles.
+
+    Une entrée de cache par valeur de ``THUMB_SIZES`` (128/256/512) : la
+    régénération doit les retirer TOUTES, sinon une taille jamais redemandée
+    resservirait une image périmée depuis le disque local.
+    """
+    return [_thumbnail_cache_path(row, size) for size in THUMB_SIZES]
+
+
+def _thumbnail_etag(row, size):
+    """ETag stable, SANS quotes : version de contenu pour l'invalidation.
+
+    L'empreinte couvre ``thumb:v1:<rev>:<id>:<size>:<final_path>``, où ``rev``
+    est ``media_files.thumb_rev``. ``id``/``size``/``final_path`` sont FIGÉS
+    pour un média donné : sans ``rev``, régénérer une vignette ne changerait
+    NI l'ETag NI l'URL, et un ``304`` (« Not Modified ») resservirait
+    indéfiniment l'ancienne image (``Cache-Control: immutable``). ``rev`` est
+    donc la SEULE composante qui fait bouger l'empreinte. ``thumb:v1`` reste une
+    VERSION DE STRATÉGIE de génération : toute modification de
+    ``_generate_thumbnail`` (outil/format/qualité) doit incrémenter ce préfixe.
     """
     return hashlib.sha1(
-        f"thumb:v1:{row['id']}:{size}:{row['final_path'] or ''}".encode()
+        f"thumb:v1:{_thumb_rev(row)}:{row['id']}:{size}:{row['final_path'] or ''}".encode()
     ).hexdigest()
 
 
@@ -1381,7 +1479,86 @@ def _export_flatten_rgb(im):
     return im
 
 
-def _export_image_file(src_path, out_path, fmt, quality=None):
+def _export_include_metadata(args):
+    """Valide ``?include_metadata=`` : ``(0|1, None)`` ou ``(None, message)``.
+
+    Absent ou vide → ``0`` (comportement HISTORIQUE : aucun chunk texte).
+    ``1``/``true`` → ``1`` ; ``0``/``false`` → ``0``. Toute autre valeur → 400
+    explicite : une option qui change le CONTENU du fichier livré ne doit pas
+    être interprétée en silence (contrairement à ``?quality=``, ignoré sur les
+    formats sans perte, où l'absence d'effet est sans conséquence).
+    """
+    raw = args.get(EXPORT_METADATA_PARAM)
+    if raw is None or not str(raw).strip():
+        return 0, None
+    value = str(raw).strip().lower()
+    if value in ("1", "true"):
+        return 1, None
+    if value in ("0", "false"):
+        return 0, None
+    return None, (
+        f"Paramètre '{EXPORT_METADATA_PARAM}' invalide : '{raw}' "
+        "(attendu 1 ou 0)"
+    )
+
+
+def _export_json_or_text(text):
+    """Sérialise ``text`` en JSON : tel quel si c'en est déjà, sinon en chaîne.
+
+    ``media_files.prompt_text`` contient du TEXTE libre (pas nécessairement du
+    JSON) alors que le chunk ``prompt`` de ComfyUI contient du JSON. On reste
+    honnête : si le contenu est déjà du JSON valide on l'écrit tel quel (aucun
+    ré-encodage, aucun octet inventé), sinon on l'emballe en chaîne JSON — un
+    consommateur peut donc toujours faire ``json.loads`` sur le chunk.
+    """
+    try:
+        json.loads(text)
+        return text
+    except (TypeError, ValueError):
+        return json.dumps(text, ensure_ascii=False)
+
+
+def _export_metadata_chunks(row):
+    """Champs texte à EMBARQUER, lus depuis la BASE (jamais depuis le fichier).
+
+    - ``parameters`` : ``prompt_text`` brut (texte lisible, style A1111) ;
+    - ``prompt`` : même contenu sérialisé en JSON (cf. ``_export_json_or_text``) ;
+    - ``workflow`` : ``workflow_json`` brut (c'est déjà le JSON du workflow).
+
+    Un champ vide en base n'est PAS écrit (aucun chunk vide : l'absence de
+    métadonnée est une information, un chunk vide n'en est pas une).
+    """
+    prompt_text = (row["prompt_text"] or "").strip()
+    workflow_json = (row["workflow_json"] or "").strip()
+    chunks = {}
+    if prompt_text:
+        chunks["parameters"] = prompt_text
+        chunks["prompt"] = _export_json_or_text(prompt_text)
+    if workflow_json:
+        chunks["workflow"] = workflow_json
+    return chunks
+
+
+def _export_png_info(chunks):
+    """Construit le ``PngInfo`` des chunks texte (``tEXt``, ``iTXt`` si UTF-8).
+
+    ``PngInfo.add_text`` de Pillow écrit un ``tEXt`` (latin-1) et bascule
+    AUTOMATIQUEMENT en ``iTXt`` (UTF-8) si la valeur n'est pas encodable en
+    latin-1 — indispensable ici : un prompt accentué ou emoji ferait sinon
+    échouer tout l'export. Dans les deux cas le texte est relisible par Pillow
+    (``Image.open(...).text``) et par les outils ComfyUI.
+    """
+    from PIL import PngImagePlugin
+
+    info = PngImagePlugin.PngInfo()
+    for key in EXPORT_METADATA_FIELDS:
+        value = chunks.get(key)
+        if value:
+            info.add_text(key, value)
+    return info
+
+
+def _export_image_file(src_path, out_path, fmt, quality=None, png_text=None):
     """Convertit ``src_path`` vers ``out_path`` au format ``fmt`` (Pillow).
 
     Orientation EXIF appliquée (``exif_transpose``) : le fichier livré est
@@ -1389,6 +1566,10 @@ def _export_image_file(src_path, out_path, fmt, quality=None):
     (EXIF/ICC/textes) ne sont PAS recopiées : voir la docstring de la route
     ``media_export`` (le prompt/workflow de la galerie ne vit pas dans le
     fichier mais en base, et reste servi par ``/metadata``).
+
+    ``png_text`` (dict ``{champ: texte}``, ``None`` par défaut) : chunks texte à
+    EMBARQUER. Ignoré pour tout format autre que PNG (seul format supporté —
+    l'appelant a déjà refusé les autres en amont).
 
     Retourne ``True`` si le fichier a bien été écrit et n'est pas vide.
     """
@@ -1414,7 +1595,12 @@ def _export_image_file(src_path, out_path, fmt, quality=None):
                 # en TIFF tel quel (vérifié), donc aucun pixel n'est dégradé.
                 im.save(out_path, "TIFF", compression=EXPORT_TIFF_COMPRESSION)
             else:
-                im.save(out_path, "PNG", compress_level=EXPORT_PNG_COMPRESS_LEVEL)
+                save_kwargs = {"compress_level": EXPORT_PNG_COMPRESS_LEVEL}
+                if png_text:
+                    # Chunks tEXt/iTXt écrits DANS le fichier : c'est ce que
+                    # ComfyUI fait ("parameters"/"prompt"/"workflow").
+                    save_kwargs["pnginfo"] = _export_png_info(png_text)
+                im.save(out_path, "PNG", **save_kwargs)
         return os.path.isfile(out_path) and os.path.getsize(out_path) > 0
     except Exception as e:
         logging.warning("[media] export Pillow échoué (%s, format=%s) : %s", src_path, fmt, e)
@@ -2002,24 +2188,150 @@ def _parse_page_limit(args):
         return None
 
 
+def _formats_param_values(args):
+    """Valeurs BRUTES du paramètre ``formats`` (liste), tolérant un dict.
+
+    Même mécanique que ``_tags_param_values`` / ``_subfolder_param_values``.
+    """
+    getlist = getattr(args, "getlist", None)
+    if callable(getlist):
+        return list(getlist("formats"))
+    value = args.get("formats") if hasattr(args, "get") else None
+    return [value] if value else []
+
+
+def _parse_formats_filter(args):
+    """Liste dédupliquée des extensions du filtre MULTI ``formats``.
+
+    Accepte le paramètre RÉPÉTÉ (``?formats=.png&formats=.jpg``) et/ou séparé
+    par des virgules (``?formats=.png,.jpg``). Chaque valeur est normalisée par
+    ``_normalize_ext`` (minuscules, point initial ajouté : ``png`` ≡ ``.png``)
+    puis VALIDÉE par ``_SAFE_EXT_RE`` (``\\.`` + 1 à 8 alphanumériques).
+
+    Choix documenté — une valeur MAL FORMÉE (``?formats=..%2F``) renvoie ``None``
+    donc **400**, comme ``tags`` / ``subfolders`` / ``kind`` : c'est le motif
+    dominant des filtres multi de la liste, et une faute de frappe ne doit pas
+    être ignorée en silence. Une extension VALIDE mais absente de la base n'est
+    pas une erreur : elle donne simplement 0 résultat (on ne peut pas énumérer
+    les extensions existantes à l'avance, et la liste est déjà exposée par
+    ``GET /api/media/formats``). Le vide (``?formats=``) = aucun filtre.
+    """
+    values = _formats_param_values(args)
+    if not values:
+        return []
+    out = []
+    seen = set()
+    for value in values:
+        for raw in str(value).split(","):
+            raw = raw.strip()
+            if raw == "":
+                continue
+            ext = _normalize_ext(raw)
+            if not _SAFE_EXT_RE.match(ext):
+                return None
+            if ext in seen:
+                continue
+            seen.add(ext)
+            out.append(ext)
+    return out
+
+
+def _parse_flag_clause(args, name, column):
+    """Clause WHERE d'un filtre booléen (``?has_workflow=1`` / ``=0``).
+
+    Même contrat que ``_favorite_clause`` (dont c'est la généralisation) :
+    absent/vide → ``""`` (aucun filtre, comportement historique), ``1``/``true``
+    → ``<colonne> = 1``, ``0``/``false`` → ``<colonne> = 0``, toute autre valeur
+    → ``None`` (l'appelant répond 400). ``column`` est une constante du code,
+    jamais une valeur client (aucune injection SQL possible).
+    """
+    raw = (args.get(name) or "").strip().lower()
+    if raw == "":
+        return ""
+    if raw in ("1", "true"):
+        return f"{column} = 1"
+    if raw in ("0", "false"):
+        return f"{column} = 0"
+    return None
+
+
+def _parse_tags_mode(args):
+    """Sémantique du filtre tags : ``any`` (défaut) | ``all`` | ``None``.
+
+    Absent/vide → ``any`` : le comportement HISTORIQUE (OU), non-régression
+    absolue. ``all`` demande la même liste de tags en ET (intersection). Toute
+    autre valeur → ``None`` → 400 : changer la sémantique d'un filtre par une
+    faute de frappe serait invisible pour l'utilisateur.
+    """
+    raw = (args.get("tags_mode") or "").strip().lower()
+    if raw == "":
+        return "any"
+    if raw in TAGS_MODES:
+        return raw
+    return None
+
+
+def _parse_q_scope(args):
+    """Portée de ``?q=`` : ``filename`` (défaut) | ``prompt`` | ``workflow`` | ``all``.
+
+    Absent/vide → ``filename`` : recherche sur le NOM DE FICHIER uniquement,
+    soit EXACTEMENT le comportement et le coût historiques. Les autres portées
+    sont OPT-IN : elles lisent ``prompt_text`` / ``workflow_json`` avec
+    ``LIKE '%x%'``, qu'aucun index ne peut servir (chaque ligne de
+    l'utilisateur est examinée). Mesuré sur 30 000 lignes en HTTP (médiane de
+    7, cas 0-résultat) : 147 ms en ``filename``, 154 ms en ``prompt``, 142 ms
+    en ``workflow``, 191 ms en ``all``, contre 78 ms sans ``q`` — coût ACCEPTÉ,
+    et payé UNIQUEMENT si l'appelant l'écrit. Toute valeur inconnue → ``None``
+    → 400 (jamais acceptée en silence : ce serait une recherche muette sur le
+    prompt alors que le client croit l'avoir demandée).
+    """
+    raw = (args.get("q_scope") or "").strip().lower()
+    if raw == "":
+        return "filename"
+    if raw in Q_SCOPES:
+        return raw
+    return None
+
+
+def _scope_where(user_id, args):
+    """Clause WHERE de PORTÉE (utilisateur + statut) — socle de toutes les vues.
+
+    Source UNIQUE de la notion de « univers visible » : la liste filtrée
+    (``_build_list_filters``), le total hors filtres (``total_all``),
+    ``GET /api/media/folders`` et ``GET /api/media/formats`` doivent compter le
+    MÊME ensemble de lignes.
+
+    Retourne ``("user_id = ? AND <statut>", [user_id])`` ou ``None`` si
+    ``status`` est invalide (l'appelant répond 400).
+    """
+    status_clause = _status_clause(args)
+    if status_clause is None:
+        return None
+    where = ["user_id = ?"]
+    if status_clause:
+        where.append(status_clause)
+    return " AND ".join(where), [user_id]
+
+
 def _build_list_filters(user_id, args):
     """Construit (where_sql, params) pour la liste, d'après les filtres optionnels.
 
     Tous les filtres sont OPTIONNELS : absents → comportement historique
     (médias ``complete`` de l'utilisateur, SANS les corbeillés). Retourne
-    ``None`` si un filtre est invalide (type/sous-dossier(s)/statut/tags).
-    """
-    where = ["user_id = ?"]
-    params = [user_id]
+    ``None`` si un filtre est invalide (type/sous-dossier(s)/statut/tags/
+    formats/drapeaux/tags_mode/q_scope).
 
-    # Statut : par défaut (absent ou ``complete``) les médias VIVANTS → les
-    # corbeillés sont EXCLUS (non-régression du comportement historique).
-    # ``status=trashed`` expose la corbeille ; ``status=all`` lève le filtre.
-    status_clause = _status_clause(args)
-    if status_clause is None:
+    ⚠️ Appelée par la LISTE et par le POLL de la galerie : toute erreur de
+    parsing y casserait la galerie entière → chaque nouveau paramètre est lu de
+    façon TOLÉRANTE (``(args.get(...) or "")`` : ``None``, non-chaîne, absent)
+    et ne rejette (``None`` → 400) qu'une valeur PRÉSENTE et réellement
+    invalide.
+    """
+    scope = _scope_where(user_id, args)
+    if scope is None:
         return None
-    if status_clause:
-        where.append(status_clause)
+    scope_sql, params = scope
+    where = [scope_sql]
 
     kind = (args.get("kind") or "").strip().lower()
     if kind:
@@ -2050,27 +2362,77 @@ def _build_list_filters(user_id, args):
         where.append("subfolder IN (" + placeholders + ")")
         params.extend(subfolders)
 
-    # Filtre TAGS : sémantique OU (UNION) — un média ressort dès qu'il porte AU
-    # MOINS un des tags demandés. Choix justifié dans ``media_list`` (cohérent
-    # avec ``subfolders`` : un filtre multi-sélection élargit la vue, ne la
-    # rétrécit pas). Sous-requête sur ``media_tags`` (colonne ``tag`` COLLATE
-    # NOCASE → correspondance insensible à la casse). Absent / vide = pas de
-    # filtre.
+    # Filtre TAGS : par défaut sémantique OU (UNION) — un média ressort dès
+    # qu'il porte AU MOINS un des tags demandés. Choix justifié dans
+    # ``media_list`` (cohérent avec ``subfolders`` : un filtre multi-sélection
+    # élargit la vue, ne la rétrécit pas). ``?tags_mode=all`` demande au
+    # contraire l'INTERSECTION : le média doit porter TOUS les tags demandés →
+    # ``GROUP BY media_id HAVING COUNT(DISTINCT tag) = <n>`` (la colonne ``tag``
+    # est ``COLLATE NOCASE``, donc le DISTINCT est lui aussi insensible à la
+    # casse; les doublons de casse sont déjà dédupliqués en amont par
+    # ``_parse_tags_filter``, d'où le compte exact ``len(tags)``). Sous-requête
+    # sur ``media_tags``. Absent / vide = pas de filtre.
+    tags_mode = _parse_tags_mode(args)
+    if tags_mode is None:
+        return None
     tags = _parse_tags_filter(args)
     if tags is None:
         return None
     if tags:
         placeholders = ",".join("?" for _ in tags)
-        where.append(
-            "id IN (SELECT media_id FROM media_tags WHERE tag IN ("
-            + placeholders + "))"
-        )
-        params.extend(tags)
+        if tags_mode == "all":
+            where.append(
+                "id IN (SELECT media_id FROM media_tags WHERE tag IN ("
+                + placeholders + ") GROUP BY media_id HAVING COUNT(DISTINCT tag) = ?)"
+            )
+            params.extend(tags)
+            params.append(len(tags))
+        else:
+            where.append(
+                "id IN (SELECT media_id FROM media_tags WHERE tag IN ("
+                + placeholders + "))"
+            )
+            params.extend(tags)
 
+    # Filtre FORMATS (extensions, sémantique OU, correspondance EXACTE) :
+    # symétrique de ``subfolders`` et alimenté par ``GET /api/media/formats``.
+    # La colonne ``ext`` est stockée NORMALISÉE (minuscules, point initial) par
+    # ``_normalize_ext`` à l'upload : la comparaison est donc exacte. Une liste
+    # vide = pas de filtre ; une valeur mal formée → 400 (cf.
+    # ``_parse_formats_filter``).
+    formats = _parse_formats_filter(args)
+    if formats is None:
+        return None
+    if formats:
+        placeholders = ",".join("?" for _ in formats)
+        where.append("ext IN (" + placeholders + ")")
+        params.extend(formats)
+
+    # Recherche TEXTE ``?q=``. Portée DÉFAUT = ``filename`` (comportement et
+    # coût historiques). ``prompt`` / ``workflow`` / ``all`` sont OPT-IN et
+    # coûteux (balayage complet des colonnes TEXT, cf. ``_parse_q_scope``) :
+    # aucun de ces cas n'est atteint sans que l'appelant l'ait demandé.
+    q_scope = _parse_q_scope(args)
+    if q_scope is None:
+        return None
     q = (args.get("q") or "").strip()
     if q:
-        where.append("filename LIKE ? ESCAPE '\\'")
-        params.append("%" + _escape_like(q) + "%")
+        pattern = "%" + _escape_like(q) + "%"
+        if q_scope == "prompt":
+            where.append("prompt_text LIKE ? ESCAPE '\\'")
+            params.append(pattern)
+        elif q_scope == "workflow":
+            where.append("workflow_json LIKE ? ESCAPE '\\'")
+            params.append(pattern)
+        elif q_scope == "all":
+            where.append(
+                "(filename LIKE ? ESCAPE '\\' OR prompt_text LIKE ? ESCAPE '\\' "
+                "OR workflow_json LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pattern, pattern, pattern])
+        else:  # filename (défaut)
+            where.append("filename LIKE ? ESCAPE '\\'")
+            params.append(pattern)
 
     frm = (args.get("from") or "").strip()
     if frm:
@@ -2089,6 +2451,25 @@ def _build_list_filters(user_id, args):
         return None
     if favorite_clause:
         where.append(favorite_clause)
+
+    # Filtres BOOLÉENS de disponibilité ``has_workflow`` / ``has_prompt``
+    # (colonnes déjà en base depuis l'upload, déjà exposées par ``_media_json``).
+    # Même contrat que ``favorite`` : absent = pas de filtre ; ``1``/``true``
+    # n'expose que les médias qui ONT la donnée, ``0``/``false`` ceux qui ne
+    # l'ont pas ; autre valeur → 400.
+    #
+    # Alignement avec le pack : la visionneuse locale du pack ComfyUI
+    # propose un choix Interne/Externe (le PNG peut porter son workflow DANS le
+    # fichier). Côté web, ce choix n'a AUCUN sens : il n'y a pas de PNG
+    # embarqué à introspecter, la métadonnée vit en base et est TOUJOURS servie
+    # par ``/api/media/<id>/metadata``. L'UI web n'a donc qu'UN SEUL interrupteur
+    # (« disponibilité du workflow »), pas deux.
+    for _name, _column in (("has_workflow", "has_workflow"), ("has_prompt", "has_prompt")):
+        flag_clause = _parse_flag_clause(args, _name, _column)
+        if flag_clause is None:
+            return None
+        if flag_clause:
+            where.append(flag_clause)
 
     return " AND ".join(where), params
 
@@ -2118,6 +2499,27 @@ def media_list():
         (``?tags=a&tags=b``) et/ou séparé par des virgules (``?tags=a,b``).
         Absent = aucun filtre ; tag invalide → 400. Voir aussi
         ``GET /api/media/tags`` (liste + comptes pour la modale) ;
+      - ``tags_mode`` : ``any`` (DÉF.) | ``all``. ``any`` = OU (comportement
+        historique, non-régression absolue) ; ``all`` = ET — le média doit
+        porter TOUS les tags demandés. Valeur inconnue → 400 ;
+      - ``formats`` : filtre MULTI-extensions (OU, correspondance exacte),
+        symétrique de ``subfolders``. Paramètre RÉPÉTÉ et/ou séparé par des
+        virgules (``?formats=.png,.jpg``) ; point initial facultatif
+        (``png`` ≡ ``.png``). Absent = aucun filtre ; valeur mal formée → 400.
+        Une extension valide mais absente de la base donne 0 résultat. Voir
+        aussi ``GET /api/media/formats`` (liste + comptes) ;
+      - ``has_workflow`` / ``has_prompt`` : ``1``/``true`` (le média a la
+        donnée) | ``0``/``false`` (il ne l'a pas). Absent = pas de filtre ;
+        autre valeur → 400. Un SEUL interrupteur côté web (le choix
+        Interne/Externe du pack n'a pas de sens ici : aucun PNG embarqué à
+        introspecter, la métadonnée vit en base) ;
+      - ``q_scope`` : ``filename`` (DÉFAUT) | ``prompt`` | ``workflow`` |
+        ``all`` — portée de ``q``. Le défaut reproduit exactement le
+        comportement et le coût historiques ; ``prompt`` / ``workflow`` /
+        ``all`` sont OPT-IN et plus coûteux (``LIKE '%x%'`` sans index
+        utilisable ; sur 30 000 lignes, médiane HTTP 0-résultat : 147 ms en
+        ``filename``, 154 ms en ``prompt``, 142 ms en ``workflow``, 191 ms en
+        ``all``, contre 78 ms sans ``q``). Valeur inconnue → 400 ;
       - ``sort`` : created_at_desc | created_at_asc | name_asc | name_desc |
         size_desc | size_asc (déf. created_at_desc ≡ comportement historique).
 
@@ -2133,6 +2535,18 @@ def media_list():
     ``thumb_available``, les champs corbeille ``status``/``trashed`` /
     ``trashed_at`` et les tags (``tags``/``tags_detail``). Les médias corbeillés
     sont EXCLUS par défaut.
+
+    ``total`` = nombre de médias APRÈS TOUS les filtres (pagination exclue).
+    ``total_all`` = nombre de médias de l'utilisateur **hors filtres**, mais
+    DANS LA PORTÉE DE STATUT courante (décision documentée) : il ignore
+    ``kind`` / ``subfolder(s)`` / ``tags`` / ``formats`` / ``has_*`` / ``q`` /
+    ``from`` / ``to`` / ``favorite``, mais respecte ``status``
+    (``complete`` par défaut exclut la corbeille, ``trashed`` compte la
+    corbeille, ``all`` compte tout). Motif : la barre d'état affiche
+    « Affichage de X sur Y » où Y est l'univers parcouru — annoncer les médias
+    vivants dans la vue CORBEILLE (ou l'inverse) serait faux. Calculé par la
+    MÊME fonction de portée que les filtres (``_scope_where``) : aucune
+    divergence possible.
     """
     guard = _login_required()
     if guard:
@@ -2154,13 +2568,20 @@ def media_list():
 
     built = _build_list_filters(user_id, request.args)
     if built is None:
-        return jsonify({'error': 'filtre invalide (kind/subfolder/subfolders/status/favorite/tags)'}), 400
+        return jsonify({'error': 'filtre invalide (kind/subfolder/subfolders/status/favorite/tags/formats/has_workflow/has_prompt/tags_mode/q_scope)'}), 400
     where_sql, params = built
+    # Portée (utilisateur + statut) DÉJÀ validée par ``_build_list_filters`` :
+    # ``total_all`` en découle, il ne peut donc pas compter un autre univers
+    # que celui qui est parcouru.
+    scope_sql, scope_params = _scope_where(user_id, request.args)
 
     conn = get_db()
     try:
         total = conn.execute(
             f"SELECT COUNT(*) FROM media_files WHERE {where_sql}", params
+        ).fetchone()[0]
+        total_all = conn.execute(
+            f"SELECT COUNT(*) FROM media_files WHERE {scope_sql}", scope_params
         ).fetchone()[0]
         rows = conn.execute(
             f"SELECT * FROM media_files WHERE {where_sql} "
@@ -2175,6 +2596,7 @@ def media_list():
     return jsonify({
         'items': [_media_json(r, tags_map.get(r["id"])) for r in rows],
         'total': total,
+        'total_all': total_all,
         'page': page,
         'limit': limit,
     })
@@ -2230,6 +2652,57 @@ def media_folders():
     folders = [{'subfolder': r['sf'], 'count': r['n']} for r in rows]
     total = sum(f['count'] for f in folders)
     return jsonify({'folders': folders, 'total': total})
+
+
+@app.route('/api/media/formats', methods=['GET'])
+def media_formats():
+    """Liste des EXTENSIONS de l'utilisateur courant, avec le NOMBRE de médias.
+
+    Symétrique EXACT de ``GET /api/media/folders`` (mêmes règles d'accès, même
+    portée de statut, même forme de réponse) — il alimente la grille de cases
+    « format » de la modale de filtres, sans que le client ait à déduire les
+    extensions des items déjà chargés (une page de 50 items ne représente pas
+    la collection).
+
+    Agrégation en BASE (``GROUP BY ext``), jamais de parcours Python.
+    ``user_id`` DÉRIVÉ du token (aucun paramètre client) ; corbeillés EXCLUS par
+    défaut.
+
+    Paramètre optionnel :
+      - ``status`` : ``complete`` (déf., SANS les corbeillés) | ``trashed``
+        (comptes de la corbeille) | ``all`` (tous statuts).
+
+    Réponse STABLE et TRIÉE (extension, insensible à la casse) :
+      ``{"formats": [{"ext": ".png", "count": 3}, …], "total": 5}``
+    où ``ext`` est la valeur STOCKÉE (normalisée à l'upload : minuscules, point
+    initial — ``""`` pour une ligne ancienne sans extension) et ``total`` la
+    somme des comptes. C'est exactement le vocabulaire accepté par le filtre
+    ``?formats=`` de la liste (qui renormalise une valeur saisie sans point).
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    user_id = _get_current_user_id()
+
+    scope = _scope_where(user_id, request.args)
+    if scope is None:
+        return jsonify({'error': 'filtre invalide (status)'}), 400
+    where_sql, params = scope
+
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT COALESCE(ext, '') AS ex, COUNT(*) AS n "
+            f"FROM media_files WHERE {where_sql} "
+            "GROUP BY ex ORDER BY ex COLLATE NOCASE ASC",
+            params,
+        ).fetchall()
+    finally:
+        conn.close()
+
+    formats = [{'ext': r['ex'], 'count': r['n']} for r in rows]
+    total = sum(f['count'] for f in formats)
+    return jsonify({'formats': formats, 'total': total})
 
 
 @app.route('/api/media/tags', methods=['GET'])
@@ -2547,6 +3020,66 @@ def media_download(media_id):
     return response
 
 
+@app.route('/api/media/export/capabilities', methods=['GET'])
+def media_export_capabilities():
+    """Capacités d'EXPORT exposées pour que l'UI ne mente jamais.
+
+    Route STATIQUE (aucun média, aucun paramètre) : l'UI l'appelle une fois
+    pour savoir ce que CE serveur sait vraiment faire, puis active/désactive
+    ses options en conséquence — en particulier la case « Inclure prompt et
+    workflow », qui ne peut être honorée qu'en PNG.
+
+    Réponse (contrat stable) :
+
+    ```
+    {
+      "formats": ["png", "jpg", "webp", "tiff"],      # exportables
+      "quality_formats": ["jpg", "webp"],               # ?quality= utile
+      "quality_default": 90,
+      "metadata": {
+        "param": "include_metadata",                     # nom du paramètre
+        "default": 0,                                    # 0 = comportement historique
+        "formats": ["png"],                              # formats qui EMBARQUENT
+        "fields": ["parameters", "prompt", "workflow"],  # chunks écrits
+        "chunk": "tEXt|iTXt",                            # tEXt, iTXt si non latin-1
+        "sidecar": false,                                # AUCUN fichier annexe
+        "reason": "…"
+      },
+      "codecs": {"png": true, "jpg": true, "webp": true, "tiff": true}
+    }
+    ```
+
+    ``codecs`` reflète le build Pillow INSTALLÉ (détection dynamique) : ``false``
+    = un export dans ce format répondra 503 ``export_unavailable``. L'UI peut
+    donc griser l'option AVANT le clic, plutôt que d'échouer après.
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+
+    return jsonify({
+        'formats': list(EXPORT_IMAGE_FORMATS),
+        'quality_formats': list(EXPORT_QUALITY_FORMATS),
+        'quality_default': EXPORT_QUALITY_DEFAULT,
+        'metadata': {
+            'param': EXPORT_METADATA_PARAM,
+            'default': 0,
+            'formats': list(EXPORT_METADATA_FORMATS),
+            'fields': list(EXPORT_METADATA_FIELDS),
+            'chunk': 'tEXt|iTXt',
+            'sidecar': False,
+            'reason': (
+                "Chunks texte PNG seulement (tEXt/iTXt) : JPEG, WEBP et TIFF "
+                "n'ont pas d'emplacement texte libre équivalent. Aucun sidecar "
+                "n'est produit : en navigateur il déclencherait un second "
+                "téléchargement, donc l'option n'est proposée que là où elle "
+                "est réellement embarquée."
+            ),
+        },
+        'codecs': {fmt: _export_codec_available(fmt) for fmt in EXPORT_IMAGE_FORMATS},
+    })
+
+
 @app.route('/api/media/<int:media_id>/export', methods=['GET'])
 def media_export(media_id):
     """Exporte une IMAGE dans le format choisi par l'UI (PNG/JPG/WEBP/TIFF).
@@ -2569,6 +3102,14 @@ def media_export(media_id):
       - ``quality`` (optionnel) : 1-100, défaut 90, appliqué à ``jpg``/``webp``
         (IGNORÉ pour ``png`` et ``tiff``, tous deux sans perte). Non entier ou
         hors bornes → **400**.
+      - ``include_metadata`` (optionnel) : ``1``/``true`` écrit le prompt et le
+        workflow DANS le fichier ; ``0``/``false``/ABSENT (défaut) = comportement
+        historique (aucun chunk texte). **PNG uniquement** : sur
+        ``jpg``/``webp``/``tiff`` la demande rend **400**
+        (``export_metadata_unsupported``) plutôt que de livrer un fichier muet
+        en laissant croire le contraire. Toute autre valeur → **400**. Voir
+        ``GET /api/media/export/capabilities``, qui expose ce contrat pour que
+        l'UI puisse désactiver l'option HONNÊTEMENT.
 
     Types de média : **images uniquement**. Une vidéo ou un audio n'est PAS
     converti ici, et la demande rend **400** (format incohérent avec le type,
@@ -2624,6 +3165,23 @@ def media_export(media_id):
     if quality_error:
         return _export_error(quality_error, 'export_quality_invalid')
 
+    # Métadonnées embarquées (prompt/workflow DANS le fichier livré) : OPT-IN,
+    # défaut 0 = comportement historique à l'octet près. PNG uniquement — les
+    # autres formats sont REFUSÉS explicitement plutôt que servis sans la
+    # métadonnée demandée (cf. ``GET /api/media/export/capabilities``).
+    include_metadata, metadata_error = _export_include_metadata(request.args)
+    if metadata_error:
+        return _export_error(metadata_error, 'export_include_metadata_invalid')
+    if include_metadata and fmt not in EXPORT_METADATA_FORMATS:
+        return _export_error(
+            f"Les métadonnées ne peuvent pas être embarquées dans un export "
+            f"'{fmt}' : seuls les formats {', '.join(EXPORT_METADATA_FORMATS)} "
+            "acceptent des chunks texte (tEXt/iTXt). Exportez en PNG pour "
+            "inclure prompt et workflow.",
+            'export_metadata_unsupported',
+        )
+    png_text = _export_metadata_chunks(row) if include_metadata else None
+
     # Codec réellement présent dans CE build Pillow ? (dégradation propre :
     # un déploiement sans libwebp rend un 503 explicite, pas un fichier cassé.)
     if not _export_codec_available(fmt):
@@ -2658,7 +3216,7 @@ def media_export(media_id):
         )
 
     try:
-        converted = _export_image_file(src_tmp, out_tmp, fmt, quality)
+        converted = _export_image_file(src_tmp, out_tmp, fmt, quality, png_text=png_text)
     finally:
         # La source n'est plus utile dès la conversion faite (ou tentée).
         with contextlib.suppress(OSError):
@@ -2796,6 +3354,129 @@ def media_thumbnail(media_id):
     )
     response.headers['Cache-Control'] = THUMB_CACHE_CONTROL
     return response
+
+
+@app.route('/api/media/thumbnails/regenerate', methods=['POST'])
+def media_thumbnails_regenerate():
+    """Invalide (puis régénère paresseusement) des vignettes — propriétaire only.
+
+    Body : ``{"ids": [1,2,…]}`` **ou** ``{"all": true}`` (exclusif).
+
+    Effet par média : les fichiers de cache LOCAL des **trois** tailles
+    (``_thumb_cache_paths`` → 128/256/512) sont SUPPRIMÉS, et
+    ``media_files.thumb_rev`` est INCRÉMENTÉ. Aucune image n'est produite ici
+    (opération rapide, sans lecture du storage) : le prochain GET de la vignette
+    la régénère comme d'habitude (``_ensure_thumbnail_file``).
+
+    ⚠️ Pourquoi une RÉVISION (``thumb_rev``) et pas une simple suppression ?
+    L'ETag était ``sha1("thumb:v1:‹id›:‹size›:‹final_path›")`` et l'URL
+    ``/api/media/‹id›/thumbnail?size=…`` : les trois composantes sont FIGÉES
+    pour un média donné. Après régénération, ni l'ETag ni l'URL ne changeaient,
+    donc le navigateur (``Cache-Control: immutable``, un an) resservait
+    l'ANCIENNE image sans même revalider. ``thumb_rev`` entre désormais dans
+    l'ETag ET dans l'URL de vignette exposée par ``_media_json``
+    (``?v=<rev>``) : c'est un changement d'URL, donc une nouvelle entrée de
+    cache. **C'est au client de suivre l'URL renvoyée ici** (champ ``thumb`` de
+    chaque item) — inutile de recharger la liste entière.
+
+    Limites : ``ids`` est borné par ``MAX_BULK_IDS`` ; ``all`` est REFUSÉ
+    (400 ``thumb_regen_too_many``) au-delà de ``THUMB_REGEN_ALL_MAX`` médias —
+    un effacement massif de cache ne doit pas partir d'une faute de frappe.
+    Un id absent / non rangé / appartenant à autrui est IGNORÉ et listé dans
+    ``skipped`` (échec partiel impossible, même convention que les autres
+    routes groupées). Aucun chemin n'est renvoyé dans la réponse.
+
+    Réponse : ``{"queued": N, "items": [{"id", "thumb_rev", "thumb"}],
+    "skipped": [ids]}``.
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    user_id = _get_current_user_id()
+
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'body JSON attendu'}), 400
+
+    raw_all = data.get("all")
+    if isinstance(raw_all, bool):
+        regen_all = raw_all
+    elif raw_all is None:
+        regen_all = False
+    elif str(raw_all).strip().lower() in ("1", "true"):
+        regen_all = True
+    elif str(raw_all).strip().lower() in ("0", "false"):
+        regen_all = False
+    else:
+        return jsonify({'error': "'all' doit être un booléen"}), 400
+
+    if regen_all and data.get("ids"):
+        return jsonify({'error': "'ids' et 'all' sont exclusifs"}), 400
+
+    ids = []
+    if not regen_all:
+        ids = _parse_bulk_ids(data)
+        if not ids:
+            return jsonify({
+                'error': f"'ids' (liste d'entiers, max {MAX_BULK_IDS}) ou 'all: true' requis",
+            }), 400
+
+    conn = get_db()
+    skipped = []
+    items = []
+    try:
+        if regen_all:
+            candidates = conn.execute(
+                "SELECT * FROM media_files WHERE user_id = ? "
+                "AND status IN ('complete', 'trashed') AND final_path != ''",
+                (user_id,),
+            ).fetchall()
+            if len(candidates) > THUMB_REGEN_ALL_MAX:
+                return jsonify({
+                    'error': (
+                        f"Régénération 'all' refusée : {len(candidates)} médias "
+                        f"(max {THUMB_REGEN_ALL_MAX}) — passez une liste d'ids"
+                    ),
+                    'code': 'thumb_regen_too_many',
+                    'count': len(candidates),
+                    'max': THUMB_REGEN_ALL_MAX,
+                }), 400
+        else:
+            candidates = []
+            for mid in ids:
+                row = conn.execute(
+                    "SELECT * FROM media_files WHERE id = ?", (mid,)
+                ).fetchone()
+                if _media_owner_guard(row, user_id):
+                    skipped.append(mid)
+                    continue
+                candidates.append(row)
+
+        for row in candidates:
+            # Toutes les TAILLES : une taille oubliée resservirait une image
+            # périmée depuis le disque local sans jamais repasser par ici.
+            for path in _thumb_cache_paths(row):
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+            conn.execute(
+                "UPDATE media_files SET thumb_rev = thumb_rev + 1 WHERE id = ?",
+                (row['id'],),
+            )
+            rev = _thumb_rev(row) + 1
+            items.append({
+                'id': row['id'],
+                'thumb_rev': rev,
+                'thumb': f"/api/media/{row['id']}/thumbnail?v={rev}",
+            })
+        conn.commit()
+    finally:
+        conn.close()
+
+    logging.info(
+        "[media] vignettes régénérées : %s (all=%s, %s ignorés) user=%s",
+        len(items), regen_all, len(skipped), user_id,
+    )
+    return jsonify({'queued': len(items), 'items': items, 'skipped': skipped})
 
 
 @app.route('/api/media/<int:media_id>/metadata', methods=['GET'])

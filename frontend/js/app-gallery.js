@@ -66,6 +66,21 @@ var GALLERY_VIEW_MODE_CLASS = 'gallery-grid--contain';
 var GALLERY_STATE_KEY = 'gallery-state';
 // Types acceptés par le filtre « Type » (options du <select>) : '' = Tous.
 var GALLERY_KINDS = ['', 'image', 'video', 'audio'];
+// PORTÉE de la recherche `?q_scope=` (miroir de `Q_SCOPES` côté backend) :
+// `filename` est le DÉFAUT (comportement et coût historiques, rien n'est
+// envoyé) ; `prompt` / `workflow` / `all` sont OPT-IN explicites.
+var GALLERY_Q_SCOPES = ['filename', 'prompt', 'workflow', 'all'];
+// SÉMANTIQUE du filtre multi-tags (miroir de `TAGS_MODES`) : `any` = DÉFAUT
+// historique (OU, rien n'est envoyé) ; `all` = ET, SEUL cas où l'on écrit
+// `tags_mode=all` (une valeur inconnue ferait répondre 400).
+var GALLERY_TAGS_MODES = ['any', 'all'];
+// DISPONIBILITÉ du workflow : '' (aucun filtre) | '1' (avec) | '0' (sans).
+// Un SEUL toggle côté web : le couple Interne/Externe du pack ComfyUI n'a
+// aucun sens ici (tous les médias sont « de la galerie »).
+var GALLERY_WORKFLOW_FILTERS = ['', '1', '0'];
+// Paramètre d'EMBED des métadonnées à l'export (PNG seulement, cf.
+// GET /api/media/export/capabilities → metadata.param).
+var GALLERY_EXPORT_METADATA_PARAM = 'include_metadata';
 // Bornes de sûreté des listes persistées (anti-payload) et de la position.
 var GALLERY_STATE_LIST_MAX = 200;
 // Délai de débounce avant d'écrire la position de défilement (une écriture
@@ -316,8 +331,21 @@ function galleryJson(res) {
   return res.json().catch(function () { return { error: 'Erreur serveur ' + res.status }; });
 }
 
+/**
+ * URL de vignette d'un média pour une taille serveur donnée.
+ *
+ * `&v=<thumb_rev>` n'est ajouté QUE si le média porte une révision > 0 : le
+ * backend fait entrer cette révision dans l'ETag ET dans l'URL exposée
+ * (`items[].thumb`), donc après une RÉGÉNÉRATION c'est une URL neuve — seule
+ * façon de ne pas resservir l'ancienne image depuis le cache `immutable` du
+ * navigateur. Sans révision, l'URL historique est inchangée à l'octet.
+ */
 function galleryThumbUrl(item, size) {
-  return galleryApiBase() + '/media/' + encodeURIComponent(item.id) + '/thumbnail?size=' + size;
+  var url = galleryApiBase() + '/media/' + encodeURIComponent(item.id) + '/thumbnail?size=' + size;
+  var rev = (item && item.thumb_rev !== undefined && item.thumb_rev !== null)
+    ? Number(item.thumb_rev) : 0;
+  if (isFinite(rev) && rev > 0) url += '&v=' + rev;
+  return url;
 }
 
 /**
@@ -375,6 +403,26 @@ function galleryMediaUrl(page, limit, filters, sort) {
     for (var t = 0; t < filters.tags.length; t++) {
       parts.push('tags=' + encodeURIComponent(filters.tags[t]));
     }
+  }
+  // Filtre FORMATS : paramètre RÉPÉTÉ d'extensions normalisées (`.png`).
+  if (filters.formats && filters.formats.length) {
+    for (var f = 0; f < filters.formats.length; f++) {
+      parts.push('formats=' + encodeURIComponent(filters.formats[f]));
+    }
+  }
+  // Disponibilité du workflow : '1'/'0' seulement (jamais '' pour un filtre).
+  if (filters.has_workflow) {
+    parts.push('has_workflow=' + encodeURIComponent(filters.has_workflow));
+  }
+  // Sémantique des tags : SEUL `all` s'écrit — le défaut `any` (OU) reste
+  // implicite, donc l'URL historique des requêtes « tags en OU » est intacte.
+  if (filters.tags_mode === 'all' && filters.tags && filters.tags.length) {
+    parts.push('tags_mode=all');
+  }
+  // Portée de `q` : SEUL un écart au défaut `filename` s'écrit (une valeur
+  // inconnue ferait répondre 400 : elle est normalisée en amont).
+  if (filters.q && filters.q_scope && filters.q_scope !== 'filename') {
+    parts.push('q_scope=' + encodeURIComponent(filters.q_scope));
   }
   return galleryApiBase() + '/media?' + parts.join('&');
 }
@@ -471,12 +519,17 @@ function galleryInfoFields(data) {
   return [
     { label: 'Nom', value: data.filename || '', stacked: true },
     { label: 'Type', value: galleryKindLabel(data.kind) },
+    // FORMAT = extension RÉELLE du média (`ext` est déjà renvoyé par /metadata).
+    { label: 'Format', value: galleryFormatLabel(data.ext) },
     { label: 'Taille', value: galleryFormatBytes(data.size) },
     { label: 'Résolution', value: resolution },
     { label: 'Ratio', value: data.ratio ? String(data.ratio) : '' },
     { label: 'Durée', value: (data.duration !== null && data.duration !== undefined) ? galleryFormatDuration(data.duration) : '' },
     { label: 'Codec', value: data.codec || '' },
-    { label: 'Sous-dossier', value: data.subfolder || '' },
+    // « Dossier » (et non « Sous-dossier ») : c'est le vocabulaire de l'UI.
+    // ⚠️ AUCUN champ « Modifié » : `media_files` n'a que `created_at` — afficher
+    // une date de modification serait un mensonge.
+    { label: 'Dossier', value: data.subfolder || '' },
     { label: 'Favori', value: data.favorite ? '★ Oui' : '' },
     // Tags : chips interactives (ajout/retrait) — rendu HTML dédié.
     { label: 'Tags', stacked: true, raw: galleryTagsFieldHtml(data.tags_detail), value: '' },
@@ -517,8 +570,9 @@ function galleryPreviewFields(item) {
   return [
     { label: 'Nom', value: item.filename || '', stacked: true },
     { label: 'Type', value: galleryKindLabel(item.kind) },
+    { label: 'Format', value: galleryFormatLabel(item.ext) },
     { label: 'Taille', value: galleryFormatBytes(item.size) },
-    { label: 'Sous-dossier', value: item.subfolder || '' },
+    { label: 'Dossier', value: item.subfolder || '' },
     { label: 'Favori', value: item.favorite ? '★ Oui' : '' },
     { label: 'Tags', stacked: true, raw: galleryTagsFieldHtml(item.tags_detail), value: '' },
     { label: 'Ajouté le', value: galleryFormatDate(item.created_at) },
@@ -596,11 +650,36 @@ var galleryState = {
   lastRequest: null,
   lastDownload: null,
   lastDownloadBatch: [],
+  // JOURNAL des téléchargements réellement déclenchés (id, url, format,
+  // métadonnées) — borné ; observable de la FILE d'export.
+  downloadLog: [],
   // EXPORT : format de fichier choisi ('' = original) + qualité (JPEG/WEBP).
   // Préférences LOCALES persistées à part de l'état de travail (cf. clés
   // GALLERY_EXPORT_*_KEY) : elles ne relancent AUCUNE requête de liste.
   exportFormat: '',
   exportQuality: GALLERY_EXPORT_QUALITY_DEFAULT,
+  // EXPORT : cases/drapeaux de la MODALE + cache de SESSION des capacités
+  // (`GET /api/media/export/capabilities`, appelé une seule fois).
+  exportIncludeMetadata: false,
+  exportCapabilities: null,
+  exportCapabilitiesPromise: null,
+  exportMetadataSupported: false,
+  exportModal: null,
+  // FILE D'EXPORT (CLIENTE) : N téléchargements SÉQUENTIELS, aucun ZIP. La
+  // vérité serveur ne change pas — on suit juste l'avancement pour l'utilisateur.
+  exporting: { queue: [], running: false, done: 0, total: 0, toast: null },
+  // FILTRES enrichis (L3) : extensions sélectionnées, sémantique des tags et
+  // portée de la recherche. `'any'` / `'filename'` = DÉFAUTS (rien n'est envoyé).
+  formats: [],
+  tagsMode: 'any',
+  qScope: 'filename',
+  workflowFilter: '',
+  // FACETTES serveur (dossiers + formats) affichées dans la colonne de gauche.
+  facets: { folders: [], formats: [] },
+  // BARRE D'ÉTAT : `totalAll` = `total_all` du backend (hors filtres, dans la
+  // portée de statut) et `visibleCount` = taille de la fenêtre rendue.
+  totalAll: null,
+  visibleCount: 0,
   // Observable de test : dernier changement de tags d'un média (add/remove).
   lastTagsRequest: null,
   // Presets compatibles vision (cache de session) pour l'auto-tag IA.
@@ -971,7 +1050,13 @@ function galleryReload() {
   if (gridEl) gridEl.scrollTop = 0;
   galleryHideStates();
   galleryShowLoading();
-  return col.ensureRange(0, GALLERY_PAGE_SIZE - 1);
+  var p = col.ensureRange(0, GALLERY_PAGE_SIZE - 1);
+  // Les COMPTEURS des facettes (dossiers / formats) dépendent du statut et des
+  // mutations : on les rafraîchit après le lancement de la requête de LISTE
+  // (2 GET bornés, en parallèle, silencieux en échec) — jamais avant, pour que
+  // la priorité réseau reste à la liste.
+  galleryRefreshFacets();
+  return p;
 }
 
 /* ── Initialisation : création des briques + branchements ────────────────── */
@@ -1100,6 +1185,17 @@ function galleryInit() {
           });
         },
       },
+      // TÉLlÉCHARGEMENT du WORKFLOW (.json) côté CLIENT (Blob) : aucune route
+      // dédiée n'existe, et le web n'a PAS de canevas ComfyUI — on ne propose
+      // donc JAMAIS « Charger le workflow » (décision produit), seulement de
+      // récupérer le JSON. Désactivé quand le média n'en a pas (`has_workflow`
+      // est déjà exposé par la liste) : jamais de bouton mort.
+      {
+        id: 'download-workflow',
+        label: 'Exporter le workflow (.json)',
+        isEnabled: function (item) { return !!(item && item.has_workflow); },
+        run: function (item) { return galleryDownloadWorkflowJson(item); },
+      },
     ],
     labels: {
       copy: 'Copier',
@@ -1130,6 +1226,10 @@ function galleryInit() {
   galleryUpdateActionBar();
   galleryUpdateFoldersButton();
   galleryUpdateTagsButton();
+  galleryUpdateTagsModeToggle();
+  galleryUpdateStatusBar();
+  // Facettes (dossiers + formats) de la colonne de gauche : premier chargement.
+  galleryRefreshFacets();
   galleryBindInfoPaneEvents();
 
   // 8) Premier chargement : on restaure d'abord l'état de travail mémorisé
@@ -1157,6 +1257,13 @@ function galleryFetchPage(ctx) {
       }
       var items = Array.isArray(data.items) ? data.items : [];
       var total = (typeof data.total === 'number') ? data.total : items.length;
+      // `total_all` (ADDITIF) = total HORS FILTRES dans la portée de statut :
+      // c'est lui qu'affiche la barre d'état (« X sur Y »). Il n'est PAS
+      // transmis à la collection, dont le `total` reste le total FILTRÉ.
+      if (typeof data.total_all === 'number') {
+        galleryState.totalAll = data.total_all;
+        galleryUpdateStatusBar();
+      }
       return { items: items, total: total };
     });
   });
@@ -1657,6 +1764,11 @@ function galleryCellRenderer() {
 
 function galleryOnVisibleRange(start, end, ids) {
   if (!galleryState.started && !galleryState.grid) return;
+  // Taille de la FENÊTRE VISIBLE (indices inclusifs) → barre d'état.
+  var shown = (typeof start === 'number' && typeof end === 'number' && end >= start)
+    ? (end - start + 1) : 0;
+  galleryState.visibleCount = shown;
+  galleryUpdateStatusBar();
   var col = galleryState.collection;
   var cache = galleryState.thumbCache;
   var pre = galleryState.preload;
@@ -2376,6 +2488,73 @@ function galleryNormalizeSort(v) {
 }
 
 /**
+ * Normalise la PORTÉE de la recherche : une valeur inconnue retombe sur
+ * `filename` (le défaut backend). PUR. Indispensable : une valeur inconnue
+ * envoyée telle quelle fait répondre **400** au serveur.
+ * @param {*} v
+ * @returns {string} 'filename' | 'prompt' | 'workflow' | 'all'
+ */
+function galleryNormalizeQScope(v) {
+  return (typeof v === 'string' && GALLERY_Q_SCOPES.indexOf(v) !== -1) ? v : 'filename';
+}
+
+/** Normalise la sémantique des tags : `any` (DÉFAUT, OU) sinon `all` (ET). PUR. */
+function galleryNormalizeTagsMode(v) {
+  return (v === 'all') ? 'all' : 'any';
+}
+
+/**
+ * Normalise la disponibilité du workflow : '' | '1' | '0'. PUR.
+ * Accepte aussi les booléens (état persisté écrit par une version antérieure).
+ */
+function galleryNormalizeWorkflowFilter(v) {
+  if (v === true) return '1';
+  if (v === false) return '0';
+  var s = (v === undefined || v === null) ? '' : String(v).trim();
+  return (GALLERY_WORKFLOW_FILTERS.indexOf(s) === -1) ? '' : s;
+}
+
+/**
+ * Normalise une liste d'EXTENSIONS de filtre (`?formats=`). PUR.
+ * Miroir client de `_normalize_ext` + `_SAFE_EXT_RE` du backend : minuscules,
+ * point initial ajouté (`png` ≡ `.png`), 1 à 8 alphanumériques, dédup, ordre
+ * conservé. Une valeur mal formée est **rejetée** (jamais envoyée) : elle
+ * ferait répondre 400.
+ * @param {*} list
+ * @returns {string[]} ex. ['.png', '.jpg']
+ */
+function galleryNormalizeFormats(list) {
+  var out = [];
+  var seen = {};
+  var arr = Array.isArray(list) ? list : [];
+  for (var i = 0; i < arr.length && out.length < GALLERY_STATE_LIST_MAX; i++) {
+    if (typeof arr[i] !== 'string') continue;
+    var v = arr[i].trim().toLowerCase();
+    if (!v) continue;
+    if (v.charAt(0) !== '.') v = '.' + v;
+    if (!/^\.[a-z0-9]{1,8}$/.test(v)) continue;
+    if (Object.prototype.hasOwnProperty.call(seen, v)) continue;
+    seen[v] = true;
+    out.push(v);
+  }
+  return out;
+}
+
+/**
+ * Le FORMAT d'export peut-il EMBARQUER prompt/workflow ? PUR.
+ * Lit le cache de capacités (`capabilities.metadata.formats`, aujourd'hui
+ * `['png']`). Sans capacités chargées → `false` : on n'active jamais une case
+ * sur une supposition, et l'option n'est proposée qu'après la réponse serveur.
+ */
+function galleryExportSupportsMetadata(fmt, caps) {
+  var v = galleryNormalizeExportFormat(fmt);
+  if (!v) return false;
+  var meta = (caps && caps.metadata) ? caps.metadata : null;
+  var list = (meta && Array.isArray(meta.formats)) ? meta.formats : [];
+  return list.indexOf(v) !== -1;
+}
+
+/**
  * Normalise l'état persisté lu : toute valeur invalide/obsolète est ramenée à
  * son DÉFAUT (aucun throw). PUR — exporté pour les tests.
  * @param {*} raw objet JSON (potentiellement corrompu)
@@ -2395,6 +2574,13 @@ function galleryNormalizePersistedState(raw) {
     selectedTags: galleryNormalizeStringList(d.selectedTags),
     favoriteOnly: d.favoriteOnly === true,
     scrollTop: galleryNormalizeScroll(d.scrollTop),
+    // L3 : filtres avancés. Toute valeur inconnue retombe sur le DÉFAUT (rien
+    // ne part dans la requête) — indispensable pour `q_scope` / `tags_mode`,
+    // dont une valeur inconnue ferait répondre 400 au serveur.
+    formats: galleryNormalizeFormats(d.formats),
+    tagsMode: galleryNormalizeTagsMode(d.tagsMode),
+    qScope: galleryNormalizeQScope(d.qScope),
+    workflowFilter: galleryNormalizeWorkflowFilter(d.workflowFilter),
   };
 }
 
@@ -2423,6 +2609,11 @@ function galleryPersistState() {
     selectedTags: (galleryState.selectedTags || []).slice(),
     favoriteOnly: !!galleryState.favoriteOnly,
     scrollTop: gridEl ? (gridEl.scrollTop || 0) : 0,
+    // L3 : état des filtres avancés (formats, sémantique des tags, portée).
+    formats: galleryNormalizeFormats(galleryState.formats),
+    tagsMode: galleryNormalizeTagsMode(galleryState.tagsMode),
+    qScope: galleryNormalizeQScope(galleryState.qScope),
+    workflowFilter: galleryNormalizeWorkflowFilter(galleryState.workflowFilter),
   };
   try { localStorage.setItem(GALLERY_STATE_KEY, JSON.stringify(payload)); } catch (e) { /* ignore */ }
   return payload;
@@ -2452,11 +2643,17 @@ function galleryRestoreState() {
   gallerySetInputValue('gallery-filter-from', s.from);
   gallerySetInputValue('gallery-filter-to', s.to);
   gallerySetInputValue('gallery-filter-sort', s.sort);
+  gallerySetInputValue('gallery-filter-q-scope', galleryNormalizeQScope(s.qScope));
+  gallerySetInputValue('gallery-filter-workflow', galleryNormalizeWorkflowFilter(s.workflowFilter));
   galleryState.sort = s.sort;
   galleryState.view = s.view;
   galleryState.selectedFolders = s.selectedFolders.slice();
   galleryState.selectedTags = s.selectedTags.slice();
   galleryState.favoriteOnly = s.favoriteOnly;
+  galleryState.formats = galleryNormalizeFormats(s.formats);
+  galleryState.tagsMode = galleryNormalizeTagsMode(s.tagsMode);
+  galleryState.qScope = galleryNormalizeQScope(s.qScope);
+  galleryState.workflowFilter = galleryNormalizeWorkflowFilter(s.workflowFilter);
   // La position de défilement est appliquée au PREMIER chargement (le sizer
   // doit connaître le total pour que scrollTop soit valable).
   galleryState.pendingScrollTop = s.scrollTop;
@@ -2464,7 +2661,12 @@ function galleryRestoreState() {
   galleryUpdateViewToggle();
   galleryUpdateFoldersButton();
   galleryUpdateTagsButton();
+  galleryUpdateTagsModeToggle();
   galleryUpdateFavoriteButton();
+  // Les facettes (dossiers/formats) sont re-rendues APRÈS leur chargement :
+  // la sélection restaurée est déjà dans `galleryState`, le rendu la coche.
+  galleryRenderFormatList();
+  galleryRenderFolderList();
   return s;
 }
 
@@ -2485,21 +2687,41 @@ function galleryReadFilterInputs() {
   var to = galleryInputValue('gallery-filter-to');
   var sort = galleryNormalizeSort(galleryInputValue('gallery-filter-sort'));
   galleryState.sort = sort;
+  // PORTÉE de la recherche : normalisée côté client (une valeur inconnue
+  // envoyée telle quelle ferait répondre 400 au backend).
+  var qScope = galleryNormalizeQScope(galleryInputValue('gallery-filter-q-scope'));
+  galleryState.qScope = qScope;
+  // DISPONIBILITÉ du workflow (un seul toggle) : '' | '1' | '0'.
+  var wf = galleryNormalizeWorkflowFilter(galleryInputValue('gallery-filter-workflow'));
+  galleryState.workflowFilter = wf;
 
   var filters = {};
   if (kind) filters.kind = kind;
-  // Dossiers sélectionnés via la MODALE (multi, sémantique OU).
+  // Dossiers sélectionnés via la LISTE INLINE (multi, sémantique OU).
   var folders = galleryState.selectedFolders || [];
   if (folders.length) filters.subfolders = folders.slice();
-  if (q) filters.q = q;
+  // Formats sélectionnés via la GRILLE DE CASES (`?formats=`).
+  var formats = galleryNormalizeFormats(galleryState.formats);
+  if (formats.length) filters.formats = formats;
+  if (q) {
+    filters.q = q;
+    // Portée : SEULEMENT si elle diffère du défaut `filename`.
+    if (qScope !== 'filename') filters.q_scope = qScope;
+  }
   if (from) filters.from = from;
   if (to) filters.to = to;
   if (galleryState.view === 'trash') filters.status = 'trashed';
   // Filtre FAVORIS (bascule toolbar) : « 1 » = n'afficher que les favoris.
   if (galleryState.favoriteOnly) filters.favorite = '1';
-  // Filtre TAGS (modale, multi-sélection, sémantique OU).
+  // Disponibilité du workflow : `has_workflow=1|0` (un seul toggle côté web).
+  if (wf) filters.has_workflow = wf;
+  // Filtre TAGS (modale, multi-sélection) : `any` = OU (défaut, rien envoyé),
+  // `all` = ET (`tags_mode=all`).
   var tags = galleryState.selectedTags || [];
-  if (tags.length) filters.tags = tags.slice();
+  if (tags.length) {
+    filters.tags = tags.slice();
+    if (galleryNormalizeTagsMode(galleryState.tagsMode) === 'all') filters.tags_mode = 'all';
+  }
   galleryState.filters = filters;
   return filters;
 }
@@ -2515,6 +2737,8 @@ function galleryBindFilterControls() {
   var selectIds = [
     'gallery-filter-kind', 'gallery-filter-sort',
     'gallery-filter-from', 'gallery-filter-to',
+    // L3 : portée de la recherche + disponibilité du workflow.
+    'gallery-filter-q-scope', 'gallery-filter-workflow',
   ];
   for (var i = 0; i < selectIds.length; i++) {
     var el = galleryById(selectIds[i]);
@@ -2993,6 +3217,223 @@ function galleryOpenTagsModal() {
   return ctrl;
 }
 
+/* ── Facettes INLINE (colonne de gauche) : DOSSIERS + FORMATS + TAGS ET/OU ──
+
+/**
+ * URL de GET /api/media/formats (même portée de statut que /folders).
+ * Symétrique de `galleryFoldersUrl`.
+ */
+function galleryFormatsUrl() {
+  var base = galleryApiBase() + '/media/formats';
+  return (galleryState.view === 'trash') ? (base + '?status=trashed') : base;
+}
+
+/** Récupère les extensions ({ext,count}) depuis le backend. */
+function galleryFetchFormats() {
+  return fetch(galleryFormatsUrl(), { credentials: 'same-origin' }).then(function (res) {
+    return galleryJson(res).then(function (data) {
+      if (!res.ok || !data || data.error) {
+        throw new Error((data && data.error) || ('HTTP ' + res.status));
+      }
+      return Array.isArray(data.formats) ? data.formats : [];
+    });
+  });
+}
+
+/**
+ * Rafraîchit les DEUX facettes (dossiers + formats) et re-rend les listes.
+ * Silencieux et non bloquant : un échec laisse la dernière liste connue (les
+ * compteurs sont un CONFORT, jamais une condition d'affichage).
+ */
+function galleryRefreshFacets() {
+  var jobs = [
+    galleryFetchFolders().then(function (rows) {
+      galleryState.facets.folders = Array.isArray(rows) ? rows : [];
+      galleryRenderFolderList();
+    }),
+    galleryFetchFormats().then(function (rows) {
+      galleryState.facets.formats = Array.isArray(rows) ? rows : [];
+      galleryRenderFormatList();
+    }),
+  ];
+  for (var i = 0; i < jobs.length; i++) {
+    jobs[i].catch(function () { /* silencieux : compteurs facultatifs */ });
+  }
+  return jobs;
+}
+
+/** Libellé d'une extension ('' = ligne ancienne sans extension). */
+function galleryFormatLabel(ext) {
+  var v = (ext === undefined || ext === null) ? '' : String(ext);
+  v = v.replace(/^\./, '');
+  return v ? v.toUpperCase() : '(sans extension)';
+}
+
+/**
+ * Re-rend la LISTE INLINE des dossiers (nom + compteur, cases à cocher).
+ * Aucune valeur serveur n'est interprétée comme du HTML : tout passe par
+ * `textContent` (jamais `innerHTML`).
+ */
+function galleryRenderFolderList() {
+  var host = galleryById('gallery-folder-list');
+  if (!host) return;
+  while (host.firstChild) host.removeChild(host.firstChild);
+  var rows = galleryState.facets.folders || [];
+  if (!rows.length) {
+    var empty = document.createElement('div');
+    empty.className = 'gallery-folders-empty';
+    empty.textContent = 'Aucun dossier.';
+    host.appendChild(empty);
+    return;
+  }
+  var selected = {};
+  (galleryState.selectedFolders || []).forEach(function (sf) { selected[sf] = true; });
+  rows.forEach(function (f) {
+    var sub = (f && f.subfolder !== undefined && f.subfolder !== null) ? String(f.subfolder) : '';
+    var row = document.createElement('label');
+    row.className = 'gallery-folder-item';
+    var cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'gallery-folder-check';
+    cb.value = sub;
+    cb.checked = !!selected[sub];
+    cb.setAttribute('data-gallery-folder', sub);
+    cb.addEventListener('change', function () {
+      var list = (galleryState.selectedFolders || []).slice();
+      var at = list.indexOf(sub);
+      if (cb.checked) { if (at === -1) list.push(sub); }
+      else if (at !== -1) list.splice(at, 1);
+      galleryApplyFolders(list);
+    });
+    var name = document.createElement('span');
+    name.className = 'gallery-folder-name';
+    name.textContent = galleryFolderLabel(sub);
+    var count = document.createElement('span');
+    count.className = 'gallery-folder-count';
+    count.textContent = '(' + (Number(f && f.count) || 0) + ')';
+    row.appendChild(cb);
+    row.appendChild(name);
+    row.appendChild(count);
+    host.appendChild(row);
+  });
+}
+
+/**
+ * Re-rend la GRILLE DE CASES des formats (3 colonnes) + compteurs.
+ * Extensions ÉCHAPPÉES : le libellé vient du serveur (`ext`).
+ */
+function galleryRenderFormatList() {
+  var host = galleryById('gallery-format-list');
+  if (!host) return;
+  while (host.firstChild) host.removeChild(host.firstChild);
+  var rows = galleryState.facets.formats || [];
+  if (!rows.length) {
+    var empty = document.createElement('div');
+    empty.className = 'gallery-folders-empty';
+    empty.textContent = 'Aucun format.';
+    host.appendChild(empty);
+    return;
+  }
+  var selected = {};
+  galleryNormalizeFormats(galleryState.formats).forEach(function (e) { selected[e] = true; });
+  rows.forEach(function (f) {
+    var ext = galleryNormalizeFormats([String((f && f.ext) || '')])[0] || '';
+    var row = document.createElement('label');
+    row.className = 'gallery-format-item';
+    var cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'gallery-format-check';
+    cb.value = ext;
+    cb.checked = !!selected[ext];
+    cb.setAttribute('data-gallery-format', ext);
+    cb.addEventListener('change', function () { galleryToggleFormat(ext, cb.checked); });
+    var name = document.createElement('span');
+    name.className = 'gallery-format-name';
+    name.textContent = galleryFormatLabel(f && f.ext);
+    name.title = galleryFormatLabel(f && f.ext)
+      + ' — ' + (Number(f && f.count) || 0) + ' média(s)';
+    row.appendChild(cb);
+    row.appendChild(name);
+    host.appendChild(row);
+  });
+}
+
+/** Ajoute/retire une extension du filtre `?formats=` (reload complet). */
+function galleryToggleFormat(ext, on) {
+  var list = galleryNormalizeFormats(galleryState.formats);
+  var at = list.indexOf(ext);
+  if (on === undefined) on = (at === -1);
+  if (on) { if (at === -1 && ext) list.push(ext); }
+  else if (at !== -1) list.splice(at, 1);
+  galleryState.formats = galleryNormalizeFormats(list);
+  galleryPersistState();
+  return galleryReload();
+}
+
+/** Vide le filtre formats (bouton « Aucun » de la grille de cases). */
+function galleryFormatsClear() {
+  if (!(galleryState.formats || []).length) return Promise.resolve();
+  galleryState.formats = [];
+  galleryRenderFormatList();
+  galleryPersistState();
+  return galleryReload();
+}
+
+/** Sélectionne (true) ou désélectionne (false) TOUS les dossiers listés. */
+function galleryFoldersSetAll(on) {
+  var list = [];
+  if (on) {
+    (galleryState.facets.folders || []).forEach(function (f) {
+      list.push((f && f.subfolder !== undefined && f.subfolder !== null) ? String(f.subfolder) : '');
+    });
+  }
+  return galleryApplyFolders(list);
+}
+
+/** Inverse la sélection des dossiers listés. */
+function galleryFoldersInvert() {
+  var selected = {};
+  (galleryState.selectedFolders || []).forEach(function (sf) { selected[sf] = true; });
+  var out = [];
+  (galleryState.facets.folders || []).forEach(function (f) {
+    var sub = (f && f.subfolder !== undefined && f.subfolder !== null) ? String(f.subfolder) : '';
+    if (!selected[sub]) out.push(sub);
+  });
+  return galleryApplyFolders(out);
+}
+
+/**
+ * Sémantique du filtre tags : `any` (OU, DÉFAUT) ⇄ `all` (ET).
+ * Seul `all` est transmis au backend (`tags_mode=all`) ; le OU historique ne
+ * change pas d'un octet.
+ */
+function gallerySetTagsMode(mode) {
+  var next = galleryNormalizeTagsMode(mode);
+  if (next === galleryState.tagsMode && galleryState.started) {
+    galleryUpdateTagsModeToggle();
+    return Promise.resolve();
+  }
+  galleryState.tagsMode = next;
+  galleryUpdateTagsModeToggle();
+  galleryPersistState();
+  return galleryReload();
+}
+
+/** Reflète la sémantique ET/OU sur les deux boutons (aria-pressed + classe). */
+function galleryUpdateTagsModeToggle() {
+  var any = galleryById('gallery-tags-mode-any');
+  var all = galleryById('gallery-tags-mode-all');
+  var isAll = galleryNormalizeTagsMode(galleryState.tagsMode) === 'all';
+  if (any) {
+    any.classList.toggle('is-active', !isAll);
+    any.setAttribute('aria-pressed', isAll ? 'false' : 'true');
+  }
+  if (all) {
+    all.classList.toggle('is-active', isAll);
+    all.setAttribute('aria-pressed', isAll ? 'true' : 'false');
+  }
+}
+
 /** Réinitialise tous les filtres + tri et relance la liste. */
 function galleryResetFilters() {
   var ids = ['gallery-filter-kind', 'gallery-search', 'gallery-filter-from', 'gallery-filter-to'];
@@ -3009,6 +3450,14 @@ function galleryResetFilters() {
   galleryUpdateTagsButton();
   galleryState.favoriteOnly = false;
   galleryUpdateFavoriteButton();
+  // L3 : filtres avancés ramenés à leurs DÉFAUTS (rien n'est envoyé).
+  gallerySetInputValue('gallery-filter-q-scope', 'filename');
+  gallerySetInputValue('gallery-filter-workflow', '');
+  galleryState.qScope = 'filename';
+  galleryState.workflowFilter = '';
+  galleryState.tagsMode = 'any';
+  galleryUpdateTagsModeToggle();
+  galleryState.formats = [];
   galleryPersistState();
   galleryReload();
 }
@@ -3562,6 +4011,8 @@ function galleryBulkRequest(method, path, ids, opts) {
         : (n + ' média' + (n > 1 ? 's' : '') + ' traité' + (n > 1 ? 's' : ''));
       galleryToast(msg, skipped ? 'warning' : 'success');
       if (typeof opts.after === 'function') opts.after(n, skipped, data);
+      // Une MUTATION change les compteurs des facettes (dossiers / formats).
+      galleryRefreshFacets();
       return true;
     })
     .catch(function (err) {
@@ -3956,25 +4407,29 @@ function galleryReadExportQuality() {
 }
 
 /**
- * Reflète l'état d'export sur le DOM (sélecteur, groupe « qualité », libellés).
- * Aucun réseau : changer de format ne relance aucune requête de liste.
- * Tous les textes écrits ici viennent de LISTES FERMÉES locales (jamais d'une
- * valeur serveur) et passent par `textContent` — aucun HTML injecté.
+ * Reflète l'état d'export sur le DOM de la MODALE (radios, qualité, case
+ * métadonnées, libellés). Aucun réseau.
+ *
+ * SANS modale ouverte, les `galleryById` renvoient `null` : la fonction est un
+ * no-op silencieux — l'ÉTAT reste la seule vérité et la modale s'y aligne à
+ * l'ouverture. Tous les textes écrits ici viennent de LISTES FERMÉES locales ou
+ * des capacités serveur, toujours via `textContent` (aucun HTML injecté).
  */
 function galleryRenderExportControls() {
   var fmt = galleryNormalizeExportFormat(galleryState.exportFormat);
-  var select = galleryById('gallery-export-format');
-  if (select && select.value !== fmt) select.value = fmt;
 
-  var usesQuality = galleryExportUsesQuality(fmt);
-  var group = galleryById('gallery-export-quality-group');
-  if (group) {
-    // Bascule DÉTERMINISTE (jamais les deux classes à la fois) : `hidden` masque,
-    // `flex` révèle — aucune dépendance à l'ordre de génération du CSS.
-    group.classList.toggle('hidden', !usesQuality);
-    group.classList.toggle('flex', usesQuality);
+  // 1) RADIOS de format : celles de la modale OUVERTE (le <template> n'est pas
+  // dans le document → aucun doublon d'id, aucun radio fantôme coché).
+  var radios = galleryExportFormatRadios();
+  for (var r = 0; r < radios.length; r++) {
+    radios[r].checked = (String(radios[r].value) === fmt);
   }
 
+  // 2) QUALITÉ : le slider reste VISIBLE mais DÉSACTIVÉ quand le format est
+  // sans perte (PNG, TIFF) ou « original » — avec la mention explicite.
+  var usesQuality = galleryExportUsesQuality(fmt);
+  var group = galleryById('gallery-export-quality-group');
+  if (group) group.classList.toggle('gallery-export-quality--disabled', !usesQuality);
   var slider = galleryById('gallery-export-quality');
   if (slider) {
     slider.min = String(GALLERY_EXPORT_QUALITY_MIN);
@@ -3984,10 +4439,58 @@ function galleryRenderExportControls() {
       slider.value = String(galleryState.exportQuality);
     }
     slider.disabled = !usesQuality;
+    slider.title = usesQuality
+      ? ('Qualité ' + GALLERY_EXPORT_QUALITY_MIN + '–' + GALLERY_EXPORT_QUALITY_MAX
+         + ' (pas de ' + GALLERY_EXPORT_QUALITY_STEP + ') pour JPG et WEBP')
+      : 'Sans perte : la qualité ne s\'applique pas';
   }
   var valueEl = galleryById('gallery-export-quality-value');
   if (valueEl) valueEl.textContent = String(galleryState.exportQuality);
+  var note = galleryById('gallery-export-quality-note');
+  if (note) {
+    note.textContent = usesQuality
+      ? ('Compression ' + GALLERY_EXPORT_QUALITY_MIN + '–' + GALLERY_EXPORT_QUALITY_MAX
+         + ' (pas de ' + GALLERY_EXPORT_QUALITY_STEP + ').')
+      : (fmt === 'png' || fmt === 'tiff'
+        ? ('Sans perte : aucun réglage de qualité pour ' + galleryExportFormatLabel(fmt) + '.')
+        : 'Aucune conversion : le fichier d\'origine est servi tel quel.');
+  }
 
+  // 3) MÉTADONNÉES : activée UNIQUEMENT si le format appartient à
+  // `capabilities.metadata.formats` (aujourd'hui PNG). Jamais de refus APRÈS
+  // clic : la case est désactivée ET expliquée avant.
+  var caps = galleryState.exportCapabilities;
+  var metaOk = galleryExportSupportsMetadata(fmt, caps);
+  var metaBox = galleryById('gallery-export-metadata');
+  if (metaBox) {
+    metaBox.disabled = !metaOk;
+    metaBox.checked = metaOk ? !!galleryState.exportIncludeMetadata : false;
+  }
+  // Un format qui n'embarque PAS les métadonnées REMET la demande à zéro : on
+  // ne garde jamais une intention invisible qui se réactiverait en silence au
+  // retour sur PNG (l'utilisateur verrait une case cochée qu'il n'a pas cochée).
+  if (!metaOk) galleryState.exportIncludeMetadata = false;
+  galleryState.exportMetadataSupported = metaOk;
+  var metaHint = galleryById('gallery-export-metadata-hint');
+  if (metaHint) {
+    if (!caps) {
+      metaHint.textContent = 'Capacités d\'export indisponibles pour le moment.';
+    } else if (metaOk) {
+      var fields = (caps.metadata && Array.isArray(caps.metadata.fields))
+        ? caps.metadata.fields.join(', ') : 'parameters, prompt, workflow';
+      metaHint.textContent = 'Chunks texte embarqués dans le ' + galleryExportFormatLabel(fmt)
+        + ' (' + fields + ') — aucun fichier annexe (sidecar).';
+    } else {
+      var only = (caps.metadata && Array.isArray(caps.metadata.formats))
+        ? caps.metadata.formats.map(function (f) { return galleryExportFormatLabel(f); }).join(', ')
+        : 'PNG';
+      metaHint.textContent = 'Disponible en ' + only
+        + ' seulement : ' + galleryExportFormatLabel(fmt)
+        + ' n\'a pas d\'emplacement texte libre équivalent.';
+    }
+  }
+
+  // 4) Résumé honnête du format + rappel de la file.
   var hint = galleryById('gallery-export-hint');
   if (hint) {
     hint.textContent = !fmt
@@ -3996,9 +4499,10 @@ function galleryRenderExportControls() {
          + (usesQuality ? ' (qualité ' + galleryState.exportQuality + ')' : '')
          + ' ; vidéos et audio téléchargés dans leur format d\'origine.');
   }
+  galleryUpdateExportQueueHint();
 
   // Le bouton d'export GROUPÉ annonce le format appliqué (une seule source de
-  // vérité : l'état, pas le libellé du <select>).
+  // vérité : l'état, pas le libellé d'un contrôle).
   var bulkBtn = galleryById('gallery-action-download');
   if (bulkBtn) {
     bulkBtn.textContent = '\u2913 Télécharger' + (fmt ? ' en ' + galleryExportFormatLabel(fmt) : '');
@@ -4007,6 +4511,58 @@ function galleryRenderExportControls() {
          + ', autres types dans leur format d\'origine)')
       : 'Télécharger les originaux sélectionnés';
   }
+}
+
+/**
+ * Remplace le `<select id="gallery-export-format">` du MODÈLE par un groupe de
+ * RADIOS construit à partir de ses `<option>` (mêmes valeurs, même ordre, mêmes
+ * libellés), puis retire le select du contenu cloné.
+ *
+ * Pourquoi cette indirection : le vocabulaire d'export doit être déclaré UNE
+ * SEULE FOIS dans le HTML — c'est cette déclaration que le test INTER-HÔTES du
+ * backend (`test_export_format_parity_cross_host.py`) compare à
+ * `EXPORT_IMAGE_FORMATS`. La modale, elle, présente des radios (lisibilité et
+ * accord avec le pack ComfyUI). Aucun contrôle mort : le select n'est jamais
+ * affiché, il sert de MODÈLE puis disparaît.
+ *
+ * @param {Element} wrap racine du contenu cloné
+ * @returns {number} nombre de radios créées (0 si le modèle est absent)
+ */
+function galleryBuildExportFormatRadios(wrap) {
+  if (!wrap || typeof wrap.querySelector !== 'function') return 0;
+  var select = wrap.querySelector('#gallery-export-format');
+  var host = wrap.querySelector('#gallery-export-format-radios');
+  if (!select || !host) return 0;
+  var options = select.options || [];
+  var built = 0;
+  for (var i = 0; i < options.length; i++) {
+    var opt = options[i];
+    var label = document.createElement('label');
+    label.className = 'gallery-export-choice';
+    var radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'gallery-export-format';
+    radio.value = opt.value;
+    if (opt.value === '' && built === 0) radio.checked = true;
+    label.appendChild(radio);
+    var span = document.createElement('span');
+    span.textContent = opt.textContent; // libellé du HTML, jamais du serveur
+    label.appendChild(span);
+    host.appendChild(label);
+    built++;
+  }
+  if (select.parentNode) select.parentNode.removeChild(select);
+  return built;
+}
+
+/** Radios de format présentes DANS LE DOCUMENT (aucune si la modale est fermée). */
+function galleryExportFormatRadios() {
+  var out = [];
+  var nodes;
+  try { nodes = document.querySelectorAll('input[name="gallery-export-format"]'); } catch (e) { nodes = null; }
+  if (!nodes) return out;
+  for (var i = 0; i < nodes.length; i++) out.push(nodes[i]);
+  return out;
 }
 
 /**
@@ -4041,17 +4597,292 @@ function galleryRestoreExportPrefs() {
   return galleryState.exportFormat;
 }
 
-/** Branche le sélecteur de format et le slider de qualité (une seule fois). */
+/**
+ * Branche les contrôles de la MODALE d'export (radios, qualité, métadonnées).
+ * Appelé à CHAQUE ouverture : le contenu est cloné depuis `<template>`, donc
+ * les nœuds sont neufs (le drapeau `__galleryExportBound` couvre le cas d'un
+ * appel répété sur les mêmes nœuds).
+ */
 function galleryBindExportControls() {
-  var select = galleryById('gallery-export-format');
-  if (select && !select.__galleryExportBound) {
-    select.__galleryExportBound = true;
-    select.addEventListener('change', function () { gallerySetExportFormat(select.value); });
+  var radios = galleryExportFormatRadios();
+  for (var r = 0; r < radios.length; r++) {
+    var radio = radios[r];
+    if (radio.__galleryExportBound) continue;
+    radio.__galleryExportBound = true;
+    radio.addEventListener('change', function (e) {
+      var t = e && e.target ? e.target : null;
+      if (t && t.checked) gallerySetExportFormat(t.value);
+    });
   }
   var slider = galleryById('gallery-export-quality');
   if (slider && !slider.__galleryExportBound) {
     slider.__galleryExportBound = true;
     slider.addEventListener('input', function () { gallerySetExportQuality(slider.value); });
+  }
+  var metaBox = galleryById('gallery-export-metadata');
+  if (metaBox && !metaBox.__galleryExportBound) {
+    metaBox.__galleryExportBound = true;
+    metaBox.addEventListener('change', function () { gallerySetExportIncludeMetadata(metaBox.checked); });
+  }
+}
+
+/* ── Capacités d'export (GET /api/media/export/capabilities) ────────────── */
+
+/** URL des capacités d'export (route STATIQUE, aucun média). */
+function galleryExportCapabilitiesUrl() {
+  return galleryApiBase() + '/media/export/capabilities';
+}
+
+/**
+ * Charge (et met en CACHE pour la session) les capacités d'export.
+ *
+ * Une seule requête par session : la réponse décrit le SERVEUR installé
+ * (formats, formats à qualité, formats qui embarquent les métadonnées), pas
+ * l'utilisateur. `force` permet au besoin de rafraîchir une fois.
+ *
+ * @param {boolean} [force]
+ * @returns {Promise<object>} capacités
+ */
+function galleryLoadExportCapabilities(force) {
+  if (galleryState.exportCapabilities && !force) {
+    return Promise.resolve(galleryState.exportCapabilities);
+  }
+  if (galleryState.exportCapabilitiesPromise && !force) {
+    return galleryState.exportCapabilitiesPromise;
+  }
+  var p = fetch(galleryExportCapabilitiesUrl(), { credentials: 'same-origin' }).then(function (res) {
+    return galleryJson(res).then(function (data) {
+      if (!res.ok || !data || data.error) {
+        throw new Error((data && data.error) || ('HTTP ' + res.status));
+      }
+      galleryState.exportCapabilities = data;
+      galleryState.exportCapabilitiesPromise = null;
+      galleryRenderExportControls();
+      return data;
+    });
+  }).catch(function (err) {
+    galleryState.exportCapabilitiesPromise = null;
+    throw err;
+  });
+  galleryState.exportCapabilitiesPromise = p;
+  return p;
+}
+
+/**
+ * Active/désactive l'embarquement des métadonnées (case de la modale).
+ * Refusé côté client si le format courant ne les supporte pas : le backend
+ * répondrait 400 `export_metadata_unsupported` APRÈS le clic — exactement ce
+ * qu'on ne veut pas.
+ * @returns {boolean} état effectif
+ */
+function gallerySetExportIncludeMetadata(on) {
+  var supported = galleryExportSupportsMetadata(galleryState.exportFormat, galleryState.exportCapabilities);
+  galleryState.exportIncludeMetadata = !!on && supported;
+  galleryRenderExportControls();
+  return galleryState.exportIncludeMetadata;
+}
+
+/* ── MODALE d'export : ouverture, cible, file CLIENTE ───────────────────── */
+
+/** Délai entre deux téléchargements de la file (ms), comme `downloadItems`. */
+var GALLERY_EXPORT_QUEUE_DELAY = 400;
+
+/**
+ * Items concernés par la modale : la SÉLECTION, sinon le média AFFICHÉ
+ * (panneau d'infos / visionneuse). Un export sans cible ne s'ouvre pas.
+ */
+function galleryExportTargetItems() {
+  var sel = gallerySelectedItems();
+  if (sel && sel.length) return sel;
+  var cur = galleryCurrentItem();
+  return cur ? [cur] : [];
+}
+
+/** Média actuellement AFFICHÉ (panneau d'infos, sinon visionneuse), ou null. */
+function galleryCurrentItem() {
+  var pane = galleryState.infoPane;
+  if (pane && typeof pane.current === 'function') {
+    try { var it = pane.current(); if (it) return it; } catch (e) { /* ignore */ }
+  }
+  return galleryState.lightboxItem || null;
+}
+
+/** Reflète le NOMBRE de fichiers que la file téléchargera (vérité, no ZIP). */
+function galleryUpdateExportQueueHint() {
+  var el = galleryById('gallery-export-queue-hint');
+  if (!el) return;
+  var n = galleryExportTargetItems().length;
+  el.textContent = n === 0
+    ? 'Aucun média sélectionné : sélectionnez au moins un média.'
+    : (n + ' fichier' + (n > 1 ? 's' : '') + ' sera' + (n > 1 ? 'ont' : '') + ' téléchargé'
+       + (n > 1 ? 's' : '') + ' un par un (aucune archive ZIP).');
+}
+
+/**
+ * Ouvre la MODALE d'export (brique holaf-modal, NON modifiée).
+ * Le contenu vient de `<template id="gallery-export-template">` : un seul
+ * exemplaire dans le HTML, clone par ouverture, donc aucun id en double.
+ * @returns {object|null} contrôleur de la modale
+ */
+function galleryOpenExportModal() {
+  var modalApi = window.HolafModal;
+  if (!modalApi || typeof modalApi.open !== 'function') {
+    galleryToast('Modale indisponible (vendor/holaf).', 'error');
+    return null;
+  }
+  var items = galleryExportTargetItems();
+  if (!items.length) {
+    galleryToast('Sélectionnez un média (ou affichez-le) pour l\'exporter.', 'info');
+    return null;
+  }
+  if (galleryState.exportModal) {
+    try { galleryState.exportModal.close(); } catch (e) { /* ignore */ }
+    galleryState.exportModal = null;
+  }
+  var tpl = galleryById('gallery-export-template');
+  if (!tpl || !tpl.content || typeof tpl.content.cloneNode !== 'function') {
+    galleryToast('Modèle d\'export introuvable (index.html).', 'error');
+    return null;
+  }
+  var wrap = document.createElement('div');
+  wrap.className = 'gallery-export';
+  wrap.appendChild(tpl.content.cloneNode(true));
+  galleryBuildExportFormatRadios(wrap);
+
+  var ctrl = modalApi.open({
+    id: 'gallery-export-modal',
+    title: 'Exportation de ' + items.length + ' élément' + (items.length > 1 ? 's' : ''),
+    size: 'md',
+    width: 460,
+    content: wrap,
+    buttons: [
+      { text: 'Annuler', value: false, type: 'cancel' },
+      {
+        text: 'Ajouter à la file d\'export', value: true, type: 'primary', autoFocus: true,
+        onClick: function () { return galleryExportFromModal(); },
+      },
+    ],
+    onClose: function () { galleryState.exportModal = null; },
+  });
+  galleryState.exportModal = ctrl;
+
+  // Les nœuds sont maintenant DANS le document : branchement + rendu, puis
+  // chargement (mis en cache) des capacités qui active/désactive la case.
+  galleryBindExportControls();
+  galleryRenderExportControls();
+  galleryLoadExportCapabilities(false).catch(function () {
+    galleryRenderExportControls(); // hint « capacités indisponibles »
+  });
+  return ctrl;
+}
+
+/**
+ * Valide la modale : met en file les médias ciblés (file CLIENTE) et ferme.
+ * @returns {boolean} true = fermer la modale
+ */
+function galleryExportFromModal() {
+  var items = galleryExportTargetItems();
+  if (!items.length) {
+    galleryToast('Aucun média à exporter.', 'info');
+    return false;
+  }
+  galleryEnqueueExport(items);
+  return true;
+}
+
+/**
+ * Ajoute des médias à la FILE D'EXPORT CLIENTE (aucune route serveur de file,
+ * aucun ZIP : ce sont N téléchargements séquentiels). Le FORMAT/QUALITÉ/
+ * MÉTADONNÉES est FIGÉ à l'enfilement : changer le format ensuite ne réécrit
+ * pas les fichiers déjà prévus.
+ *
+ * @param {Array<object>} items
+ * @returns {number} longueur de la file après ajout
+ */
+function galleryEnqueueExport(items) {
+  var q = galleryState.exporting;
+  var list = (items || []).filter(Boolean);
+  if (!list.length) return q.queue.length;
+  var opts = {
+    format: galleryNormalizeExportFormat(galleryState.exportFormat),
+    quality: galleryNormalizeExportQuality(galleryState.exportQuality),
+    metadata: !!galleryState.exportIncludeMetadata
+      && galleryExportSupportsMetadata(galleryState.exportFormat, galleryState.exportCapabilities),
+  };
+  for (var i = 0; i < list.length; i++) {
+    q.queue.push({ item: list[i], opts: opts });
+  }
+  q.total = q.done + q.queue.length;
+  if (!q.running) {
+    q.running = true;
+    galleryExportQueueStep();
+  }
+  return q.queue.length;
+}
+
+/** Traite UNE entrée de la file, puis programme la suivante. */
+function galleryExportQueueStep() {
+  var q = galleryState.exporting;
+  var entry = q.queue.shift();
+  if (!entry) {
+    galleryExportQueueFinish();
+    return;
+  }
+  galleryDownloadItem(entry.item, entry.opts);
+  q.done += 1;
+  galleryExportQueueProgress(entry.item);
+  // Dernier fichier : on clôt TOUT DE SUITE (pas d'attente résiduelle), sinon
+  // la file resterait « en cours » 400 ms après le dernier téléchargement.
+  if (!q.queue.length) { galleryExportQueueFinish(); return; }
+  var timer = setTimeout(galleryExportQueueStep, GALLERY_EXPORT_QUEUE_DELAY);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+}
+
+/** Met à jour le toast de progression (un seul toast, réutilisé/actualisé). */
+function galleryExportQueueProgress(item) {
+  var q = galleryState.exporting;
+  var pct = q.total > 0 ? Math.round((q.done / q.total) * 100) : 0;
+  var msg = 'Export ' + q.done + '/' + q.total + ' — '
+    + ((item && item.filename) ? String(item.filename) : 'média');
+  if (q.toast && typeof q.toast.update === 'function') {
+    q.toast.update({ message: msg, progress: pct });
+    return;
+  }
+  q.toast = galleryToast(msg, 'info', { id: 'gallery-export-queue', duration: 0, progress: 'manual' });
+  if (q.toast && typeof q.toast.update === 'function') q.toast.update({ progress: pct });
+}
+
+/** Termine la file : toast final honnête sur le nombre réellement téléchargé. */
+function galleryExportQueueFinish() {
+  var q = galleryState.exporting;
+  q.running = false;
+  var n = q.done;
+  var toast = q.toast;
+  q.done = 0;
+  q.total = 0;
+  q.toast = null;
+  if (!n) return;
+  if (toast) {
+    if (typeof toast.update === 'function') {
+      toast.update({
+        message: n + ' fichier' + (n > 1 ? 's' : '') + ' téléchargé' + (n > 1 ? 's' : '')
+          + (q.queue.length ? ' (' + q.queue.length + ' en attente)' : ''),
+        type: 'success',
+        progress: 100,
+      });
+    }
+    var closeTimer = setTimeout(function () {
+      if (typeof toast.close === 'function') toast.close();
+    }, 1800);
+    if (closeTimer && typeof closeTimer.unref === 'function') closeTimer.unref();
+  } else {
+    galleryToast(n + ' fichier' + (n > 1 ? 's' : '') + ' téléchargé' + (n > 1 ? 's' : ''), 'success');
+  }
+  // Si des entrées ont été ajoutées pendant le dernier tour, on repart.
+  if (q.queue.length) {
+    q.total = q.done + q.queue.length;
+    q.running = true;
+    galleryExportQueueStep();
   }
 }
 
@@ -4060,14 +4891,25 @@ function galleryBindExportControls() {
 /**
  * URL d'un média pour l'EXPORT dans un format donné (`''` = original).
  *
- * PUR (testable sans DOM). Ordre des paramètres STABLE (format puis quality),
- * comme `galleryMediaUrl` : les tests de non-régression s'appuient dessus.
+ * PUR (testable sans DOM). Ordre des paramètres STABLE (format puis quality
+ * puis include_metadata), comme `galleryMediaUrl` : les tests de non-régression
+ * s'appuient dessus.
  *
  * Quand le format ne s'applique pas (format `''`, ou média non image), on
  * renvoie l'URL `/download` historique — vidéos et audios ne sont jamais
  * convertis (le backend répondrait 400).
+ *
+ * @param {object} item
+ * @param {string} fmt        format d'export (`''` = original)
+ * @param {number|string} quality
+ * @param {boolean} [meta]    demande d'embarquement prompt/workflow ; honorée
+ *                            UNIQUEMENT pour un format qui le supporte (PNG
+ *                            aujourd'hui) — sinon le backend répondrait 400
+ *                            `export_metadata_unsupported`. C'est la seule
+ *                            raison pour laquelle ce drapeau n'apparaît pas
+ *                            toujours dans l'URL.
  */
-function galleryExportUrlFor(item, fmt, quality) {
+function galleryExportUrlFor(item, fmt, quality, meta) {
   if (!item) return null;
   var base = galleryDownloadUrl(item);
   fmt = galleryNormalizeExportFormat(fmt);
@@ -4077,12 +4919,16 @@ function galleryExportUrlFor(item, fmt, quality) {
   if (galleryExportUsesQuality(fmt)) {
     url += '&quality=' + galleryNormalizeExportQuality(quality);
   }
+  if (meta && galleryExportSupportsMetadata(fmt, galleryState.exportCapabilities)) {
+    url += '&' + GALLERY_EXPORT_METADATA_PARAM + '=1';
+  }
   return url;
 }
 
 /** URL d'export de CE média avec les préférences courantes de l'onglet. */
 function galleryExportUrl(item) {
-  return galleryExportUrlFor(item, galleryState.exportFormat, galleryState.exportQuality);
+  return galleryExportUrlFor(item, galleryState.exportFormat, galleryState.exportQuality,
+    galleryState.exportIncludeMetadata);
 }
 
 /**
@@ -4105,18 +4951,32 @@ function galleryExportFilename(item, fmt) {
  * Télécharge UN média via l'ancre `download` (même origine).
  *
  * Le format choisi s'applique ici (grille, panneau d'infos, visionneuse,
- * export groupé) : c'est le POINT UNIQUE de passage, donc impossible qu'un des
- * quatre chemins télécharge encore l'original quand un format est sélectionné.
+ * export groupé, file d'export) : c'est le POINT UNIQUE de passage, donc
+ * impossible qu'un des chemins télécharge encore l'original quand un format est
+ * sélectionné.
+ *
+ * `opts` (facultatif) fige le format/qualité/métadonnées d'une entrée de la
+ * FILE d'export : une file déjà constituée ne change pas de format si
+ * l'utilisateur modifie la modale entre-temps.
+ *
  * Mémorise l'URL dans `state.lastDownload` (observable de test).
  */
-function galleryDownloadItem(item) {
+function galleryDownloadItem(item, opts) {
   if (!item) return null;
-  var url = galleryExportUrl(item);
+  var fmt = (opts && opts.format !== undefined)
+    ? galleryNormalizeExportFormat(opts.format) : galleryState.exportFormat;
+  var quality = (opts && opts.quality !== undefined) ? opts.quality : galleryState.exportQuality;
+  var meta = (opts && opts.metadata !== undefined) ? !!opts.metadata : !!galleryState.exportIncludeMetadata;
+  var url = galleryExportUrlFor(item, fmt, quality, meta);
   galleryState.lastDownload = url;
+  // Journal BORNÉ (observable de test de la file d'export) : la preuve qu'un
+  // fichier est réellement parti, avec le format figé à l'enfilement.
+  galleryState.downloadLog.push({ id: item.id, url: url, format: fmt, metadata: !!meta });
+  if (galleryState.downloadLog.length > 200) galleryState.downloadLog.shift();
   try {
     var a = document.createElement('a');
     a.href = url;
-    a.download = galleryExportFilename(item, galleryState.exportFormat) || '';
+    a.download = galleryExportFilename(item, fmt) || '';
     a.rel = 'noopener';
     a.style.display = 'none';
     if (document.body) document.body.appendChild(a);
@@ -4168,6 +5028,168 @@ function galleryBulkDownload() {
   }
   galleryToast(msg, 'info');
   return urls;
+}
+
+/* ── Miniatures : RÉGÉNÉRATION (POST /api/media/thumbnails/regenerate) ───── */
+
+/** URL de la régénération de vignettes. */
+function galleryThumbRegenUrl() {
+  return galleryApiBase() + '/media/thumbnails/regenerate';
+}
+
+/**
+ * Régénère les vignettes : de la SÉLECTION si elle existe, sinon de TOUT.
+ *
+ * Le backend ne produit aucune image ici : il incrémente `thumb_rev` et jette
+ * les fichiers de cache. C'est donc au CLIENT de suivre la nouvelle URL
+ * (`items[].thumb`) — d'où `galleryApplyThumbRegen`, qui met à jour les items
+ * chargés et les `src` VISIBLES sans recharger la liste.
+ *
+ * @returns {Promise<object|boolean>} réponse du backend, ou false en échec
+ */
+function galleryRegenerateThumbs() {
+  if (galleryState.busy) return Promise.resolve(false);
+  var ids = gallerySelectedIds();
+  var body = ids.length ? { ids: ids.slice() } : { all: true };
+  galleryState.lastThumbRegenRequest = body;
+  galleryState.lastThumbRegenError = null;
+  gallerySetBusy(true);
+  return fetch(galleryThumbRegenUrl(), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }).then(function (res) {
+    return galleryJson(res).then(function (data) {
+      if (!res.ok || (data && data.error)) {
+        var err = new Error((data && data.error) || ('HTTP ' + res.status));
+        err.status = res.status;
+        err.code = data && data.code;
+        err.count = data && data.count;
+        err.max = data && data.max;
+        throw err;
+      }
+      return galleryApplyThumbRegen(data);
+    });
+  }).then(function (data) {
+    gallerySetBusy(false);
+    return data;
+  }).catch(function (err) {
+    gallerySetBusy(false);
+    galleryRegenErrorMessage(err);
+    return false;
+  });
+}
+
+/**
+ * Message d'erreur de régénération, EXPLICITE (toast brique + état observable).
+ * `thumb_regen_too_many` (400) n'est pas une panne : c'est une garde-fou de
+ * volume, on dit précisément COMBIEN et QUOI faire.
+ */
+function galleryRegenErrorMessage(err) {
+  var msg;
+  if (err && err.code === 'thumb_regen_too_many') {
+    msg = 'Régénération globale refusée : ' + (Number(err.count) || 0) + ' médias (max '
+      + (Number(err.max) || 0) + '). Sélectionnez des médias pour régénérer par lots.';
+  } else {
+    msg = 'Régénération des miniatures impossible : ' + ((err && err.message) ? err.message : String(err));
+  }
+  galleryState.lastThumbRegenError = msg;
+  galleryToast(msg, 'error');
+  return msg;
+}
+
+/**
+ * Applique une réponse de régénération : items mis à jour + `src` des cellules
+ * VISIBLES remplacés par l'URL à nouvelle révision. AUCUN rechargement de la
+ * liste (le backend le recommande explicitement : `items[].thumb` suffit).
+ *
+ * Choix documenté : le `src` posé contient `?size=<palier>` ET `&v=<rev>` — on
+ * suit la RÉVISION renvoyée par `items[].thumb`, en conservant la taille de
+ * vignette demandée par le slider (sinon l'affichage changerait de taille sans
+ * que l'utilisateur l'ait demandé).
+ *
+ * @param {object} data {queued, items:[{id,thumb_rev,thumb}], skipped}
+ * @returns {object} data (pour les tests)
+ */
+function galleryApplyThumbRegen(data) {
+  var rows = (data && Array.isArray(data.items)) ? data.items : [];
+  var byId = {};
+  var col = galleryState.collection;
+  if (col && typeof col.forEachLoaded === 'function') {
+    col.forEachLoaded(function (it) {
+      if (it && it.id !== undefined && it.id !== null) byId[String(it.id)] = it;
+    });
+  }
+  var updated = 0;
+  var cache = galleryState.thumbCache;
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i] || {};
+    var id = row.id;
+    if (id === undefined || id === null) continue;
+    var rev = Number(row.thumb_rev) || 0;
+    var item = byId[String(id)];
+    if (item) {
+      item.thumb_rev = rev;
+      if (row.thumb) item.thumb = row.thumb;
+      updated++;
+    }
+    // Nouvelle révision = nouvelle URL = nouvelle entrée de cache : l'ancienne
+    // est INVALIDÉE (sinon le navigateur resservirait l'image périmée).
+    if (cache && typeof cache.invalidate === 'function') {
+      try { cache.invalidate(id); } catch (e) { /* ignore */ }
+    }
+  }
+  var patch = galleryPatchVisibleThumbs(rows);
+  galleryState.lastThumbRegen = { updated: updated, patched: patch, items: rows.slice() };
+  var n = rows.length;
+  if (n > 0) {
+    galleryToast(n + ' vignette' + (n > 1 ? 's' : '') + ' régénérée' + (n > 1 ? 's' : '')
+      + ((data && data.skipped && data.skipped.length)
+        ? ' (' + data.skipped.length + ' ignoré' + (data.skipped.length > 1 ? 's' : '') + ')'
+        : ''), 'success');
+  } else {
+    galleryToast('Aucune vignette à régénérer.', 'info');
+  }
+  return data;
+}
+
+/**
+ * Remplace le `src` des vignettes VISIBLES des médias régénérés.
+ * @param {Array<object>} rows items [{id, thumb_rev, thumb}]
+ * @returns {number} nombre de `src` réécrits
+ */
+function galleryPatchVisibleThumbs(rows) {
+  var map = {};
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i] || {};
+    if (r.id !== undefined && r.id !== null) map[String(r.id)] = r;
+  }
+  var cells = null;
+  try { cells = document.querySelectorAll('#gallery-grid [data-media-id]'); } catch (e) { cells = null; }
+  if (!cells) return 0;
+  var done = 0;
+  for (var c = 0; c < cells.length; c++) {
+    var cell = cells[c];
+    var key = cell.getAttribute ? cell.getAttribute('data-media-id') : null;
+    if (!key || !Object.prototype.hasOwnProperty.call(map, String(key))) continue;
+    var row = map[String(key)];
+    var item = cell._gItem || { id: key };
+    var url = galleryThumbUrl({ id: item.id, thumb_rev: row.thumb_rev, thumb: row.thumb },
+      galleryState.serverSize);
+    var img = cell._gImg;
+    if (img) {
+      if (cell._gPendingTimer) { clearTimeout(cell._gPendingTimer); cell._gPendingTimer = null; }
+      if (cell._gPh) cell._gPh.classList.add('is-hidden');
+      cell._gToken = (cell._gToken || 0) + 1; // périme le chargement en cours
+      cell._gExpectedUrl = url;
+      cell._gThumbRetried = false;
+      img.classList.remove('gallery-cell-img--hidden');
+      img.src = url;
+      done++;
+    }
+  }
+  return done;
 }
 
 /* ── Affichage des vignettes : Remplir (défaut) ⇄ Entière ────────────────── */
@@ -4326,6 +5348,136 @@ function galleryUpdateCount() {
   if (!el || !galleryState.collection) return;
   var total = galleryState.collection.total || 0;
   el.textContent = total + ' média' + (total > 1 ? 's' : '');
+  // La barre d'état (X sur `total_all`) suit le même signal : elle est
+  // rafraîchie à chaque changement de total, de sélection et de fenêtre.
+  galleryUpdateStatusBar();
+}
+
+/**
+ * Met à jour la BARRE D'ÉTAT du bas : « Affichage de X sur Y » + « Sélectionnés : n ».
+ *
+ *   X = taille de la FENÊTRE VISIBLE (items rendus à l'écran) ;
+ *   Y = `total_all` du backend : total HORS FILTRES dans la portée de statut
+ *       (décision documentée backend) — c'est ce qui donne le contexte
+ *       « 60 sur 4 812 » sans mentir sur les filtres actifs.
+ *
+ * ⚠️ AUCUN compteur de miniatures (« Miniatures n/N ») : le web ne génère rien
+ * en arrière-plan, l'afficher serait faux.
+ */
+function galleryUpdateStatusBar() {
+  var col = galleryState.collection;
+  var filtered = col ? (col.total || 0) : 0;
+  // `total_all` prime (univers hors filtres) ; replis : total filtré.
+  var totalAll = (typeof galleryState.totalAll === 'number' && galleryState.totalAll >= 0)
+    ? galleryState.totalAll : filtered;
+  var shown = galleryState.visibleCount;
+  if (!(shown >= 0)) shown = 0;
+  if (shown > filtered) shown = filtered;
+  var countEl = galleryById('gallery-statusbar-count');
+  if (countEl) {
+    countEl.textContent = 'Affichage de ' + shown + ' sur ' + totalAll;
+  }
+  var selEl = galleryById('gallery-statusbar-selection');
+  if (selEl) {
+    var n = (galleryState.selectionIds || []).length;
+    selEl.textContent = 'Sélectionnés : ' + n;
+  }
+}
+
+/**
+ * Défile jusqu'au média le PLUS RÉCENT (`'newest'`) ou le PLUS ANCIEN
+ * (`'oldest'`) selon le tri courant — ce sont des SAUTS de défilement, JAMAIS
+ * des filtres (l'état de la liste ne change pas).
+ *
+ * Tri par date décroissant (défaut) : le plus récent est l'index 0. Tri par
+ * date croissant : c'est l'inverse. Tout autre tri (nom, taille) ne permet pas
+ * de désigner « le plus récent » de façon honnête → on va au début / à la fin
+ * et l'infobulle du bouton dit « début / fin de la liste ».
+ * @param {string} edge 'newest' | 'oldest'
+ */
+function galleryScrollToEdge(edge) {
+  var col = galleryState.collection;
+  var grid = galleryState.grid;
+  if (!col || !grid || typeof grid.scrollToIndex !== 'function') return false;
+  var total = col.total || 0;
+  if (!total) return false;
+  var sort = galleryNormalizeSort(galleryState.sort);
+  var byDate = (sort === 'created_at_desc' || sort === 'created_at_asc');
+  var newestFirst = (sort !== 'created_at_asc');
+  var wantNewest = (edge === 'newest');
+  var index;
+  if (!byDate) {
+    index = wantNewest ? 0 : (total - 1);
+  } else {
+    var firstIsNewest = newestFirst;
+    index = (wantNewest === firstIsNewest) ? 0 : (total - 1);
+  }
+  grid.scrollToIndex(index, { align: 'start' });
+  return true;
+}
+
+/**
+ * Télécharge le WORKFLOW d'un média en `.json` (côté CLIENT, Blob).
+ *
+ * Il n'existe AUCUNE route dédiée : le JSON vient de `/metadata` (déjà chargé
+ * par le panneau d'infos). Décision produit : le web n'a pas de canevas
+ * ComfyUI, donc on ne propose JAMAIS « Charger le workflow » — uniquement de
+ * récupérer le fichier.
+ * @param {object} item
+ * @returns {Promise<boolean>} true si un fichier a été proposé au téléchargement
+ */
+function galleryDownloadWorkflowJson(item) {
+  if (!item) return Promise.resolve(false);
+  // `/metadata` DIRECTEMENT (et non `galleryResolveMetadata`, qui rend des
+  // champs de panneau) : on a besoin du workflow BRUT.
+  var url = galleryApiBase() + '/media/' + encodeURIComponent(item.id) + '/metadata';
+  return fetch(url, { credentials: 'same-origin' }).then(function (res) {
+    return galleryJson(res).then(function (data) {
+      if (!res.ok || !data || data.error) {
+        throw new Error((data && data.error) || ('HTTP ' + res.status));
+      }
+      return data;
+    });
+  }).then(function (data) {
+    var wf = data ? data.workflow : null;
+    if (!wf) {
+      galleryToast('Aucun workflow pour ce média.', 'info');
+      return false;
+    }
+    var text = (typeof wf === 'string') ? wf : JSON.stringify(wf, null, 2);
+    var blob = null;
+    var url = '';
+    try {
+      blob = new Blob([text], { type: 'application/json' });
+      url = URL.createObjectURL(blob);
+    } catch (e) { url = ''; }
+    if (!url) {
+      galleryToast('Téléchargement du workflow impossible dans cet environnement.', 'error');
+      return false;
+    }
+    var base = String(item.filename || ('media-' + item.id));
+    var dot = base.lastIndexOf('.');
+    var stem = (dot > 0) ? base.slice(0, dot) : base;
+    try {
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = stem + '.workflow.json';
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      if (document.body) document.body.appendChild(a);
+      a.click();
+      if (a.parentNode) a.parentNode.removeChild(a);
+    } catch (e) { /* environnement sans DOM complet */ }
+    var timer = setTimeout(function () {
+      try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+    }, 5000);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    galleryState.lastWorkflowDownload = { id: item.id, filename: stem + '.workflow.json' };
+    return true;
+  }).catch(function (err) {
+    galleryToast('Workflow indisponible : ' + ((err && err.message) ? err.message : err), 'error');
+    return false;
+  });
 }
 
 function galleryUpdateSelectionLabel(count) {
@@ -4338,6 +5490,7 @@ function galleryUpdateSelectionLabel(count) {
     el.textContent = '';
     el.classList.add('hidden');
   }
+  galleryUpdateStatusBar();
 }
 
 /* ── Résolution d'un item par index (pour la navigation visionneuse) ─────── */
@@ -4400,6 +5553,43 @@ window.AppGallery = {
   restoreExportPrefs: galleryRestoreExportPrefs,
   bindExportControls: galleryBindExportControls,
   renderExportControls: galleryRenderExportControls,
+  // MODALE d'export + capacités serveur + FILE d'export CLIENTE.
+  openExportModal: galleryOpenExportModal,
+  exportFromModal: galleryExportFromModal,
+  enqueueExport: galleryEnqueueExport,
+  exportTargetItems: galleryExportTargetItems,
+  exportCapabilitiesUrl: galleryExportCapabilitiesUrl,
+  loadExportCapabilities: galleryLoadExportCapabilities,
+  supportsMetadata: galleryExportSupportsMetadata,
+  setExportIncludeMetadata: gallerySetExportIncludeMetadata,
+  exportFormatRadios: galleryExportFormatRadios,
+  // RÉGÉNÉRATION des vignettes (suit items[].thumb, sans recharger la liste).
+  regenerateThumbs: galleryRegenerateThumbs,
+  applyThumbRegen: galleryApplyThumbRegen,
+  regenErrorMessage: galleryRegenErrorMessage,
+  thumbRegenUrl: galleryThumbRegenUrl,
+  // WORKFLOW (.json) depuis le panneau d'infos (Blob client, aucune route).
+  downloadWorkflowJson: galleryDownloadWorkflowJson,
+  // FACETTES inline (dossiers + formats) et sémantique des tags (ET/OU).
+  refreshFacets: galleryRefreshFacets,
+  fetchFormats: galleryFetchFormats,
+  formatsUrl: galleryFormatsUrl,
+  renderFolderList: galleryRenderFolderList,
+  renderFormatList: galleryRenderFormatList,
+  toggleFormat: galleryToggleFormat,
+  clearFormats: galleryFormatsClear,
+  foldersSetAll: galleryFoldersSetAll,
+  foldersInvert: galleryFoldersInvert,
+  setTagsMode: gallerySetTagsMode,
+  normalizeTagsMode: galleryNormalizeTagsMode,
+  normalizeQScope: galleryNormalizeQScope,
+  normalizeWorkflowFilter: galleryNormalizeWorkflowFilter,
+  normalizeFormats: galleryNormalizeFormats,
+  formatLabel: galleryFormatLabel,
+  // BARRE D'ÉTAT (X sur total_all) + sauts Récentes / Anciennes.
+  updateStatusBar: galleryUpdateStatusBar,
+  scrollToEdge: galleryScrollToEdge,
+  currentItem: galleryCurrentItem,
   infoFields: galleryInfoFields,
   infoBlocks: galleryInfoBlocks,
   previewFields: galleryPreviewFields,
@@ -4522,6 +5712,13 @@ window.AppGallery = {
     EXPORT_QUALITY_MAX: GALLERY_EXPORT_QUALITY_MAX,
     EXPORT_QUALITY_STEP: GALLERY_EXPORT_QUALITY_STEP,
     EXPORT_QUALITY_DEFAULT: GALLERY_EXPORT_QUALITY_DEFAULT,
+    EXPORT_METADATA_PARAM: GALLERY_EXPORT_METADATA_PARAM,
+    EXPORT_QUEUE_DELAY: GALLERY_EXPORT_QUEUE_DELAY,
+    // FILTRES enrichis (L3) : portée de recherche, sémantique des tags,
+    // disponibilité du workflow (listes fermées = miroir du backend).
+    Q_SCOPES: GALLERY_Q_SCOPES.slice(),
+    TAGS_MODES: GALLERY_TAGS_MODES.slice(),
+    WORKFLOW_FILTERS: GALLERY_WORKFLOW_FILTERS.slice(),
   },
   state: galleryState,
 };

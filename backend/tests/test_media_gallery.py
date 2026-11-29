@@ -983,8 +983,11 @@ def test_list_without_params_is_backward_compatible(client, make_token, media_st
         ids.append(r.get_json()["id"])
 
     body = client.get("/api/media", headers=headers).get_json()
-    assert set(body.keys()) == {"items", "total", "page", "limit"}
+    # ``total_all`` est ADDITIF (barre d'état « X sur Y ») : sans filtre il vaut
+    # ``total``. Aucune clé historique n'a disparu ni changé de sens.
+    assert set(body.keys()) == {"items", "total", "total_all", "page", "limit"}
     assert body["total"] == 3
+    assert body["total_all"] == 3
     assert body["page"] == 1 and body["limit"] == 50
     assert [i["id"] for i in body["items"]] == sorted(ids, reverse=True)  # id DESC historique
 
@@ -993,6 +996,9 @@ def test_list_without_params_is_backward_compatible(client, make_token, media_st
                 "has_prompt", "has_workflow", "kind"):
         assert key in item
     # Champs galerie ajoutés (superset).
+    # ``thumb`` est l'URL HISTORIQUE tant que ``thumb_rev`` vaut 0 (média jamais
+    # régénéré) : aucune régression d'URL pour l'existant.
+    assert item["thumb_rev"] == 0
     assert item["thumb"] == f"/api/media/{item['id']}/thumbnail"
     assert "thumb_available" in item
 

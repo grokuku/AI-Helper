@@ -992,31 +992,12 @@
 
       <!-- Galerie média tab (consultation : grille + vignettes + visionneuse + infos) -->
       <div id="tab-gallery" class="hidden w-full flex-1 flex flex-col overflow-hidden relative">
-        <!-- Barre d'outils : taille d'affichage (alignée sur ComfyUI) + compteurs -->
+        <!-- Barre d'outils : titre + vue (Médias ⇄ Corbeille) + compteurs globaux.
+             Les FILTRES et les OPTIONS D'AFFICHAGE vivent dans la colonne de
+             GAUCHE (#gallery-filters, déplacement DOM à l'identique — aucun id
+             renommé) ; les ACTIONS contextuelles de sélection y vivent aussi. -->
         <div class="px-4 pt-3 pb-2 shrink-0 flex flex-wrap items-center gap-3 border-b border-slate-200 dark:border-slate-700">
           <h2 class="text-sm font-semibold text-slate-800 dark:text-slate-200">Galerie</h2>
-          <div class="flex items-center gap-2 ml-1">
-            <label for="gallery-thumb-size" class="text-xs text-slate-500 dark:text-slate-400">Taille</label>
-            <input type="range" id="gallery-thumb-size" min="80" max="300" step="10" value="150"
-                   class="w-40 h-1 accent-indigo-500" aria-label="Taille d'affichage des vignettes">
-            <span id="gallery-thumb-size-value" class="text-xs text-slate-500 dark:text-slate-400" style="min-width:3rem">150 px</span>
-            <span id="gallery-thumb-resolution" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400"
-                  title="Résolution demandée au serveur pour les vignettes">vignettes 256 px</span>
-            <!-- Affichage des vignettes : Remplir (recadré, DÉFAUT historique) ⇄
-                 Entière (lettrage). Préférence LOCALE : la classe posée sur
-                 #gallery-grid pilote `object-fit` — aucune requête, aucun
-                 re-rendu (les cellules recyclées héritent du CSS). -->
-            <div id="gallery-fit-toggle" class="gallery-view-toggle ml-1" role="group" aria-label="Affichage des vignettes">
-              <button type="button" id="gallery-fit-cover" class="gallery-view-btn is-active"
-                      aria-pressed="true" onclick="gallerySetViewMode('cover')"
-                      title="Remplir la cellule : vignette recadrée si nécessaire"
-                      aria-label="Remplir la cellule (vignettes recadrées)">⛶ Remplir</button>
-              <button type="button" id="gallery-fit-contain" class="gallery-view-btn"
-                      aria-pressed="false" onclick="gallerySetViewMode('contain')"
-                      title="Afficher l'image entière, sans recadrage (lettrage)"
-                      aria-label="Afficher les images entières sans recadrage">▣ Entière</button>
-            </div>
-          </div>
           <!-- Bascule Vue : médias actifs ⇄ corbeille (status=) -->
           <div class="gallery-view-toggle" role="tablist" aria-label="Vue de la galerie">
             <button type="button" id="gallery-view-normal" role="tab" aria-selected="true"
@@ -1034,106 +1015,152 @@
             <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 102.13-9.36L1 10"/></svg>
           </button>
         </div>
-        <!-- Filtres : type / sous-dossier / nom (debounce) / dates / tri -->
-        <div class="px-4 py-2 shrink-0 flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-slate-700 text-xs">
-          <label for="gallery-filter-kind" class="text-slate-500 dark:text-slate-400">Type</label>
-          <select id="gallery-filter-kind" class="gallery-filter-select" aria-label="Filtrer par type">
-            <option value="">Tous</option>
-            <option value="image">Images</option>
-            <option value="video">Vidéos</option>
-            <option value="audio">Audio</option>
-          </select>
-          <button type="button" id="gallery-filter-folders" class="gallery-filter-btn"
-                  aria-haspopup="dialog" aria-label="Filtrer par dossiers" title="Tous les dossiers">Dossiers : tous</button>
-          <button type="button" id="gallery-filter-tags" class="gallery-filter-btn"
-                  aria-haspopup="dialog" aria-label="Filtrer par tags" title="Tous les tags">Tags : tous</button>
-          <button type="button" id="gallery-filter-favorite" class="gallery-filter-btn"
-                  aria-pressed="false" aria-label="Afficher uniquement les favoris" title="Afficher uniquement les favoris">★ Favoris</button>
-          <input id="gallery-search" type="search" placeholder="Rechercher un nom…"
-                 class="gallery-filter-input" aria-label="Rechercher par nom" style="width:13rem">
-          <label for="gallery-filter-from" class="text-slate-500 dark:text-slate-400 ml-1">Du</label>
-          <input id="gallery-filter-from" type="date" class="gallery-filter-input" aria-label="Date de début">
-          <label for="gallery-filter-to" class="text-slate-500 dark:text-slate-400">Au</label>
-          <input id="gallery-filter-to" type="date" class="gallery-filter-input" aria-label="Date de fin">
-          <label for="gallery-filter-sort" class="text-slate-500 dark:text-slate-400 ml-1">Tri</label>
-          <select id="gallery-filter-sort" class="gallery-filter-select" aria-label="Trier la galerie">
-            <option value="created_at_desc">Récents</option>
-            <option value="created_at_asc">Anciens</option>
-            <option value="name_asc">Nom (A→Z)</option>
-            <option value="name_desc">Nom (Z→A)</option>
-            <option value="size_desc">Taille (↓)</option>
-            <option value="size_asc">Taille (↑)</option>
-          </select>
-          <div class="flex-1"></div>
-          <button type="button" onclick="galleryResetFilters()" title="Réinitialiser les filtres"
-                  class="text-xs text-slate-500 hover:text-indigo-500 transition px-2 py-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-600">
-            Réinitialiser
-          </button>
-        </div>
-        <!-- EXPORT : format de fichier + qualité. Rangée PLEINE LARGEUR (comme
-             les filtres) : le choix s'applique à TOUS les téléchargements de la
-             galerie — action rapide d'une cellule, panneau d'infos, visionneuse
-             ET export groupé. « Original » (défaut) ne change rien : aucun
-             paramètre n'est envoyé, le fichier est servi tel quel. Les formats
-             listés sont EXACTEMENT ceux du backend (parité verrouillée par
-             frontend/js/test_gallery_export.mjs). -->
-        <div class="px-4 py-2 shrink-0 flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-slate-700 text-xs"
-             id="gallery-export-bar">
-          <label for="gallery-export-format" class="text-slate-500 dark:text-slate-400">Export</label>
-          <select id="gallery-export-format" class="gallery-filter-select"
-                  aria-label="Format de fichier à l'export"
-                  title="Format de fichier utilisé pour les téléchargements de la galerie">
-            <option value="">Original (sans conversion)</option>
-            <option value="png">PNG</option>
-            <option value="jpg">JPG</option>
-            <option value="webp">WEBP</option>
-            <option value="tiff">TIFF</option>
-          </select>
-          <div id="gallery-export-quality-group" class="hidden items-center gap-2">
-            <label for="gallery-export-quality" class="text-slate-500 dark:text-slate-400">Qualité</label>
-            <input type="range" id="gallery-export-quality" min="10" max="100" step="5" value="90"
-                   class="w-40 h-1 accent-indigo-500" aria-label="Qualité de compression (JPEG / WEBP uniquement)">
-            <span id="gallery-export-quality-value" class="text-xs text-slate-500 dark:text-slate-400"
-                  style="min-width:2rem">90</span>
-          </div>
-          <span id="gallery-export-hint" class="text-[10px] text-slate-400 dark:text-slate-500 flex-1"
-                role="status" aria-live="polite">Fichiers téléchargés tels quels (aucune conversion).</span>
-        </div>
-        <!-- Corps : grille virtualisée (gauche) + colonne droite (infos + actions) -->
+        <!-- Corps : TROIS colonnes — filtres (gauche, largeur fixe) | grille
+             (centre, fluide : `flex-1 min-w-0`) | informations (droite, 300 px).
+             Aucune colonne n'est centrée : l'UI occupe toute la largeur. -->
         <div class="flex-1 flex overflow-hidden min-h-0">
-          <!-- ZONE GALERIE : `min-w-0` = elle PEUT rétrécir sous sa taille de
-               contenu (rangée flex) ; la colonne de droite, elle, garde sa
-               largeur (`shrink-0`). -->
-          <div class="flex-1 relative min-w-0">
-            <!-- Enveloppe PADDÉE autour de #gallery-grid : la brique HolafGrid
-                 calcule ses colonnes sur `container.clientWidth` (PADDING INCLUS)
-                 alors que sa surface vit dans la BOÎTE DE CONTENU — tout padding
-                 posé sur son conteneur fait déborder la dernière colonne (12 px
-                 sous le scrollbar/panneau + barre de défilement horizontale).
-                 Le padding vit donc ICI, JAMAIS sur #gallery-grid. -->
-            <div class="absolute inset-0 p-3">
-              <div id="gallery-grid" class="w-full h-full overflow-y-auto"></div>
-            </div>
-            <div id="gallery-loading" class="absolute inset-0 flex items-center justify-center gap-2 text-sm text-slate-400 dark:text-slate-500">
-              <svg class="w-5 h-5 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
-              Chargement...
-            </div>
-            <div id="gallery-empty" class="hidden absolute inset-0 flex flex-col items-center justify-center text-center">
-              <div class="w-16 h-16 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center mb-4">
-                <svg class="w-8 h-8 text-slate-300 dark:text-slate-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg>
+          <!-- ══ Colonne GAUCHE : FILTRES + OPTIONS + ACTIONS ═════════════════
+               DÉPLACEMENT PUR depuis l'ancienne barre horizontale : tous les
+               `id` d'origine sont conservés à l'identique — `galleryById`,
+               `galleryBindFilterControls` et `galleryRestoreState` continuent de
+               fonctionner sans modification. -->
+          <aside id="gallery-filters" class="shrink-0 overflow-y-auto px-2.5 py-2 space-y-2 border-r border-slate-200 dark:border-slate-700 text-xs"
+                 style="width: 260px; min-width: 220px;" aria-label="Filtres de la galerie">
+            <!-- Recherche + PORTÉE (q_scope) -->
+            <section class="gallery-filter-section">
+              <label for="gallery-search" class="gallery-filter-label">Recherche</label>
+              <input id="gallery-search" type="search" placeholder="Rechercher…"
+                     class="gallery-filter-input gallery-filter-wide" aria-label="Rechercher">
+              <select id="gallery-filter-q-scope" class="gallery-filter-select gallery-filter-wide"
+                      aria-label="Portée de la recherche" title="Où chercher le texte saisi">
+                <option value="filename">Nom du fichier</option>
+                <option value="prompt">Prompt</option>
+                <option value="workflow">Workflow</option>
+                <option value="all">Partout</option>
+              </select>
+            </section>
+            <!-- Type + Tri -->
+            <section class="gallery-filter-section">
+              <label for="gallery-filter-kind" class="gallery-filter-label">Type</label>
+              <select id="gallery-filter-kind" class="gallery-filter-select gallery-filter-wide" aria-label="Filtrer par type">
+                <option value="">Tous</option>
+                <option value="image">Images</option>
+                <option value="video">Vidéos</option>
+                <option value="audio">Audio</option>
+              </select>
+              <label for="gallery-filter-sort" class="gallery-filter-label">Tri</label>
+              <select id="gallery-filter-sort" class="gallery-filter-select gallery-filter-wide" aria-label="Trier la galerie">
+                <option value="created_at_desc">Récents</option>
+                <option value="created_at_asc">Anciens</option>
+                <option value="name_asc">Nom (A→Z)</option>
+                <option value="name_desc">Nom (Z→A)</option>
+                <option value="size_desc">Taille (↓)</option>
+                <option value="size_asc">Taille (↑)</option>
+              </select>
+            </section>
+            <!-- Plage de dates -->
+            <section class="gallery-filter-section">
+              <span class="gallery-filter-label">Plage de dates</span>
+              <div class="gallery-filter-row">
+                <label for="gallery-filter-from" class="gallery-filter-sub">Du</label>
+                <input id="gallery-filter-from" type="date" class="gallery-filter-input" aria-label="Date de début">
               </div>
-              <p class="text-sm text-slate-500 dark:text-slate-400">Aucun média pour l'instant</p>
-            </div>
-            <div id="gallery-error" class="hidden absolute inset-0 flex items-center justify-center text-sm text-rose-500 dark:text-rose-400 text-center px-6"></div>
-          </div>
-          <!-- Colonne de droite : panneau d'informations (haut, défilable) + barre
-               d'actions de sélection EN PIED. La barre vit DANS la colonne : son
-               apparition/disparition ne change que la hauteur du panneau, JAMAIS
-               celle de la grille → aucun reflow du layout principal. -->
-          <div id="gallery-side" class="shrink-0 flex flex-col border-l border-slate-200 dark:border-slate-700" style="width: 320px; min-width: 200px;">
-            <aside id="gallery-info" class="flex-1 overflow-y-auto min-h-0"></aside>
-            <!-- Barre d'actions contextuelle (≥1 sélection) : en pied de colonne -->
-            <div id="gallery-actions" class="hidden shrink-0 px-3 py-3 flex flex-col gap-2 bg-indigo-50 dark:bg-indigo-900/20 border-t border-indigo-100 dark:border-indigo-900/40">
+              <div class="gallery-filter-row">
+                <label for="gallery-filter-to" class="gallery-filter-sub">Au</label>
+                <input id="gallery-filter-to" type="date" class="gallery-filter-input" aria-label="Date de fin">
+              </div>
+            </section>
+            <!-- Disponibilité du WORKFLOW (un seul toggle : ?has_workflow=1|0) -->
+            <section class="gallery-filter-section">
+              <label for="gallery-filter-workflow" class="gallery-filter-label">Workflow</label>
+              <select id="gallery-filter-workflow" class="gallery-filter-select gallery-filter-wide"
+                      aria-label="Disponibilité du workflow">
+                <option value="">Indifférent</option>
+                <option value="1">Avec workflow</option>
+                <option value="0">Sans workflow</option>
+              </select>
+              <button type="button" id="gallery-filter-favorite" class="gallery-filter-btn"
+                      aria-pressed="false" aria-label="Afficher uniquement les favoris" title="Afficher uniquement les favoris">★ Favoris</button>
+            </section>
+            <!-- Tags : multi-sélection (modale) + sémantique ET / OU -->
+            <section class="gallery-filter-section">
+              <span class="gallery-filter-label">Tags</span>
+              <button type="button" id="gallery-filter-tags" class="gallery-filter-btn"
+                      aria-haspopup="dialog" aria-label="Filtrer par tags" title="Tous les tags">Tags : tous</button>
+              <div id="gallery-tags-mode" class="gallery-view-toggle" role="group" aria-label="Sémantique du filtre tags">
+                <button type="button" id="gallery-tags-mode-any" class="gallery-view-btn is-active" aria-pressed="true"
+                        onclick="gallerySetTagsMode('any')" title="Au moins un des tags sélectionnés (OU)">OU</button>
+                <button type="button" id="gallery-tags-mode-all" class="gallery-view-btn" aria-pressed="false"
+                        onclick="gallerySetTagsMode('all')" title="Tous les tags sélectionnés (ET)">ET</button>
+              </div>
+            </section>
+            <!-- Dossiers INLINE (liste + compteurs serveur — plus de modale) -->
+            <section class="gallery-filter-section">
+              <div class="gallery-filter-row">
+                <span class="gallery-filter-label">Dossiers</span>
+                <!-- Sélection MULTIPLE en modale : chemin secondaire (la liste
+                     inline ci-dessous est le chemin principal). L'id historique
+                     est CONSERVÉ à l'identique (déplacement pur). -->
+                <button type="button" id="gallery-filter-folders" class="gallery-filter-btn"
+                        aria-haspopup="dialog" aria-label="Filtrer par dossiers" title="Tous les dossiers">Dossiers…</button>
+                <div class="gallery-folders-actions">
+                  <button type="button" class="gallery-folders-action" title="Tout sélectionner" onclick="galleryFoldersSetAll(true)">Tout</button>
+                  <button type="button" class="gallery-folders-action" title="Ne rien sélectionner" onclick="galleryFoldersSetAll(false)">Aucun</button>
+                  <button type="button" class="gallery-folders-action" title="Inverser la sélection" onclick="galleryFoldersInvert()">Inverser</button>
+                </div>
+              </div>
+              <div id="gallery-folder-list" class="gallery-folder-inline" role="group" aria-label="Filtrer par dossiers"></div>
+            </section>
+            <!-- Formats INLINE (grille de cases + compteurs serveur) -->
+            <section class="gallery-filter-section">
+              <div class="gallery-filter-row">
+                <span class="gallery-filter-label">Formats</span>
+                <div class="gallery-folders-actions">
+                  <button type="button" class="gallery-folders-action" title="Aucun format filtré" onclick="galleryFormatsClear()">Aucun</button>
+                </div>
+              </div>
+              <div id="gallery-format-list" class="gallery-format-grid" role="group" aria-label="Filtrer par formats"></div>
+            </section>
+            <!-- Options d'AFFICHAGE : taille (slider ComfyUI) + Remplir/Entière -->
+            <section class="gallery-filter-section">
+              <span class="gallery-filter-label">Affichage</span>
+              <div class="flex items-center gap-2 ml-1">
+                <label for="gallery-thumb-size" class="gallery-filter-sub">Taille</label>
+                <input type="range" id="gallery-thumb-size" min="80" max="300" step="10" value="150"
+                       class="w-full h-1 accent-indigo-500" aria-label="Taille d'affichage des vignettes">
+                <span id="gallery-thumb-size-value" class="gallery-filter-sub" style="min-width:3rem">150 px</span>
+                <!-- Affichage des vignettes : Remplir (recadré, DÉFAUT historique) ⇄
+                     Entière (lettrage). Préférence LOCALE : la classe posée sur
+                     #gallery-grid pilote `object-fit` — aucune requête, aucun
+                     re-rendu (les cellules recyclées héritent du CSS). -->
+                <div id="gallery-fit-toggle" class="gallery-view-toggle ml-1" role="group" aria-label="Affichage des vignettes">
+                  <button type="button" id="gallery-fit-cover" class="gallery-view-btn is-active"
+                          aria-pressed="true" onclick="gallerySetViewMode('cover')"
+                          title="Remplir la cellule : vignette recadrée si nécessaire"
+                          aria-label="Remplir la cellule (vignettes recadrées)">⛶ Remplir</button>
+                  <button type="button" id="gallery-fit-contain" class="gallery-view-btn"
+                          aria-pressed="false" onclick="gallerySetViewMode('contain')"
+                          title="Afficher l'image entière, sans recadrage (lettrage)"
+                          aria-label="Afficher les images entières sans recadrage">▣ Entière</button>
+                </div>
+                <span id="gallery-thumb-resolution" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400"
+                      title="Résolution demandée au serveur pour les vignettes">vignettes 256 px</span>
+              </div>
+            </section>
+            <!-- ACTIONS globales (export, miniatures, réinitialisation) -->
+            <section class="gallery-filter-section">
+              <span class="gallery-filter-label">Actions</span>
+              <div class="flex flex-wrap items-center gap-2">
+                <button type="button" id="gallery-action-open-export" onclick="galleryOpenExportModal()"
+                        class="gallery-action-btn" title="Choisir le format d'export (PNG / JPG / WEBP / TIFF)">⤓ Exporter…</button>
+                <button type="button" id="gallery-action-regenerate-thumbs" onclick="galleryRegenerateThumbs()"
+                        class="gallery-action-btn" title="Régénérer les vignettes de la sélection (ou de tout)">⟳ Regen miniatures</button>
+                <button type="button" onclick="galleryResetFilters()" title="Réinitialiser les filtres"
+                        class="gallery-action-btn">Réinitialiser</button>
+              </div>
+            </section>
+            <!-- Barre d'ACTIONS de SÉLECTION (visible dès 1 média sélectionné) -->
+            <div id="gallery-actions" class="hidden shrink-0 px-3 py-3 flex flex-col gap-2 rounded-lg bg-indigo-50 dark:bg-indigo-900/20 border border-indigo-100 dark:border-indigo-900/40">
               <span id="gallery-actions-label" class="text-xs font-medium text-indigo-600 dark:text-indigo-300"></span>
               <div class="flex flex-wrap items-center gap-2">
                 <button type="button" id="gallery-action-download" data-gallery-action onclick="galleryBulkDownload()"
@@ -1162,8 +1189,98 @@
               </div>
               <div id="gallery-autotag-progress" class="hidden text-xs font-medium text-indigo-600 dark:text-indigo-300" role="status" aria-live="polite"></div>
             </div>
+          </aside>
+          <!-- ══ Colonne CENTRALE : la GRILLE (fluide) ══════════════════════════
+               `min-w-0` = elle PEUT rétrécir sous sa taille de contenu (rangée
+               flex) ; la colonne de droite, elle, garde sa largeur (`shrink-0`). -->
+          <div class="flex-1 relative min-w-0">
+            <!-- Enveloppe PADDÉE autour de #gallery-grid : la brique HolafGrid
+                 calcule ses colonnes sur `container.clientWidth` (PADDING INCLUS)
+                 alors que sa surface vit dans la BOÎTE DE CONTENU — tout padding
+                 posé sur son conteneur fait déborder la dernière colonne (12 px
+                 sous le scrollbar/panneau + barre de défilement horizontale).
+                 Le padding vit donc ICI, JAMAIS sur #gallery-grid. -->
+            <div class="absolute inset-0 p-3">
+              <div id="gallery-grid" class="w-full h-full overflow-y-auto"></div>
+            </div>
+            <div id="gallery-loading" class="absolute inset-0 flex items-center justify-center gap-2 text-sm text-slate-400 dark:text-slate-500">
+              <svg class="w-5 h-5 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
+              Chargement...
+            </div>
+            <div id="gallery-empty" class="hidden absolute inset-0 flex flex-col items-center justify-center text-center">
+              <div class="w-16 h-16 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center mb-4">
+                <svg class="w-8 h-8 text-slate-300 dark:text-slate-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg>
+              </div>
+              <p class="text-sm text-slate-500 dark:text-slate-400">Aucun média pour l'instant</p>
+            </div>
+            <div id="gallery-error" class="hidden absolute inset-0 flex items-center justify-center text-sm text-rose-500 dark:text-rose-400 text-center px-6"></div>
+          </div>
+          <!-- ══ Colonne DROITE : panneau d'informations (défilable) ═══════════
+               300 px : largeur alignée sur la galerie ComfyUI. La barre
+               d'actions de sélection n'est PLUS ici (elle vit dans la colonne de
+               gauche) : l'apparition/disparition de la sélection ne change donc
+               jamais la hauteur de la grille. -->
+          <div id="gallery-side" class="shrink-0 flex flex-col border-l border-slate-200 dark:border-slate-700" style="width: 300px; min-width: 200px;">
+            <aside id="gallery-info" class="flex-1 overflow-y-auto min-h-0"></aside>
           </div>
         </div>
+        <!-- Barre d'ÉTAT : X médias affichés (fenêtre visible) SUR Y médias de
+             l'univers courant (`total_all`, hors filtres, dans la portée de
+             statut) + sélection. AUCUN compteur de miniatures : le web ne
+             génère rien en fond, l'afficher serait un mensonge. Les pilules
+             « Récentes » / « Anciennes » DÉFILENT, elles ne filtrent pas. -->
+        <footer id="gallery-statusbar" class="shrink-0 flex flex-wrap items-center gap-3 px-4 py-1.5 border-t border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 text-xs text-slate-500 dark:text-slate-400">
+          <span id="gallery-statusbar-count" role="status" aria-live="polite">Affichage de 0 sur 0</span>
+          <span id="gallery-statusbar-selection">Sélectionnés : 0</span>
+          <div class="flex-1"></div>
+          <button type="button" id="gallery-goto-newest" class="gallery-statusbar-pill" onclick="galleryScrollToEdge('newest')"
+                  title="Défiler jusqu'au média le plus récent">↑ Récentes</button>
+          <button type="button" id="gallery-goto-oldest" class="gallery-statusbar-pill" onclick="galleryScrollToEdge('oldest')"
+                  title="Défiler jusqu'au média le plus ancien">↓ Anciennes</button>
+        </footer>
+        <!-- MODÈLE de la MODALE D'EXPORT (L1). Le contenu d'un <template> est
+             INERTE : aucun de ses `id` n'existe tant que galleryOpenExportModal()
+             ne l'a pas cloné dans la brique holaf-modal. Les valeurs de radio
+             sont EXACTEMENT GALLERY_EXPORT_FORMATS (parité verrouillée par
+             frontend/js/test_gallery_export.mjs). -->
+        <template id="gallery-export-template">
+          <form id="gallery-export-form" class="gallery-export-form">
+            <!-- VOCABULAIRE d'export : déclaré ICI, une seule fois, sous forme de
+                 <select>. C'est la déclaration HTML que le test INTER-HÔTES du
+                 backend (test_export_format_parity_cross_host.py) épingle sur
+                 `EXPORT_IMAGE_FORMATS` — d'où sa forme de <select> même si la
+                 modale affiche des RADIOS. Il n'est JAMAIS rendu : à l'ouverture,
+                 galleryOpenExportModal() le remplace par un groupe de radios
+                 construit à partir de SES options (mêmes valeurs, même ordre,
+                 mêmes libellés), puis le retire du DOM. -->
+            <select id="gallery-export-format" class="gallery-export-model" hidden aria-hidden="true" tabindex="-1">
+              <option value="">Original (sans conversion)</option>
+              <option value="png">PNG</option>
+              <option value="jpg">JPG</option>
+              <option value="webp">WEBP</option>
+              <option value="tiff">TIFF</option>
+            </select>
+            <fieldset id="gallery-export-format-radios" class="gallery-export-fieldset">
+              <legend class="gallery-export-legend">Format du fichier</legend>
+            </fieldset>
+            <div id="gallery-export-quality-group" class="gallery-export-quality">
+              <div class="gallery-export-quality-row">
+                <label for="gallery-export-quality" class="gallery-export-label">Qualité (JPG / WEBP)</label>
+                <input type="range" id="gallery-export-quality" min="10" max="100" step="5" value="90"
+                       class="gallery-export-range" aria-label="Qualité de compression (JPG / WEBP uniquement)">
+                <span id="gallery-export-quality-value" class="gallery-export-quality-value">90</span>
+              </div>
+              <p id="gallery-export-quality-note" class="gallery-export-note"></p>
+            </div>
+            <label class="gallery-export-choice" for="gallery-export-metadata">
+              <input type="checkbox" id="gallery-export-metadata">
+              <span>Inclure prompt et workflow</span>
+            </label>
+            <p id="gallery-export-metadata-hint" class="gallery-export-note"></p>
+            <p id="gallery-export-hint" class="gallery-export-note" role="status" aria-live="polite"></p>
+            <p id="gallery-export-queue-hint" class="gallery-export-note"></p>
+          </form>
+        </template>
       </div>
 
     </div>

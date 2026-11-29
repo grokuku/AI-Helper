@@ -335,12 +335,18 @@ def test_list_filter_favorite_combines_with_others(client, make_token, media_sto
 
 
 def test_default_list_contract_unchanged(client, make_token, media_storage):
-    """Sans paramètre, le contrat de la liste reste inchangé (+ champ favorite)."""
+    """Sans paramètre, le contrat de la liste reste inchangé (+ champ favorite).
+
+    Seule évolution admise : ``total_all`` — clé ADDITIVE (total hors filtres,
+    pour la barre d'état « X sur Y »), qui vaut ``total`` quand aucun filtre
+    n'est posé. Aucune clé historique n'est retirée ni renommée.
+    """
     headers = _headers(make_token, "fav-reg")
     ids = [_upload(client, headers, f"d{i}".encode(), filename=f"f{i}") for i in range(3)]
 
     body = client.get("/api/media", headers=headers).get_json()
-    assert set(body.keys()) == {"items", "total", "page", "limit"}
+    assert set(body.keys()) == {"items", "total", "total_all", "page", "limit"}
     assert body["total"] == 3
+    assert body["total_all"] == 3
     assert [i["id"] for i in body["items"]] == sorted(ids, reverse=True)
     assert body["items"][0]["favorite"] is False

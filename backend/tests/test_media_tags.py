@@ -540,12 +540,16 @@ def test_soft_delete_keeps_tags(client, make_token, media_storage):
 # ── 9. Non-régression du contrat ───────────────────────────────────────
 
 def test_default_list_contract_unchanged(client, make_token, media_storage):
-    """Sans paramètre, le contrat de la liste reste inchangé (+ champ tags)."""
+    """Sans paramètre, le contrat de la liste reste inchangé (+ champ tags).
+
+    ``total_all`` est ADDITIF (total hors filtres) et vaut ``total`` ici.
+    """
     headers = _headers(make_token, "tag-reg")
     ids = [_upload(client, headers, f"d{i}".encode(), filename=f"f{i}") for i in range(3)]
     body = client.get("/api/media", headers=headers).get_json()
-    assert set(body.keys()) == {"items", "total", "page", "limit"}
+    assert set(body.keys()) == {"items", "total", "total_all", "page", "limit"}
     assert body["total"] == 3
+    assert body["total_all"] == 3
     assert [i["id"] for i in body["items"]] == sorted(ids, reverse=True)
     assert body["items"][0]["tags"] == []
 

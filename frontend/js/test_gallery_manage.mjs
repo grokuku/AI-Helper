@@ -53,15 +53,9 @@ const dom = new JSDOM(`<!doctype html><html><body>
       <option value="size_desc">Taille (↓)</option>
     </select>
     <div class="gallery-body">
-      <div id="gallery-main">
-        <div id="gallery-grid"></div>
-        <div id="gallery-loading"></div>
-        <div id="gallery-empty" class="hidden"></div>
-        <div id="gallery-error" class="hidden"></div>
-      </div>
-      <!-- Colonne de droite : infos + barre d'actions EN PIED (reflète index.html) -->
-      <div id="gallery-side">
-        <aside id="gallery-info"></aside>
+      <!-- Colonne de GAUCHE : filtres + barre d'ACTIONS de sélection (L2) —
+           reflète index.html (la barre a quitté la colonne de droite). -->
+      <aside id="gallery-filters">
         <div id="gallery-actions" class="hidden">
           <span id="gallery-actions-label"></span>
           <button id="gallery-action-download" data-gallery-action>⤓ Télécharger</button>
@@ -70,6 +64,16 @@ const dom = new JSDOM(`<!doctype html><html><body>
           <button id="gallery-action-restore" data-gallery-action class="hidden">♻ Restaurer</button>
           <button id="gallery-action-purge" data-gallery-action class="hidden">✖ Purger</button>
         </div>
+      </aside>
+      <div id="gallery-main">
+        <div id="gallery-grid"></div>
+        <div id="gallery-loading"></div>
+        <div id="gallery-empty" class="hidden"></div>
+        <div id="gallery-error" class="hidden"></div>
+      </div>
+      <!-- Colonne de droite : panneau d'informations SEUL (reflète index.html) -->
+      <div id="gallery-side">
+        <aside id="gallery-info"></aside>
       </div>
     </div>
   </div>
@@ -526,14 +530,21 @@ ok(!actionsBar().classList.contains("hidden"), "barre d'actions visible");
 ok(!window.document.getElementById("gallery-action-delete").classList.contains("hidden"), "vue Médias : bouton Supprimer visible");
 ok(window.document.getElementById("gallery-action-restore").classList.contains("hidden"), "vue Médias : Restaurer masqué");
 ok(window.document.getElementById("gallery-action-purge").classList.contains("hidden"), "vue Médias : Purger masqué");
-// EMPLACEMENT : la barre est EN PIED DE LA COLONNE DE DROITE (#gallery-side),
-// pas un bandeau au-dessus de la grille → son apparition ne décale pas la grille.
+// EMPLACEMENT (L2) : la barre vit dans la COLONNE DE GAUCHE (#gallery-filters),
+// plus dans la colonne de droite ; elle reste HORS de la zone de la grille, donc
+// son apparition ne décale jamais la grille.
 {
+  const filtersEl = window.document.getElementById("gallery-filters");
   const sideEl = window.document.getElementById("gallery-side");
   const mainEl = window.document.getElementById("gallery-main");
+  ok(!!filtersEl, "colonne de gauche (#gallery-filters) présente dans le DOM");
   ok(!!sideEl, "colonne de droite (#gallery-side) présente dans le DOM");
-  eq(actionsBar().parentElement, sideEl, "barre d'actions enfant direct de #gallery-side (colonne droite)");
-  ok(sideEl.contains(window.document.getElementById("gallery-info")), "même colonne que #gallery-info");
+  eq(actionsBar().parentElement, filtersEl,
+    "barre d'actions enfant direct de #gallery-filters (colonne de gauche)");
+  ok(!sideEl.contains(actionsBar()),
+    "[négatif] la barre n'est plus dans la colonne de droite (elle a déménagé en L2)");
+  ok(sideEl.contains(window.document.getElementById("gallery-info")),
+    "la colonne de droite ne contient plus que le panneau d'infos");
   ok(!mainEl.contains(actionsBar()), "[négatif] la barre n'est PAS dans la zone de la grille → aucun reflow");
   ok(!mainEl.contains(sideEl), "[négatif] la colonne droite est hors de la zone de la grille");
   ok(!actionsBar().classList.contains("hidden"), "barre visible avec 1 sélection");
