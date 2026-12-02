@@ -39,14 +39,26 @@ def user_settings():
 
 @app.route('/api/admin/users', methods=['GET'])
 def admin_users():
-    """Liste tous les utilisateurs (admin seulement)."""
+    """Liste tous les utilisateurs (admin seulement).
+
+    Contrat ADDITIF : les clés historiques restent toutes présentes
+    (``last_login`` notamment), et deux clés de dernière activité s'ajoutent :
+
+    - ``last_seen_web_at`` : dernière requête servie via le cookie de session
+      (``NULL`` = jamais vu depuis l'ajout de la colonne) ;
+    - ``last_seen_api_at`` : dernière requête authentifiée par Bearer (les
+      nodes tournent).
+
+    Les dates sont laissées BRUTES (``YYYY-MM-DD HH:MM:SS`` UTC, format
+    SQLite) : le formatage relatif et absolu est fait par le frontend.
+    """
     try:
         guard = _admin_required()
         if guard:
             return guard
         conn = get_db()
         cur = conn.cursor()
-        cur.execute('SELECT id, username, display_name, avatar, role, guild_nickname, created_at, last_login FROM users ORDER BY role, username')
+        cur.execute('SELECT id, username, display_name, avatar, role, guild_nickname, created_at, last_login, last_seen_web_at, last_seen_api_at FROM users ORDER BY role, username')
         users = [dict(r) for r in cur.fetchall()]
         conn.close()
         return jsonify(users)

@@ -45,7 +45,9 @@ def _create_tables(conn):
             settings TEXT DEFAULT '{}',
             guild_nickname TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            last_login TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            last_login TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            last_seen_web_at TIMESTAMP,
+            last_seen_api_at TIMESTAMP
         )
     """)
     conn.execute("""
@@ -247,7 +249,19 @@ def _migrate_users(conn):
     """Migrations pour la table users.
 
     Ajoute les colonnes ``role``, ``settings``, ``guild_nickname``,
-    ``api_token``, ``api_token_hash`` et ``api_token_created_at`` si absentes.
+    ``api_token``, ``api_token_hash``, ``api_token_created_at`` et les deux
+    horodatages de dernière activité (``last_seen_web_at`` / ``last_seen_api_at``)
+    si absentes.
+
+    ``last_seen_web_at``     : dernière requête servie via le COOKIE de session
+        (l'utilisateur se sert du site).
+    ``last_seen_api_at``     : dernière requête authentifiée par Bearer (ses
+        nodes ComfyUI tournent).
+    Les deux valent ``NULL`` pour les lignes EXISTANTES (aucun backfill : on
+    ne connaît pas leur dernière activité, ``last_login`` sert de repli à
+    l'affichage). ``ALTER TABLE ... ADD COLUMN`` sans DEFAULT est idempotent
+    par la garde ``PRAGMA table_info`` ci-dessous — aucune reconstruction de
+    table, donc aucune perte de données ni de contraintes.
 
     Args:
         conn (sqlite3.Connection): La connexion SQLite active.
@@ -260,6 +274,8 @@ def _migrate_users(conn):
         ("api_token", "NULL"),
         ("api_token_hash", "NULL"),
         ("api_token_created_at", "NULL"),
+        ("last_seen_web_at", "NULL"),
+        ("last_seen_api_at", "NULL"),
     ]:
         if col not in cols_users:
             conn.execute(f"ALTER TABLE users ADD COLUMN {col} TEXT DEFAULT {default}")

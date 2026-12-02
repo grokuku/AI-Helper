@@ -118,10 +118,20 @@ def auth_me():
     # Essayer d'abord la session
     user = get_logged_user()
     if user:
+        # Traçage web : /api/auth/me est appelée au chargement de la page.
+        g.user_id = user.get("id")
+        _note_user_activity()
         return jsonify(user)
     # Essayer le Bearer token
     user_id = _authenticate_via_token()
     if user_id:
+        # Cette route appelle ``_authenticate_via_token`` DIRECTEMENT (elle
+        # contourne donc ``_login_required``). C'est pourtant LA route que les
+        # nodes utilisent pour vérifier leur clé : sans ce traçage, une clé
+        # valide mais jamais utilisée ailleurs n'apparaîtrait jamais dans
+        # « Dernière activité nodes ».
+        g.user_id = user_id
+        _note_user_activity()
         try:
             conn = get_db()
             row = conn.execute(

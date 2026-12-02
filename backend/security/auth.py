@@ -274,6 +274,115 @@ def _sync_session_user(user_id: str):
                 conn.close()
 
 
+# ── Traçage de la dernière activité (web / api) ───────────────────────
+#
+# DEUX horodatages, parce que ce sont DEUX informations différentes :
+#   - ``last_seen_web_at`` : l'utilisateur s'est-il servi du SITE (requête
+#     servie via le cookie de session Flask) ?
+#   - ``last_seen_api_at`` : ses NODES ComfyUI tournent-ils (requête
+#     authentifiée par Bearer) ?
+# Les confondre ferait perdre la plus utile des deux (« qui se sert vraiment
+# du pack ? »). ``last_login`` (callback OAuth Discord) reste distinct : c'est
+# une CONNEXION, pas une activité — il n'est donc pas écrit ici.
+#
+# Écriture THROTTLÉE (``_ACTIVITY_THROTTLE_S`` s par couple (user_id, kind)) :
+# un client ComfyUI peut émettre plusieurs requêtes par seconde (ouverture de
+# galerie, albums). En régime établi la galerie web ne fait que ~6 req/min,
+# donc 60 s ne coûtent aucune information utile et évitent la rafale.
+# AUCUN réglage fichier/env : c'est une constante du module (rien à
+# configurer). Un réglage deviendrait nécessaire ? Il devrait vivre dans le
+# panneau admin (table ``app_settings``), jamais dans un ``.env``.
+_ACTIVITY_THROTTLE_S = 60
+_ACTIVITY_LAST_WRITE: dict[tuple[str, str], float] = {}
+_ACTIVITY_COLUMN_BY_KIND = {"web": "last_seen_web_at", "api": "last_seen_api_at"}
+
+
+def _activity_kind() -> str:
+    """Type d'appel courant : ``"web"`` (cookie de session) ou ``"api"`` (Bearer).
+
+    ``session.get("user")`` présent ⇒ appel navigateur ; sinon ⇒ Bearer.
+
+    ⚠️ Faux positif résiduel CONNU : le frontend web émet AUSSI des appels
+    Bearer pour ses tâches de fond (``frontend/js/app-preview.js``, toutes les
+    5 s). Un onglet ouvert avec un cookie expiré est donc classé « api ».
+    Conséquence bénigne (au pire une visite web récente apparaît côté nodes),
+    mais à garder en tête avant d'interpréter ``last_seen_api_at``.
+
+    Returns:
+        str: ``"web"`` ou ``"api"``.
+    """
+    with contextlib.suppress(Exception):
+        if session.get("user"):
+            return "web"
+    return "api"
+
+
+def _touch_user_activity(user_id: str | None = None, kind: str | None = None,
+                         now: float | None = None) -> bool:
+    """Trace la dernière activité de ``user_id``, de façon THROTTLÉE et BEST-EFFORT.
+
+    Ne lève JAMAIS : le traçage ne doit pas faire échouer la requête qu'il
+    accompagne (base verrouillée, table absente, disque plein…). L'appelant
+    peut donc la considérer comme une opération purement optionnelle.
+
+    Args:
+        user_id (str | None): L'utilisateur. ``None`` ⇒ ``g.user_id``.
+        kind (str | None): ``"web"`` ou ``"api"``. ``None`` ⇒ déduit de la
+            session (cf. ``_activity_kind``).
+        now (float | None): Horodatage epoch injectable (tests), sinon courant.
+
+    Returns:
+        bool: ``True`` si la BDD a été mise à jour, ``False`` si l'écriture a
+            été sautée (throttle) ou a échoué.
+    """
+    user_id = user_id if user_id is not None else getattr(g, "user_id", None)
+    if not user_id:
+        return False
+    kind = kind or _activity_kind()
+    column = _ACTIVITY_COLUMN_BY_KIND.get(kind)
+    if column is None:  # kind inconnu : ne rien écrire plutôt que deviner
+        return False
+    now = time.time() if now is None else now
+    key = (str(user_id), kind)
+    if now - _ACTIVITY_LAST_WRITE.get(key, 0.0) < _ACTIVITY_THROTTLE_S:
+        return False
+    conn = None
+    try:
+        conn = get_db()
+        # ``column`` vient d'un dict littéral (whitelist), jamais d'une entrée
+        # utilisateur : aucun risque d'injection SQL.
+        conn.execute(
+            f"UPDATE users SET {column} = datetime('now') WHERE id = ?",
+            (user_id,),
+        )
+        conn.commit()
+    except Exception:
+        # Jamais bloquant : on retentera à la prochaine requête.
+        logging.debug("traçage d'activité ignoré (%s)", column, exc_info=True)
+        return False
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+    _ACTIVITY_LAST_WRITE[key] = now
+    return True
+
+
+def _note_user_activity():
+    """Trace l'activité de l'utilisateur courant, UNE seule fois par requête.
+
+    ``_login_required`` est empilé par les guards (``_admin_required``,
+    ``_kw_editor_required``) et ``_get_current_user_id`` est appelé plusieurs
+    fois par requête : sans la garde ``g._activity_touched`` on écrirait
+    plusieurs fois pour la même requête.
+    """
+    if getattr(g, "_activity_touched", False):
+        return
+    g._activity_touched = True
+    with contextlib.suppress(Exception):
+        _touch_user_activity(getattr(g, "user_id", None))
+
+
 # ── Login guards ───────────────────────────────────────────────────────
 
 def _login_required():
@@ -292,6 +401,12 @@ def _login_required():
         }), 401
     g.user_id = user_id
     _sync_session_user(user_id)
+    # Dernière activité web/api — APRÈS ``_sync_session_user`` pour que la ligne
+    # ``users`` existe déjà (première connexion) : sinon l'UPDATE toucherait
+    # 0 ligne. Best-effort : ne peut jamais faire échouer la requête.
+    # Volontairement PAS dans ``_sync_session_user`` : il retourne
+    # immédiatement sans session (l.243-245) et serait donc aveugle au Bearer.
+    _note_user_activity()
     return None
 
 

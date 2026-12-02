@@ -214,8 +214,15 @@ def _log_request_start():
     ce qui ferait fuiter l'identité d'une requête vers la suivante (l'environ-
     nement de production crée un contexte frais par requête, mais cette
     précaution est gratuite et robuste partout).
+
+    Le marqueur ``_activity_touched`` (traçage de la dernière activité, cf.
+    ``security.auth._note_user_activity``) est purgé pour la MÊME raison : il
+    est « une seule fois par requête », donc il ne doit jamais survivre à la
+    requête qui l'a posé.
     """
     g.pop('user_id', None)
+    g.pop('_activity_touched', None)
+    g.pop('_activity_request', None)
     g.request_start_time = time.time()
     logger.debug("→ %s %s", request.method, request.path)
 

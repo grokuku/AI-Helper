@@ -507,6 +507,59 @@
       return d.toLocaleString(apiTokensLang() === 'en' ? 'en-US' : 'fr-FR');
     }
 
+    // ── Dernière visite / dernière activité nodes (liste des membres) ────
+    // DEUX informations DISTINCTES, jamais fusionnées :
+    //   - « Dernière visite »        : users.last_seen_web_at (cookie de
+    //     session) — repli sur users.last_login (connexion Discord) pour les
+    //     comptes créés AVANT l'ajout de la colonne, sinon ils afficheraient
+    //     tous « jamais » alors qu'ils se sont connectés ;
+    //   - « Dernière activité nodes » : users.last_seen_api_at (requêtes
+    //     Bearer, c'est-à-dire les nodes ComfyUI qui tournent).
+    // Affichage RELATIF (lisible en un coup d'œil), date ABSOLUE dans le
+    // title. NULL ⇒ « jamais » (jamais de champ vide, jamais 1970).
+    var MEMBER_ACTIVITY_LABELS = {
+      web: 'Dernière visite',
+      api: 'Dernière activité nodes'
+    };
+
+    // Horodatage SQLite (UTC, « YYYY-MM-DD HH:MM:SS ») → Date, ou null.
+    function _parseActivityDate(value) {
+      if (!value) return null;
+      var s = String(value);
+      var d = new Date(s.indexOf('T') >= 0 ? s : s.replace(' ', 'T') + 'Z');
+      if (isNaN(d.getTime())) d = new Date(s);
+      if (isNaN(d.getTime())) return null;
+      return d;
+    }
+
+    // « à l'instant », « il y a 3 min », « il y a 2 h », « hier »,
+    // « il y a 12 jours » ou « jamais » (valeur NULL / illisible).
+    function _relativeActivity(value, nowMs) {
+      var d = _parseActivityDate(value);
+      if (!d) return 'jamais';
+      var now = (typeof nowMs === 'number') ? nowMs : Date.now();
+      var diff = now - d.getTime();
+      if (diff < 0) diff = 0; // horloge en avance : jamais de « dans -2 min »
+      var mins = Math.floor(diff / 60000);
+      if (mins < 1) return "à l'instant";
+      if (mins < 60) return 'il y a ' + mins + ' min';
+      var hours = Math.floor(mins / 60);
+      if (hours < 24) return 'il y a ' + hours + ' h';
+      var days = Math.floor(hours / 24);
+      if (days < 2) return 'hier';
+      return 'il y a ' + days + ' jours';
+    }
+
+    // Cellule unique : libellé + relatif affichés, absolu dans le title.
+    function _activityCell(kind, value) {
+      var label = MEMBER_ACTIVITY_LABELS[kind] || String(kind);
+      var absolute = _formatTokenDate(value) || 'jamais';
+      return '<span data-activity="' + escapeHtml(String(kind)) + '"'
+        + ' title="' + escapeHtml(label + ' : ' + absolute) + '">'
+        + escapeHtml(label) + ' : ' + escapeHtml(_relativeActivity(value))
+        + '</span>';
+    }
+
     function renderApiTokens(tokens) {
       var list = document.getElementById('api-tokens-list');
       if (!list) return;
@@ -760,9 +813,20 @@
             actions += ' <button class="text-xs text-rose-500 hover:text-rose-400 transition" onclick="deleteUser(\'' + u.id + '\')">Supprimer</button>';
           }
           var youTag = isYou ? ' <span class="text-xs text-slate-400">(toi)</span>' : '';
+          // Dernière visite (web, repli last_login) + dernière activité nodes
+          // (api) : DEUX informations distinctes, sur la 2ᵉ ligne du nom (la
+          // place des actions reste stable), relatives, absolu dans le title.
+          var activity = '<span class="block text-xs leading-tight text-slate-400 dark:text-slate-500">'
+            + _activityCell('web', u.last_seen_web_at || u.last_login || null)
+            + ' <span class="text-slate-300 dark:text-slate-600">·</span> '
+            + _activityCell('api', u.last_seen_api_at || null)
+            + '</span>';
           return '<div class="flex items-center gap-2.5 p-2 rounded bg-slate-50 dark:bg-slate-700/30">'
             + avatar + ' '
-            + '<span class="flex-1 text-sm text-slate-700 dark:text-slate-300">' + escapeHtml(u.display_name || u.username) + youTag + '</span>'
+            + '<span class="flex-1 min-w-0 text-sm text-slate-700 dark:text-slate-300">'
+            + '<span class="block truncate">' + escapeHtml(u.display_name || u.username) + youTag + '</span>'
+            + activity
+            + '</span>'
             + ' ' + badge
             + (actions ? ' <span class="text-xs text-slate-400">|</span> ' + actions : '')
             + '</div>';
