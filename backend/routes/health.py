@@ -40,7 +40,8 @@ from flask import jsonify
 
 # Marqueur de build du backend : à incrémenter quand les capacités exposées
 # changent (même esprit que les marqueurs AIH_MB_BUILD / AIH_DLW_BUILD du front).
-AIH_BACKEND_BUILD = "backend-2026-10-01-r1"
+# r2 : décodage UTF-8 explicite des flux LLM (correctif accents du chat Blobby).
+AIH_BACKEND_BUILD = "backend-2026-12-06-r2"
 
 # Export explicite : app.py fait ``from routes.health import *`` — sans __all__,
 # les imports internes (os, logging, app…) pollueraient son namespace.
@@ -88,6 +89,14 @@ def api_health():
             'download_streaming': True,
             'download_stream_chunk_size': STREAM_CHUNK_SIZE,
             'download_stream_idle_timeout_s': STREAM_IDLE_TIMEOUT,
+            # ── Marqueur du correctif ACCENTS du chat Blobby ──────────────
+            # Absent (ou false) ⇒ le backend EN COURS exécute encore l'ancien
+            # décodage : ``iter_lines(decode_unicode=True)`` sur un
+            # ``text/event-stream`` sans charset, que requests relit en
+            # ISO-8859-1 (« é » → « Ã© »). Redéployer/redémarrer le backend
+            # AI-Helper (git pull + ./run.sh), pas seulement ComfyUI.
+            'llm_stream_utf8': True,
+            'llm_stream_decoder': 'incremental-utf-8',
         },
     }
     revision = _git_revision()

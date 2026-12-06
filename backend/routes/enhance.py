@@ -1,5 +1,6 @@
 """Routes enhance for AI-Helper backend."""
 
+import codecs
 import contextlib
 import logging
 import queue
@@ -1777,6 +1778,12 @@ def _call_llm_internal(llm_request, llm_config):
         return resp
 
     r = _do_request()
+    # Encodage : la réponse JSON d'une API OpenAI-compatible est de l'UTF-8.
+    # Sans ce forçage, un provider qui répond en ``text/plain`` (ou tout autre
+    # type ``text/*`` sans charset) fait déduire ISO-8859-1 par requests, et
+    # ``resp.json()`` relit alors le JSON en latin-1 → mojibake identique à
+    # celui du flux SSE (même cause racine, autre porte d'entrée).
+    _llm_force_utf8(r)
     result = r.json()
     message = result['choices'][0]['message']
     # content peut etre null sur un tour d'outil pur (OpenAI-compatible) :
@@ -1799,6 +1806,10 @@ def _call_llm_internal(llm_request, llm_config):
             logging.warning(f"[enhance] LLM output trop court (len={len(output)}), retry {retry+1}/3")
         try:
             r = _do_request()
+            # Même forçage que le premier essai : sans lui, un retry sur un
+            # provider en ``text/*`` sans charset ré-introduisait le mojibake
+            # (le correctif ne doit pas dépendre du nombre d'essais).
+            _llm_force_utf8(r)
             result = r.json()
             message = result['choices'][0]['message']
             if message.get('tool_calls'):
@@ -2192,6 +2203,94 @@ def _llm_stream_keepalive():
         return 5.0
 
 
+# ── ENCODAGE des réponses LLM (accents) ───────────────────────────────────
+# Cause PROUVÉE du mojibake « CafÃ© » : ``requests`` ne laisse pas l'encodage
+# vide quand le provider omet ``charset``. ``HTTPAdapter.build_response`` pose
+# ``response.encoding = get_encoding_from_headers(headers)``, et cette fonction
+# renvoie **ISO-8859-1** dès que le ``Content-Type`` commence par ``text/`` —
+# ce qui est le cas de ``text/event-stream`` (norme SSE) ET de ``text/plain``.
+# Tout octet UTF-8 non ASCII était donc relu en latin-1 : « é » → « Ã© »,
+# « — » → « â€” », « 😀 » → « ð\x9f\x98\x80 ». Aucune exception, aucun log :
+# les accents partaient faux jusque dans le NDJSON du chat.
+#
+# L'API OpenAI-compatible (SSE **et** JSON) impose UTF-8 : on l'AFFIRME au lieu
+# de laisser deviner. Ce n'est pas une hypothèse mais la seule lecture
+# interopérable d'un flux SSE (WHATWG) ou d'un JSON (RFC 8259).
+_LLM_ENCODING = 'utf-8'
+
+
+def _llm_force_utf8(resp):
+    """Force l'encodage UTF-8 d'une réponse LLM AVANT toute lecture.
+
+    À appeler immédiatement après ``requests.post`` : ``resp.text``,
+    ``resp.json()`` et ``iter_lines(decode_unicode=True)`` consultent tous
+    ``resp.encoding``. Idempotent, jamais bloquant (un objet de test sans
+    attribut ``encoding`` n'explose pas).
+    """
+    with contextlib.suppress(Exception):
+        resp.encoding = _LLM_ENCODING
+    return resp
+
+
+# Taille de lecture du corps SSE : assez grosse pour limiter les appels,
+# assez petite pour que le client voie arriver les fragments sans rafale.
+_SSE_CHUNK_SIZE = 4096
+
+
+def _iter_sse_lines(resp):
+    """Itère les LIGNES d'un flux SSE en ``str`` (décodage UTF-8 fait ICI).
+
+    Deux pièges sont fermés, tous deux indépendants de ``resp.encoding`` :
+
+    1. ``Response.iter_lines(decode_unicode=True)`` découpe les lignes avec
+       ``str.splitlines()`` APRÈS décodage. Or ``str.splitlines()`` reconnaît
+       bien plus que ``\\n`` / ``\\r\\n`` : ``U+0085`` (NEL), ``U+2028``
+       (LINE SEPARATOR), ``U+2029`` (PARAGRAPH SEPARATOR), ``\\x0b``, ``\\x0c``,
+       ``\\x1c``-``\\x1e``. Un provider qui renvoie un de ces caractères dans
+       le ``content`` d'un delta (JSON valide, un seul « data: » d'une ligne)
+       voyait sa ligne COUPÉE EN DEUX au milieu du JSON : les deux morceaux
+       échouaient ``json.loads`` et le fragment était **silencieusement
+       perdu**. Mesuré sur ce dépôt : « avant\\u2028apres » arrivait vide.
+    2. ``iter_lines`` délègue le décodage à ``stream_decode_response_unicode``,
+       donc à ``resp.encoding`` (ISO-8859-1 déduit des en-têtes). Ici le
+       décodage est INCRÉMENTAL et UTF-8, quoi qu'ait deviné ``requests`` : un
+       caractère multi-octets à cheval sur deux morceaux est recollé.
+
+    On ne découpe QUE sur ``\\n`` (protocole SSE) et on retire un éventuel
+    ``\\r`` final (flux CRLF).
+
+    Chemin de REPLI (objet sans ``iter_content`` — uniquement des doubles de
+    test) : ``iter_lines(decode_unicode=True)``, contrat documenté de requests
+    (une ligne par élément, décodage délégué). Il reste SÛR parce que
+    ``_llm_force_utf8`` a déjà fixé ``resp.encoding`` ; il n'est jamais
+    emprunté en production (``requests.Response`` expose toujours
+    ``iter_content``).
+    """
+    decoder = codecs.getincrementaldecoder(_LLM_ENCODING)(errors='replace')
+    buffer = ''
+
+    if not hasattr(resp, 'iter_content'):
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            if raw_line is None:
+                continue
+            text = raw_line if isinstance(raw_line, str) else decoder.decode(raw_line, False)
+            yield text[:-1] if text.endswith('\r') else text
+        return
+
+    for chunk in resp.iter_content(chunk_size=_SSE_CHUNK_SIZE):
+        if chunk is None:
+            continue
+        buffer += chunk if isinstance(chunk, str) else decoder.decode(chunk, False)
+        while '\n' in buffer:
+            line, buffer = buffer.split('\n', 1)
+            yield line[:-1] if line.endswith('\r') else line
+
+    buffer += decoder.decode(b'', True)  # vidage final du décodeur
+    if buffer:
+        for line in buffer.split('\n'):
+            yield line[:-1] if line.endswith('\r') else line
+
+
 def _is_timeout_error(exc):
     """Vrai pour un timeout de LECTURE (requests/urllib3/socket), quelle que
     soit la couche qui l'a empaqueté (requests.ConnectionError englobe parfois
@@ -2239,6 +2338,10 @@ def _call_llm_stream_internal(llm_request, llm_config, on_delta=None, idle_timeo
     # durée totale. Un flux SSE actif réarme le watchdog à chaque octet.
     resp = requests.post(url, headers=headers, json=payload,
                          timeout=(10, idle_timeout), stream=True)
+    # UTF-8 AVANT toute lecture (corps d'erreur, flux SSE, repli JSON) : voir
+    # ``_llm_force_utf8`` — requests déduit sinon ISO-8859-1 d'un
+    # ``text/event-stream`` sans charset et les accents deviennent du mojibake.
+    _llm_force_utf8(resp)
     try:
         if not resp.ok:
             error_body = ''
@@ -2254,27 +2357,14 @@ def _call_llm_stream_internal(llm_request, llm_config, on_delta=None, idle_timeo
                 resp.close()
             return _call_llm_internal(llm_request, llm_config)
 
-        # ── ENCODAGE (accents) : FORCER l'UTF-8 avant de décoder ───────────
-        # Bug réel (accents cassés « CafÃ© » dans le chat Blobby) : un flux SSE
-        # est servi par les providers en ``Content-Type: text/event-stream``
-        # SANS paramètre ``charset``. Dans ce cas ``requests`` déduit l'encodage
-        # via ``get_encoding_from_headers``, qui renvoie ISO-8859-1 dès que le
-        # type contient « text » : ``iter_lines(decode_unicode=True)`` décodait
-        # donc des octets UTF-8 en latin-1 et TOUT caractère non ASCII devenait
-        # du mojibake (« é » → « Ã© », « — » → « â€” »), sans erreur visible.
-        # La spec SSE (WHATWG) impose l'UTF-8 : on l'affirme explicitement. Le
-        # décodage reste INCRÉMENTAL (``stream_decode_response_unicode``), donc
-        # un caractère coupé entre deux morceaux est correctement recollé.
-        # (Aucun autre correctif n'est nécessaire côté client : le front décode
-        # déjà en UTF-8 avec ``TextDecoder(..., {stream: true})``.)
-        with contextlib.suppress(Exception):
-            resp.encoding = 'utf-8'
-
         content_parts = []
         tool_acc = {}
         usage = {}
         try:
-            for raw_line in resp.iter_lines(decode_unicode=True):
+            # Lignes SSE décodées par NOUS en UTF-8 (incrémental), jamais par
+            # ``iter_lines`` : voir ``_iter_sse_lines`` (double piège :
+            # encodage deviné + ``str.splitlines()`` qui coupe sur U+2028/U+0085).
+            for raw_line in _iter_sse_lines(resp):
                 if raw_line is None:
                     continue
                 line = raw_line.strip()
