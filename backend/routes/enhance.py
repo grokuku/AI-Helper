@@ -2254,6 +2254,22 @@ def _call_llm_stream_internal(llm_request, llm_config, on_delta=None, idle_timeo
                 resp.close()
             return _call_llm_internal(llm_request, llm_config)
 
+        # ── ENCODAGE (accents) : FORCER l'UTF-8 avant de décoder ───────────
+        # Bug réel (accents cassés « CafÃ© » dans le chat Blobby) : un flux SSE
+        # est servi par les providers en ``Content-Type: text/event-stream``
+        # SANS paramètre ``charset``. Dans ce cas ``requests`` déduit l'encodage
+        # via ``get_encoding_from_headers``, qui renvoie ISO-8859-1 dès que le
+        # type contient « text » : ``iter_lines(decode_unicode=True)`` décodait
+        # donc des octets UTF-8 en latin-1 et TOUT caractère non ASCII devenait
+        # du mojibake (« é » → « Ã© », « — » → « â€” »), sans erreur visible.
+        # La spec SSE (WHATWG) impose l'UTF-8 : on l'affirme explicitement. Le
+        # décodage reste INCRÉMENTAL (``stream_decode_response_unicode``), donc
+        # un caractère coupé entre deux morceaux est correctement recollé.
+        # (Aucun autre correctif n'est nécessaire côté client : le front décode
+        # déjà en UTF-8 avec ``TextDecoder(..., {stream: true})``.)
+        with contextlib.suppress(Exception):
+            resp.encoding = 'utf-8'
+
         content_parts = []
         tool_acc = {}
         usage = {}
@@ -2483,5 +2499,10 @@ def keywords_llm_process_stream():
             payload['status'] = 'done'
             yield json.dumps(payload) + '\n'
 
-    return Response(generate(), mimetype='application/x-ndjson',
+    # ``charset=utf-8`` explicite : ``application/x-ndjson`` n'en reçoit pas
+    # automatiquement (werkzeug ne l'ajoute que pour ``text/*``/``+xml``). Les
+    # lignes sont sérialisées en ASCII (``json.dumps`` échappe en \uXXXX) mais
+    # le contrat doit rester sans ambiguïté pour tout client qui décoderait le
+    # corps en UTF-8 par défaut.
+    return Response(generate(), content_type='application/x-ndjson; charset=utf-8',
                     headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
