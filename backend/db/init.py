@@ -320,6 +320,35 @@ def _migrate_presets(conn):
             conn.execute(f"ALTER TABLE ai_presets ADD COLUMN {col} {decl}")
 
 
+def _migrate_llm_tables(conn):
+    """Crée ``llm_providers`` / ``llm_models`` et projette les presets existants.
+
+    Split de la configuration LLM : chaque ligne ``ai_presets`` devient UN
+    fournisseur (dédupliqué par ``dedup_key``) + UN modèle (``legacy_preset_id``).
+    Le jeton Fernet est recopié TEL QUEL (aucun ré-encodage).
+
+    Idempotent : la projection d'un preset est retrouvée par son
+    ``legacy_preset_id`` (UNIQUE), jamais dupliquée au démarrage suivant.
+
+    ``ai_presets`` n'est pas supprimée : elle reste la sauvegarde de la
+    migration (et le miroir tenu à jour par la façade ``/api/presets``).
+
+    Args:
+        conn (sqlite3.Connection): La connexion SQLite active.
+    """
+    import llm_store
+
+    llm_store.ensure_llm_schema(conn)
+    stats = llm_store.sync_legacy_presets(conn, commit=False)
+    if stats['providers_created'] or stats['models_created'] or stats['models_updated']:
+        print(
+            "[db] Migration config LLM : %d fournisseur(s) créé(s), "
+            "%d modèle(s) créé(s), %d modèle(s) resynchronisé(s)"
+            % (stats['providers_created'], stats['models_created'], stats['models_updated'])
+        )
+    return stats
+
+
 def _migrate_styles(conn):
     """Migrations pour la table styles.
 
@@ -632,6 +661,10 @@ def _run_migrations(conn):
     _migrate_keywords(conn)
     _migrate_users(conn)
     _migrate_presets(conn)
+    # Split de la config LLM : APRÈS ``_migrate_presets`` (les colonnes
+    # is_client_side / supports_vision / context_* doivent exister) et AVANT
+    # toute lecture applicative.
+    _migrate_llm_tables(conn)
     _migrate_styles(conn)
     _migrate_prompt_templates(conn)
     _migrate_generated_prompts(conn)

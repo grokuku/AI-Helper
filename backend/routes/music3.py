@@ -182,10 +182,12 @@ def _read_last_updated():
 # ── LLM ────────────────────────────────────────────────────────────────
 
 def _resolve_music_llm_config(user_id, preset_id=None):
-    """Résout la config LLM {base_url, api_key, model} depuis un preset.
+    """Résout la config LLM {base_url, api_key, model} depuis un modèle LLM.
 
-    Réutilise la logique de enhance._resolve_preset (fallback perso/global) puis
-    decrypt_api_key. Retourne None si aucun preset résolu.
+    Réutilise la logique de enhance._resolve_preset (fallback perso/global) —
+    qui lit désormais ``llm_models`` JOIN ``llm_providers`` (le fournisseur
+    porte ``base_url`` et la clé chiffrée, le modèle porte ``model``) — puis
+    decrypt_api_key. Retourne None si aucun modèle résolu.
     """
     conn = get_db()
     try:

@@ -40,8 +40,13 @@ SYNC_COLLECTIONS = [
 ]
 
 # Colonnes toujours exclues de l'export (secrets / embeddings / presets LLM).
+# ``llm_providers`` porte les clés chiffrées et ``llm_models`` y renvoie : ni
+# l'une ni l'autre n'est exportée (aucune des deux n'est dans SYNC_COLLECTIONS,
+# l'inscription ici est une ceinture de sécurité en profondeur).
 SENSITIVE_COLUMNS = {
     "ai_presets",
+    "llm_providers",
+    "llm_models",
     "api_key",
     "api_key_encrypted",
     "keyword_embeddings",

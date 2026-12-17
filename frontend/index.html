@@ -620,7 +620,7 @@
     </div>    <!-- Modale Settings AI-Helper -->
 
     <div id="modal-user-settings" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-sm">
-      <div id="usettings-modal" class="bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden dark:bg-slate-800 dark:border-slate-700" style="width: 560px; max-height: 80vh; position: relative;">
+      <div id="usettings-modal" class="bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden dark:bg-slate-800 dark:border-slate-700 w-full max-w-[min(1280px,96vw)]" style="max-height: 88vh; position: relative;">
         <div id="usettings-modal-header" class="border-b border-slate-200 bg-slate-50 px-5 py-3 flex items-center justify-between cursor-grab dark:border-slate-700 dark:bg-slate-800/80 select-none">
           <h2 class="text-sm font-semibold text-slate-800 dark:text-slate-200">Paramètres AI-Helper</h2>
           <button onclick="closeMergedSettings()" class="text-xs text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 transition p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700">&times;</button>
@@ -633,44 +633,83 @@
             <button onclick="switchSettingsTab('blobby', this)" class="tab-btn px-3 py-2 text-xs font-medium text-slate-500 dark:text-slate-400 border-b-2 border-transparent hover:text-slate-700 dark:hover:text-slate-300" data-tab="blobby">🧡 Blobby</button>
           </div>
 
-          <!-- Tab: Provider LLM -->
-          <div id="tab-provider" class="tab-content space-y-3">
-            <div>
-              <h3 class="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2">MES PRESETS</h3>
-              <div id="presets-list" class="space-y-1 max-h-32 overflow-y-auto">
-                <p class="text-xs text-slate-400">Chargement...</p>
-              </div>
-            </div>
-            <hr class="border-slate-200 dark:border-slate-700">
-            <div class="space-y-2">
-              <input type="text" id="preset-form-name" placeholder="Nom du preset" class="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
-              <input type="url" id="preset-form-url" placeholder="URL du serveur (ex: http://localhost:11434/v1)" oninput="checkPresetUrl()" class="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
-              <p id="preset-url-warning" class="hidden text-xs text-amber-600 dark:text-amber-400">⚠️ URL locale detectee.</p>
-              <input type="password" id="preset-form-key" placeholder="API Key (optionnel)" class="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
-              <div class="flex items-center gap-2">
-                <input type="text" id="preset-form-model" list="preset-models-datalist" placeholder="Modele (ex: llama3)" class="flex-1 px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
-                <button onclick="fetchModelsForForm()" class="text-xs text-indigo-500 hover:text-indigo-700 px-2 py-1 border border-indigo-200 rounded-md">Lister</button>
-              </div>
-              <datalist id="preset-models-datalist"></datalist>
-              <div class="flex items-center gap-2">
-                <input type="number" id="preset-form-context" min="1" step="1" inputmode="numeric" placeholder="Contexte (tokens, vide = auto)" oninput="onPresetContextInput()" class="flex-1 px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
-                <button type="button" id="preset-context-detect-btn" onclick="detectPresetContext()" class="text-xs text-indigo-500 hover:text-indigo-700 px-2 py-1 border border-indigo-200 rounded-md whitespace-nowrap">Détecter</button>
-                <span id="preset-context-badge" class="hidden text-[10px] font-medium px-1.5 py-0.5 rounded whitespace-nowrap"></span>
-              </div>
-              <p id="preset-context-hint" class="hidden text-xs text-slate-500 dark:text-slate-400"></p>
-              <label class="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400" id="preset-global-label" style="display:none;">
-                <input type="checkbox" id="preset-form-global" class="rounded"> Global (visible par tous)
-              </label>
-              <label class="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
-                <input type="checkbox" id="preset-form-client" class="rounded"> Client-side
-              </label>
-              <label class="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
-                <input type="checkbox" id="preset-form-vision" class="rounded"> Compatible vision (analyse d'images)
-              </label>
-              <div class="flex gap-2">
-                <button onclick="savePreset()" class="px-3 py-1.5 text-xs font-medium bg-indigo-600 text-white rounded-md hover:bg-indigo-500">Sauvegarder</button>
-                <button onclick="clearPresetForm()" class="px-3 py-1.5 text-xs text-slate-500 hover:text-slate-700 border border-slate-300 rounded-md">Nouveau</button>
-              </div>
+          <!-- Tab: Provider LLM — DEUX sections : fournisseurs (accès) + modèles (usage) -->
+          <div id="tab-provider" class="tab-content">
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+
+              <!-- ── Section 1 : FOURNISSEURS (qui appelle-t-on ?) ── -->
+              <section id="llm-providers-section" class="space-y-3 min-w-0">
+                <div>
+                  <h3 class="text-xs font-semibold text-slate-500 dark:text-slate-400">FOURNISSEURS</h3>
+                  <p class="text-[11px] text-slate-400 dark:text-slate-500">URL et clé d'accès : un fournisseur peut servir plusieurs modèles.</p>
+                </div>
+                <div id="providers-list" class="space-y-1 max-h-40 overflow-y-auto">
+                  <p class="text-xs text-slate-400">Chargement...</p>
+                </div>
+                <hr class="border-slate-200 dark:border-slate-700">
+                <div class="space-y-2">
+                  <input type="text" id="provider-form-name" placeholder="Nom du fournisseur" class="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
+                  <select id="provider-form-type" class="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
+                    <option value="openai">openai (compatible /v1)</option>
+                    <option value="ollama">ollama</option>
+                    <option value="llamacpp">llama.cpp</option>
+                    <option value="other">autre</option>
+                  </select>
+                  <input type="url" id="provider-form-url" placeholder="URL du serveur (ex: http://localhost:11434/v1)" oninput="checkProviderUrl()" class="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
+                  <p id="provider-url-warning" class="hidden text-xs text-amber-600 dark:text-amber-400">⚠️ URL locale detectee.</p>
+                  <input type="password" id="provider-form-key" placeholder="API Key (optionnel)" class="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
+                  <label class="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400" id="provider-global-label" style="display:none;">
+                    <input type="checkbox" id="provider-form-global" class="rounded"> Global (visible par tous)
+                  </label>
+                  <label class="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
+                    <input type="checkbox" id="provider-form-client" class="rounded"> Client-side (appel direct depuis le navigateur)
+                  </label>
+                  <div class="flex gap-2">
+                    <button onclick="saveProvider()" class="px-3 py-1.5 text-xs font-medium bg-indigo-600 text-white rounded-md hover:bg-indigo-500">Sauvegarder</button>
+                    <button onclick="clearProviderForm()" class="px-3 py-1.5 text-xs text-slate-500 hover:text-slate-700 border border-slate-300 rounded-md">Nouveau</button>
+                  </div>
+                </div>
+              </section>
+
+              <!-- ── Section 2 : MODÈLES (quoi appelle-t-on ?) ── -->
+              <section id="llm-models-section" class="space-y-3 min-w-0">
+                <div>
+                  <h3 class="text-xs font-semibold text-slate-500 dark:text-slate-400">MODÈLES</h3>
+                  <p class="text-[11px] text-slate-400 dark:text-slate-500">Un modèle = un fournisseur + le nom du modèle appelé.</p>
+                </div>
+                <div id="models-list" class="space-y-1 max-h-40 overflow-y-auto">
+                  <p class="text-xs text-slate-400">Chargement...</p>
+                </div>
+                <hr class="border-slate-200 dark:border-slate-700">
+                <div class="space-y-2">
+                  <input type="text" id="model-form-name" placeholder="Nom du modèle" class="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
+                  <select id="model-form-provider" class="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
+                    <option value="">-- Fournisseur --</option>
+                  </select>
+                  <div class="flex items-center gap-2">
+                    <input type="text" id="model-form-model" list="preset-models-datalist" placeholder="Modele (ex: llama3)" class="flex-1 px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
+                    <button onclick="fetchModelsForForm()" class="text-xs text-indigo-500 hover:text-indigo-700 px-2 py-1 border border-indigo-200 rounded-md">Lister</button>
+                  </div>
+                  <datalist id="preset-models-datalist"></datalist>
+                  <div class="flex items-center gap-2">
+                    <input type="number" id="model-form-context" min="1" step="1" inputmode="numeric" placeholder="Contexte (tokens, vide = auto)" oninput="onModelContextInput()" class="flex-1 px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
+                    <button type="button" id="model-context-detect-btn" onclick="detectModelContext()" class="text-xs text-indigo-500 hover:text-indigo-700 px-2 py-1 border border-indigo-200 rounded-md whitespace-nowrap">Détecter</button>
+                    <span id="model-context-badge" class="hidden text-[10px] font-medium px-1.5 py-0.5 rounded whitespace-nowrap"></span>
+                  </div>
+                  <p id="model-context-hint" class="hidden text-xs text-slate-500 dark:text-slate-400"></p>
+                  <label class="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400" id="model-global-label" style="display:none;">
+                    <input type="checkbox" id="model-form-global" class="rounded"> Global (visible par tous)
+                  </label>
+                  <label class="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
+                    <input type="checkbox" id="model-form-vision" class="rounded"> Compatible vision (analyse d'images)
+                  </label>
+                  <div class="flex gap-2">
+                    <button onclick="saveModel()" class="px-3 py-1.5 text-xs font-medium bg-indigo-600 text-white rounded-md hover:bg-indigo-500">Sauvegarder</button>
+                    <button onclick="clearModelForm()" class="px-3 py-1.5 text-xs text-slate-500 hover:text-slate-700 border border-slate-300 rounded-md">Nouveau</button>
+                  </div>
+                </div>
+              </section>
+
             </div>
           </div>
 

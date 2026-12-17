@@ -55,6 +55,8 @@ import tempfile
 from datetime import timezone
 
 from context import *
+
+import llm_store
 from security.llm_url import (
     LLM_URL_OPTIN_HINT,
     _safe_llm_post,
@@ -529,22 +531,27 @@ def _parse_preset_id(value):
 
 
 def _resolve_vision_preset(conn, user_id, preset_id):
-    """Résout le preset de vision à utiliser pour l'auto-tagging.
+    """Résout le modèle de vision à utiliser pour l'auto-tagging.
+
+    Lecture des tables issues du split (``llm_models`` JOIN ``llm_providers``) :
+    plus aucune lecture de ``ai_presets``.
 
     Returns:
         tuple: ``(row, err)`` où ``err`` est un couple ``(response, status)``
-        prêt à être retourné (ou ``None``), et ``row`` la ligne ``ai_presets``.
+        prêt à être retourné (ou ``None``), et ``row`` le modèle résolu
+        (dict : champs du modèle + ceux de son fournisseur, clé chiffrée
+        incluse).
 
-    - ``preset_id`` fourni : doit être visible (global ou propriétaire) sinon
-      404 (anti-énumération), et marqué ``supports_vision=1`` sinon 400 ;
-    - absent : premier preset **vision** visible (global d'abord, puis nom) ;
-    - aucun preset vision → 400 actionnable (message explicite).
+    - ``preset_id`` fourni : doit être visible (double garde : modèle ET
+      fournisseur) sinon 404 (anti-énumération), et marqué ``supports_vision=1``
+      sinon 400 ;
+    - absent : premier modèle **vision** visible (global d'abord, puis nom) ;
+    - aucun modèle vision → 400 actionnable (message explicite).
     """
+    llm_store.ensure_llm_schema(conn)
+    llm_store.sync_legacy_presets(conn)
     if preset_id is not None:
-        row = conn.execute(
-            "SELECT * FROM ai_presets WHERE id = ? AND (user_id = ? OR is_global = 1)",
-            (preset_id, user_id),
-        ).fetchone()
+        row = llm_store.get_model(conn, preset_id, user_id)
         if not row:
             return None, (jsonify({'error': 'Preset introuvable', 'reason': 'preset_not_found'}), 404)
         if not _row_get(row, 'supports_vision', 0):
@@ -554,11 +561,7 @@ def _resolve_vision_preset(conn, user_id, preset_id):
                 'reason': 'preset_not_vision',
             }), 400)
         return row, None
-    row = conn.execute(
-        "SELECT * FROM ai_presets WHERE supports_vision = 1 AND (user_id = ? OR is_global = 1) "
-        "ORDER BY is_global DESC, name COLLATE NOCASE ASC LIMIT 1",
-        (user_id,),
-    ).fetchone()
+    row = llm_store.resolve_default_model(conn, user_id, vision_only=True)
     if not row:
         return None, (jsonify({
             'error': "Aucun preset compatible vision. Coche « compatible vision » sur un "
@@ -676,7 +679,7 @@ def _call_vision_llm(preset_row, image_b64):
         ``status`` ∈ {'blocked','unreachable','llm_error','bad_response'}.
     """
     base_url = (preset_row['base_url'] or '').rstrip('/')
-    api_key = decrypt_api_key(preset_row['api_key_encrypted'])
+    api_key = decrypt_api_key(preset_row['api_key_encrypted'] or '')
     model = preset_row['model']
 
     err = _validate_llm_base_url(base_url)

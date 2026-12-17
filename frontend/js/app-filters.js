@@ -170,7 +170,10 @@
       loadPresets();
       loadApiKeySettings();
       if (currentUser && (currentUser.role === 'admin' || currentUser.role === 'kw_editor')) {
-        document.getElementById('preset-global-label').style.display = '';
+        var pgl = document.getElementById('provider-global-label');
+        if (pgl) pgl.style.display = '';
+        var mgl = document.getElementById('model-global-label');
+        if (mgl) mgl.style.display = '';
       }
     }
 
@@ -246,27 +249,44 @@
       document.getElementById('modal-user-settings').classList.remove('flex');
     }
 
-    function checkPresetUrl() {
-      var url = document.getElementById('preset-form-url').value.trim();
-      var warn = document.getElementById('preset-url-warning');
+    // ── Configuration LLM : DEUX sections (fournisseurs / modèles) ─────────
+    // Un FOURNISSEUR porte l'accès (type, URL, clé, client-side, global) ; un
+    // MODÈLE porte ce qu'on appelle (nom, modèle, vision, contexte) et pointe
+    // sur un fournisseur. Les <select> d'usage (#enhance-preset, galerie, …)
+    // restent alimentés par /api/presets (façade compatible = liste des
+    // modèles) : rien ne change pour eux.
+
+    function checkProviderUrl() {
+      var url = document.getElementById('provider-form-url').value.trim();
+      var warn = document.getElementById('provider-url-warning');
+      if (!warn) return;
       var isLocal = /(localhost|127\.0\.0\.\d+|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2[0-9]|3[01])\.\d+\.\d+)/i.test(url);
       if (isLocal) warn.classList.remove('hidden');
       else warn.classList.add('hidden');
     }
 
-    function clearPresetForm() {
-      document.getElementById('preset-form-name').value = '';
-      document.getElementById('preset-form-url').value = '';
-      document.getElementById('preset-form-key').value = '';
-      document.getElementById('preset-form-model').value = '';
-      document.getElementById('preset-form-context').value = '';
-      document.getElementById('preset-form-key').placeholder = 'API Key (optionnel)';
-      document.getElementById('preset-form-global').checked = false;
-      document.getElementById('preset-form-client').checked = false;
-      document.getElementById('preset-form-vision').checked = false;
+    function clearProviderForm() {
+      document.getElementById('provider-form-name').value = '';
+      document.getElementById('provider-form-type').value = 'openai';
+      document.getElementById('provider-form-url').value = '';
+      document.getElementById('provider-form-key').value = '';
+      document.getElementById('provider-form-key').placeholder = 'API Key (optionnel)';
+      document.getElementById('provider-form-global').checked = false;
+      document.getElementById('provider-form-client').checked = false;
+      document.getElementById('provider-url-warning').classList.add('hidden');
+      document.getElementById('provider-form-name').dataset.editId = '';
+    }
+
+    function clearModelForm() {
+      document.getElementById('model-form-name').value = '';
+      document.getElementById('model-form-model').value = '';
+      document.getElementById('model-form-context').value = '';
+      document.getElementById('model-form-vision').checked = false;
+      document.getElementById('model-form-global').checked = false;
       document.getElementById('preset-models-datalist').innerHTML = '';
-      renderPresetContextBadge(null);
-      showPresetContextHint('', null);
+      renderModelContextBadge(null);
+      showModelContextHint('', null);
+      document.getElementById('model-form-name').dataset.editId = '';
     }
 
     // -- Fenetre de contexte (tokens) : badge de source + detection --
@@ -282,8 +302,8 @@
       return (source && CONTEXT_SOURCE_META[source]) ? CONTEXT_SOURCE_META[source] : null;
     }
 
-    function renderPresetContextBadge(source) {
-      var badge = document.getElementById('preset-context-badge');
+    function renderModelContextBadge(source) {
+      var badge = document.getElementById('model-context-badge');
       if (!badge) return;
       var meta = contextBadgeMeta(source);
       if (!meta) {
@@ -297,14 +317,14 @@
       badge.className = 'text-[10px] font-medium px-1.5 py-0.5 rounded whitespace-nowrap ' + meta.cls;
     }
 
-    function onPresetContextInput() {
-      var raw = document.getElementById('preset-form-context').value.trim();
+    function onModelContextInput() {
+      var raw = document.getElementById('model-form-context').value.trim();
       // Le badge suit la valeur saisie : non vide = manuel, vide = detection auto.
-      renderPresetContextBadge(raw !== '' ? 'manual' : null);
+      renderModelContextBadge(raw !== '' ? 'manual' : null);
     }
 
-    function showPresetContextHint(text, cls) {
-      var el = document.getElementById('preset-context-hint');
+    function showModelContextHint(text, cls) {
+      var el = document.getElementById('model-context-hint');
       if (!el) return;
       if (!text) {
         el.textContent = '';
@@ -315,8 +335,8 @@
       el.className = 'text-xs ' + (cls || 'text-slate-500 dark:text-slate-400');
     }
 
-    function showPresetContextProposal(length, source) {
-      var el = document.getElementById('preset-context-hint');
+    function showModelContextProposal(length, source) {
+      var el = document.getElementById('model-context-hint');
       if (!el) return;
       el.textContent = '';
       el.className = 'text-xs text-slate-500 dark:text-slate-400';
@@ -335,9 +355,9 @@
     }
 
     function applyDetectedContext(length) {
-      document.getElementById('preset-form-context').value = String(length);
-      renderPresetContextBadge('manual');
-      showPresetContextHint('Valeur appliquée en manuel — pense à sauvegarder le preset.', 'text-emerald-600 dark:text-emerald-400');
+      document.getElementById('model-form-context').value = String(length);
+      renderModelContextBadge('manual');
+      showModelContextHint('Valeur appliquée en manuel — pense à sauvegarder le modèle.', 'text-emerald-600 dark:text-emerald-400');
     }
 
     function presetContextStatusMessage(status, detail) {
@@ -353,46 +373,50 @@
       return msg;
     }
 
-    async function detectPresetContext() {
+    async function detectModelContext() {
       if (LOCAL_MODE) { showModal('Contexte', 'Indisponible en mode local', 'error'); return; }
-      var editId = document.getElementById('preset-form-name').dataset.editId;
+      var editId = document.getElementById('model-form-name').dataset.editId;
       if (!editId) {
-        showPresetContextHint('Enregistre d\'abord le preset pour détecter son contexte (la détection s\'appuie sur les identifiants stockés).', 'text-amber-600 dark:text-amber-400');
+        showModelContextHint('Enregistre d\'abord le modèle pour détecter son contexte (la détection s\'appuie sur les identifiants stockés).', 'text-amber-600 dark:text-amber-400');
         return;
       }
-      var btn = document.getElementById('preset-context-detect-btn');
+      var btn = document.getElementById('model-context-detect-btn');
       var prevText = btn ? btn.textContent : '';
       if (btn) { btn.disabled = true; btn.classList.add('opacity-50', 'cursor-not-allowed'); btn.textContent = 'Détection…'; }
-      showPresetContextHint('Détection du contexte en cours…', 'text-slate-500 dark:text-slate-400');
+      showModelContextHint('Détection du contexte en cours…', 'text-slate-500 dark:text-slate-400');
       try {
-        // Contrat backend : POST /presets/<id>/detect-context (config du preset stocké).
-        var res = await fetch(API + '/presets/' + editId + '/detect-context', { method: 'POST' });
+        // Contrat backend : POST /llm-models/<id>/detect-context.
+        var res = await fetch(API + '/llm-models/' + editId + '/detect-context', { method: 'POST' });
         var data = await safeJson(res);
         if (!res.ok) {
-          renderPresetContextBadge('unknown');
-          showPresetContextHint((data && (data.detail || data.error)) || ('Erreur serveur ' + res.status), 'text-rose-500 dark:text-rose-400');
+          renderModelContextBadge('unknown');
+          showModelContextHint((data && (data.detail || data.error)) || ('Erreur serveur ' + res.status), 'text-rose-500 dark:text-rose-400');
           return;
         }
         var length = data && data.detected_length;
         var source = data && data.source;
         if (length > 0) {
-          renderPresetContextBadge(source || 'unknown');
-          showPresetContextProposal(length, source);
+          renderModelContextBadge(source || 'unknown');
+          showModelContextProposal(length, source);
         } else {
-          renderPresetContextBadge('unknown');
-          showPresetContextHint(presetContextStatusMessage(data && data.status, data && data.detail), 'text-rose-500 dark:text-rose-400');
+          renderModelContextBadge('unknown');
+          showModelContextHint(presetContextStatusMessage(data && data.status, data && data.detail), 'text-rose-500 dark:text-rose-400');
         }
         loadPresets();
       } catch (e) {
-        renderPresetContextBadge('unknown');
-        showPresetContextHint('Impossible de contacter le serveur : ' + ((e && e.message) || 'erreur réseau'), 'text-rose-500 dark:text-rose-400');
+        renderModelContextBadge('unknown');
+        showModelContextHint('Impossible de contacter le serveur : ' + ((e && e.message) || 'erreur réseau'), 'text-rose-500 dark:text-rose-400');
       } finally {
         if (btn) { btn.disabled = false; btn.classList.remove('opacity-50', 'cursor-not-allowed'); btn.textContent = prevText; }
       }
     }
 
+    // -- Chargement : fournisseurs + modèles + selects d'usage --
     async function loadPresets() {
       if (LOCAL_MODE) return;   // /presets indisponible en local
+      await loadProviders();
+      await loadModels();
+      // Selects d'usage : alimentés par la FAÇADE /presets (= les modèles).
       try {
         var res = await fetch(API + '/presets');
         if (!res.ok) {
@@ -401,115 +425,123 @@
           return;
         }
         var presets = await res.json();
-        renderPresetsList(presets);
-        // Remplir le dropdown de l'enhancer
         var sel = document.getElementById('enhance-preset');
-        sel.innerHTML = '<option value="">-- Preset IA --</option>';
-        presets.forEach(function(p) {
-          var opt = document.createElement('option');
-          opt.value = p.id;
-          opt.textContent = p.name + (p.is_global ? ' 🌐' : '') + (p.is_client_side ? ' 🖥️' : '');
-          sel.appendChild(opt);
-        });
-        // Restaurer si sauvegarde
-        if (currentUser && currentUser.settings && currentUser.settings.enhancePresetId) {
-          sel.value = currentUser.settings.enhancePresetId;
+        if (sel) {
+          sel.innerHTML = '<option value="">-- Preset IA --</option>';
+          presets.forEach(function(p) {
+            var opt = document.createElement('option');
+            opt.value = p.id;
+            opt.textContent = p.name + (p.is_global ? ' 🌐' : '') + (p.is_client_side ? ' 🖥️' : '');
+            sel.appendChild(opt);
+          });
+          // Restaurer si sauvegarde
+          if (currentUser && currentUser.settings && currentUser.settings.enhancePresetId) {
+            sel.value = currentUser.settings.enhancePresetId;
+          }
         }
       } catch (e) {}
     }
 
-    function presetContextInlineHtml(p) {
-      var parts = [];
-      var hasValue = p.context_length !== null && p.context_length !== undefined && p.context_length !== '';
-      if (hasValue) parts.push('<span class="text-slate-600 dark:text-slate-300 font-medium">' + escapeHtml(String(p.context_length)) + ' tok</span>');
-      var meta = contextBadgeMeta(p.context_source);
-      if (meta) parts.push('<span title="' + escapeHtml(meta.title) + '" class="text-[10px] font-medium px-1 py-0.5 rounded ' + meta.cls + '">' + escapeHtml(meta.label) + '</span>');
-      return parts.join(' ');
+    // -- Fournisseurs --
+    async function loadProviders() {
+      if (LOCAL_MODE) return;
+      var providers = [];
+      try {
+        var res = await fetch(API + '/llm-providers');
+        if (res.ok) providers = await res.json();
+      } catch (e) { providers = []; }
+      renderProvidersList(providers);
+      fillModelProviderSelect(providers);
+      return providers;
     }
 
-    function renderPresetsList(presets) {
-      var el = document.getElementById('presets-list');
-      if (!presets.length) { el.innerHTML = '<p class="text-xs text-slate-400">Aucun preset. Creez-en un !</p>'; return; }
+    function renderProvidersList(providers) {
+      var el = document.getElementById('providers-list');
+      if (!el) return;
+      if (!providers.length) {
+        el.innerHTML = '<p class="text-xs text-slate-400">Aucun fournisseur. Créez-en un !</p>';
+        return;
+      }
       var html = '';
-      presets.forEach(function(p) {
-        var canEdit = (!p.is_global && p.user_id === (currentUser ? currentUser.id : '')) || (currentUser && (currentUser.role === 'admin' || currentUser.role === 'kw_editor'));
-        html += '<div class="flex items-center justify-between py-1 px-2 rounded text-xs ' + (p.is_global ? 'bg-indigo-50 dark:bg-indigo-900/20' : 'bg-slate-50 dark:bg-slate-800/50') + '">';
-        html += '<div><span class="font-medium text-slate-700 dark:text-slate-200">' + escapeHtml(p.name) + '</span>';
+      providers.forEach(function(p) {
+        var canEdit = (!p.is_global && p.user_id === (currentUser ? currentUser.id : '')) ||
+                      (currentUser && (currentUser.role === 'admin' || currentUser.role === 'kw_editor'));
+        html += '<div class="flex items-center justify-between py-1 px-2 rounded text-xs ' +
+          (p.is_global ? 'bg-indigo-50 dark:bg-indigo-900/20' : 'bg-slate-50 dark:bg-slate-800/50') + '">';
+        html += '<div class="min-w-0">';
+        html += '<span class="font-medium text-slate-700 dark:text-slate-200">' + escapeHtml(p.name) + '</span>';
         if (p.is_global) html += ' <span class="text-indigo-500">🌐 global</span>';
         if (p.is_client_side) html += ' <span class="text-amber-500">🖥️ client</span>';
-        if (p.supports_vision) html += ' <span class="text-violet-500">👁 vision</span>';
-        if (p.owner_name && !p.is_global) html += ' <span class="text-slate-400">(' + escapeHtml(p.owner_name) + ')</span>';
-        html += '<br><span class="text-slate-400">' + escapeHtml(p.model) + ' @ ' + escapeHtml(p.base_url) + '</span>';
-        var ctx = presetContextInlineHtml(p);
-        if (ctx) html += '<br><span class="text-slate-400">Contexte : ' + ctx + '</span>';
+        html += '<br><span class="text-slate-400">' + escapeHtml(p.base_url) + '</span>';
+        html += '<br><span class="text-slate-400">' + escapeHtml(p.type || 'openai') +
+          ' · ' + escapeHtml(p.api_key_set ? (p.api_key_preview || '••••') : 'sans clé') +
+          ' · ' + escapeHtml(String(p.models_count === undefined ? 0 : p.models_count)) + ' modèle(s)</span>';
         html += '</div>';
-        html += '<div class="flex gap-1">';
+        html += '<div class="flex gap-1 shrink-0 ml-2">';
         if (canEdit) {
-          html += '<button onclick="editPreset(' + p.id + ')" class="text-xs text-indigo-500 hover:text-indigo-700">Edit</button>';
-          html += '<button onclick="dupPreset(' + p.id + ')" class="text-xs text-slate-400 hover:text-slate-600">Dup</button>';
-          html += '<button onclick="delPreset(' + p.id + ')" class="text-xs text-rose-400 hover:text-rose-600">Del</button>';
+          html += '<button onclick="editProvider(' + p.id + ')" class="text-xs text-indigo-500 hover:text-indigo-700">Edit</button>';
+          html += '<button onclick="delProvider(' + p.id + ')" class="text-xs text-rose-400 hover:text-rose-600">Del</button>';
         }
         html += '</div></div>';
       });
       el.innerHTML = html;
     }
 
-    function editPreset(id) {
-      if (LOCAL_MODE) return;
-      // Charger dans le formulaire (besoin de refaire un fetch)
-      fetch(API + '/presets').then(function(r){ return r.json(); }).then(function(ps){
-        var p = ps.find(function(x){ return x.id === id; });
-        if (!p) return;
-        document.getElementById('preset-form-name').value = p.name;
-        document.getElementById('preset-form-url').value = p.base_url;
-        document.getElementById('preset-form-model').value = p.model;
-        document.getElementById('preset-form-key').value = '';
-        document.getElementById('preset-form-key').placeholder = '••••••• (inchangé)';
-        document.getElementById('preset-form-global').checked = p.is_global;
-        document.getElementById('preset-form-client').checked = !!p.is_client_side;
-        document.getElementById('preset-form-vision').checked = !!p.supports_vision;
-        var ctxEl = document.getElementById('preset-form-context');
-        ctxEl.value = (p.context_length !== null && p.context_length !== undefined) ? String(p.context_length) : '';
-        renderPresetContextBadge(p.context_source || null);
-        showPresetContextHint('', null);
-        // Stocker l'ID pour un update
-        document.getElementById('preset-form-name').dataset.editId = id;
-      }).catch(function(){});
+    function fillModelProviderSelect(providers) {
+      var sel = document.getElementById('model-form-provider');
+      if (!sel) return;
+      var current = sel.value;
+      sel.innerHTML = '<option value="">-- Fournisseur --</option>';
+      providers.forEach(function(p) {
+        var opt = document.createElement('option');
+        opt.value = p.id;
+        opt.textContent = p.name + (p.is_global ? ' 🌐' : '') + (p.is_client_side ? ' 🖥️' : '');
+        sel.appendChild(opt);
+      });
+      if (current) sel.value = current;
     }
 
-    async function savePreset() {
-      if (LOCAL_MODE) { showModal('Preset', 'Indisponible en mode local', 'error'); return; }
-      var name = document.getElementById('preset-form-name').value.trim();
-      var url = document.getElementById('preset-form-url').value.trim();
-      var key = document.getElementById('preset-form-key').value.trim();
-      var model = document.getElementById('preset-form-model').value.trim();
-      var isGlobal = document.getElementById('preset-form-global').checked ? 1 : 0;
-      var isClient = document.getElementById('preset-form-client').checked ? 1 : 0;
-      var supportsVision = document.getElementById('preset-form-vision').checked ? 1 : 0;
-      var editId = document.getElementById('preset-form-name').dataset.editId;
-
-      var ctxRaw = document.getElementById('preset-form-context').value.trim();
-      var contextLength = null;
-      if (ctxRaw !== '') {
-        var parsedCtx = Number(ctxRaw);
-        if (!isFinite(parsedCtx) || parsedCtx <= 0 || Math.floor(parsedCtx) !== parsedCtx) {
-          showModal('Preset', 'Contexte (tokens) : saisis un entier positif, ou laisse vide pour la détection automatique.', 'error');
-          return;
-        }
-        contextLength = parsedCtx;
-      }
-
-      if (!name) { showModal('Preset', 'Nom requis', 'error'); return; }
-      if (!url) { showModal('Preset', 'URL requise', 'error'); return; }
-
+    async function editProvider(id) {
+      if (LOCAL_MODE) return;
       try {
-        var body = { name: name, base_url: url, api_key: key, model: model, is_global: isGlobal, is_client_side: isClient, supports_vision: supportsVision, context_length: contextLength };
+        var ps = await fetch(API + '/llm-providers').then(function(r){ return r.json(); });
+        var p = ps.find(function(x){ return x.id === id; });
+        if (!p) return;
+        document.getElementById('provider-form-name').value = p.name || '';
+        document.getElementById('provider-form-type').value = p.type || 'openai';
+        document.getElementById('provider-form-url').value = p.base_url || '';
+        document.getElementById('provider-form-key').value = '';
+        document.getElementById('provider-form-key').placeholder = (p.api_key_set && p.api_key_preview)
+          ? (p.api_key_preview + ' (inchangé)')
+          : 'API Key (optionnel)';
+        document.getElementById('provider-form-global').checked = !!p.is_global;
+        document.getElementById('provider-form-client').checked = !!p.is_client_side;
+        document.getElementById('provider-form-name').dataset.editId = id;
+      } catch (e) {}
+    }
+
+    async function saveProvider() {
+      if (LOCAL_MODE) { showModal('Fournisseur', 'Indisponible en mode local', 'error'); return; }
+      var name = document.getElementById('provider-form-name').value.trim();
+      var type = document.getElementById('provider-form-type').value;
+      var url = document.getElementById('provider-form-url').value.trim();
+      var key = document.getElementById('provider-form-key').value.trim();
+      var isGlobal = document.getElementById('provider-form-global').checked ? 1 : 0;
+      var isClient = document.getElementById('provider-form-client').checked ? 1 : 0;
+      var editId = document.getElementById('provider-form-name').dataset.editId;
+      if (!name) { showModal('Fournisseur', 'Nom requis', 'error'); return; }
+      if (!url) { showModal('Fournisseur', 'URL requise', 'error'); return; }
+      try {
+        var body = { name: name, type: type, base_url: url, is_global: isGlobal, is_client_side: isClient };
         var method = 'POST';
-        var endpoint = '/presets';
+        var endpoint = '/llm-providers';
         if (editId) {
           method = 'PUT';
-          endpoint = '/presets/' + editId;
-          if (!key) delete body.api_key;  // garder l'ancienne cle si vide
+          endpoint = '/llm-providers/' + editId;
+          // Clé vide = inchangée (le backend conserve la clé stockée).
+          if (key) body.api_key = key;
+        } else {
+          body.api_key = key;
         }
         var res = await fetch(API + endpoint, {
           method: method,
@@ -517,54 +549,177 @@
           body: JSON.stringify(body)
         });
         if (!res.ok) throw await safeJson(res);
-        clearPresetForm();
-        document.getElementById('preset-form-name').dataset.editId = '';
-        loadPresets();
-        showModal('Preset', editId ? 'Preset mis a jour' : 'Preset cree', 'success');
+        clearProviderForm();
+        await loadProviders();
+        await loadModels();
+        showModal('Fournisseur', editId ? 'Fournisseur mis à jour' : 'Fournisseur créé', 'success');
       } catch (err) {
         showModal('Erreur', (err.error || err.message || 'Erreur'), 'error');
       }
     }
 
-    async function dupPreset(id) {
-      if (LOCAL_MODE) { showModal('Preset', 'Indisponible en mode local', 'error'); return; }
-      try {
-        var res = await fetch(API + '/presets/' + id + '/duplicate', { method: 'POST' });
-        if (!res.ok) throw await safeJson(res);
-        loadPresets();
-        showModal('Preset', 'Preset duplique', 'success');
-      } catch (err) {
-        showModal('Erreur', (err.error || ''), 'error');
-      }
-    }
-
-    async function delPreset(id) {
-      if (LOCAL_MODE) { showModal('Preset', 'Indisponible en mode local', 'error'); return; }
-      showConfirm('Supprimer', 'Supprimer ce preset ?', async function(ok){
+    async function delProvider(id) {
+      if (LOCAL_MODE) { showModal('Fournisseur', 'Indisponible en mode local', 'error'); return; }
+      showConfirm('Supprimer', 'Supprimer ce fournisseur ? Ses modèles seront supprimés.', async function(ok){
         if (!ok) return;
         try {
-          var res = await fetch(API + '/presets/' + id, { method: 'DELETE' });
+          var res = await fetch(API + '/llm-providers/' + id, { method: 'DELETE' });
           if (!res.ok) throw await safeJson(res);
-          loadPresets();
+          await loadPresets();
         } catch (err) {}
       });
     }
 
+    // -- Modèles --
+    async function loadModels() {
+      if (LOCAL_MODE) return;
+      var models = [];
+      try {
+        var res = await fetch(API + '/llm-models');
+        if (res.ok) models = await res.json();
+      } catch (e) { models = []; }
+      renderModelsList(models);
+      return models;
+    }
+
+    function modelContextInlineHtml(m) {
+      var parts = [];
+      var hasValue = m.context_length !== null && m.context_length !== undefined && m.context_length !== '';
+      if (hasValue) parts.push('<span class="text-slate-600 dark:text-slate-300 font-medium">' + escapeHtml(String(m.context_length)) + ' tok</span>');
+      var meta = contextBadgeMeta(m.context_source);
+      if (meta) parts.push('<span title="' + escapeHtml(meta.title) + '" class="text-[10px] font-medium px-1 py-0.5 rounded ' + meta.cls + '">' + escapeHtml(meta.label) + '</span>');
+      return parts.join(' ');
+    }
+
+    function renderModelsList(models) {
+      var el = document.getElementById('models-list');
+      if (!el) return;
+      if (!models.length) { el.innerHTML = '<p class="text-xs text-slate-400">Aucun modèle. Créez-en un !</p>'; return; }
+      var html = '';
+      models.forEach(function(m) {
+        var canEdit = (!m.is_global && m.user_id === (currentUser ? currentUser.id : '')) ||
+                      (currentUser && (currentUser.role === 'admin' || currentUser.role === 'kw_editor'));
+        html += '<div class="flex items-center justify-between py-1 px-2 rounded text-xs ' + (m.is_global ? 'bg-indigo-50 dark:bg-indigo-900/20' : 'bg-slate-50 dark:bg-slate-800/50') + '">';
+        html += '<div class="min-w-0">';
+        html += '<span class="font-medium text-slate-700 dark:text-slate-200">' + escapeHtml(m.name) + '</span>';
+        if (m.is_global) html += ' <span class="text-indigo-500">🌐 global</span>';
+        if (m.supports_vision) html += ' <span class="text-violet-500">👁 vision</span>';
+        if (m.owner_name && !m.is_global) html += ' <span class="text-slate-400">(' + escapeHtml(m.owner_name) + ')</span>';
+        html += '<br><span class="text-slate-400">' + escapeHtml(m.model) + ' @ ' + escapeHtml(m.provider_name || '') + '</span>';
+        var ctx = modelContextInlineHtml(m);
+        if (ctx) html += '<br><span class="text-slate-400">Contexte : ' + ctx + '</span>';
+        html += '</div>';
+        html += '<div class="flex gap-1 shrink-0 ml-2">';
+        if (canEdit) {
+          html += '<button onclick="editModel(' + m.id + ')" class="text-xs text-indigo-500 hover:text-indigo-700">Edit</button>';
+          html += '<button onclick="delModel(' + m.id + ')" class="text-xs text-rose-400 hover:text-rose-600">Del</button>';
+        }
+        html += '</div></div>';
+      });
+      el.innerHTML = html;
+    }
+
+    function editModel(id) {
+      if (LOCAL_MODE) return;
+      fetch(API + '/llm-models').then(function(r){ return r.json(); }).then(function(list){
+        var m = list.find(function(x){ return x.id === id; });
+        if (!m) return;
+        document.getElementById('model-form-name').value = m.name || '';
+        document.getElementById('model-form-provider').value = m.provider_id;
+        document.getElementById('model-form-model').value = m.model || '';
+        document.getElementById('model-form-global').checked = !!m.is_global;
+        document.getElementById('model-form-vision').checked = !!m.supports_vision;
+        var ctxEl = document.getElementById('model-form-context');
+        ctxEl.value = (m.context_length !== null && m.context_length !== undefined) ? String(m.context_length) : '';
+        renderModelContextBadge(m.context_source || null);
+        showModelContextHint('', null);
+        // Stocker l'ID pour un update
+        document.getElementById('model-form-name').dataset.editId = id;
+      }).catch(function(){});
+    }
+
+    async function saveModel() {
+      if (LOCAL_MODE) { showModal('Modèle', 'Indisponible en mode local', 'error'); return; }
+      var name = document.getElementById('model-form-name').value.trim();
+      var providerId = document.getElementById('model-form-provider').value;
+      var model = document.getElementById('model-form-model').value.trim();
+      var isGlobal = document.getElementById('model-form-global').checked ? 1 : 0;
+      var supportsVision = document.getElementById('model-form-vision').checked ? 1 : 0;
+      var editId = document.getElementById('model-form-name').dataset.editId;
+
+      var ctxRaw = document.getElementById('model-form-context').value.trim();
+      var contextLength = null;
+      if (ctxRaw !== '') {
+        var parsedCtx = Number(ctxRaw);
+        if (!isFinite(parsedCtx) || parsedCtx <= 0 || Math.floor(parsedCtx) !== parsedCtx) {
+          showModal('Modèle', 'Contexte (tokens) : saisis un entier positif, ou laisse vide pour la détection automatique.', 'error');
+          return;
+        }
+        contextLength = parsedCtx;
+      }
+
+      if (!name) { showModal('Modèle', 'Nom requis', 'error'); return; }
+      if (!providerId) { showModal('Modèle', 'Choisis un fournisseur (crée-le d\'abord dans la section Fournisseurs).', 'error'); return; }
+
+      try {
+        var body = {
+          name: name,
+          provider_id: Number(providerId),
+          model: model,
+          is_global: isGlobal,
+          supports_vision: supportsVision,
+          context_length: contextLength
+        };
+        var method = 'POST';
+        var endpoint = '/llm-models';
+        if (editId) {
+          method = 'PUT';
+          endpoint = '/llm-models/' + editId;
+        }
+        var res = await fetch(API + endpoint, {
+          method: method,
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(body)
+        });
+        if (!res.ok) throw await safeJson(res);
+        clearModelForm();
+        await loadPresets();
+        showModal('Modèle', editId ? 'Modèle mis à jour' : 'Modèle créé', 'success');
+      } catch (err) {
+        showModal('Erreur', (err.error || err.message || 'Erreur'), 'error');
+      }
+    }
+
+    async function delModel(id) {
+      if (LOCAL_MODE) { showModal('Modèle', 'Indisponible en mode local', 'error'); return; }
+      showConfirm('Supprimer', 'Supprimer ce modèle ?', async function(ok){
+        if (!ok) return;
+        try {
+          var res = await fetch(API + '/llm-models/' + id, { method: 'DELETE' });
+          if (!res.ok) throw await safeJson(res);
+          await loadPresets();
+        } catch (err) {}
+      });
+    }
+
+    // -- Sonde « Lister les modèles » du fournisseur sélectionné --
     async function fetchModelsForForm() {
       if (LOCAL_MODE) { showModal('Modeles', 'Indisponible en mode local', 'error'); return; }
-      var url = document.getElementById('preset-form-url').value.trim();
-      var key = document.getElementById('preset-form-key').value.trim();
-      var isClient = document.getElementById('preset-form-client').checked;
-      if (!url) { showModal('URL', 'Saisis l\'URL du serveur d\'abord', 'error'); return; }
+      var providerId = document.getElementById('model-form-provider').value;
+      if (!providerId) { showModal('Fournisseur', 'Choisis un fournisseur (ou crée-le) d\'abord', 'error'); return; }
 
       try {
         var models;
-        if (isClient) {
-          // ── Mode client-side coche : appel direct depuis le navigateur ──────────
+        var prov = null;
+        try {
+          var ps = await fetch(API + '/llm-providers').then(function(r){ return r.json(); });
+          prov = (ps || []).find(function(x){ return String(x.id) === String(providerId); });
+        } catch (e) { prov = null; }
+
+        if (prov && prov.is_client_side) {
+          // ── Mode client-side : appel direct depuis le navigateur ──────────
           // (necessite CORS active cote serveur LLM, defaut pour Ollama, LM Studio, etc.)
-          var headers = {'Content-Type': 'application/json'};
-          if (key) headers['Authorization'] = 'Bearer ' + key;
-          var r = await fetch(url.replace(/\/+$/, '') + '/models', { headers: headers });
+          var r = await fetch(String(prov.base_url).replace(/\/+$/, '') + '/models');
           if (!r.ok) {
             var errText = await r.text().catch(function(){ return ''; });
             throw { error: 'HTTP ' + r.status + (errText ? ': ' + errText.substring(0, 200) : ' — verifie que CORS est active sur le serveur LLM') };
@@ -579,11 +734,7 @@
           });
         } else {
           // ── Mode cloud : le backend fait l'appel ──────────
-          var r2 = await fetch(API + '/presets/list-models', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ base_url: url, api_key: key })
-          });
+          var r2 = await fetch(API + '/llm-providers/' + providerId + '/models');
           if (!r2.ok) throw await safeJson(r2);
           models = await safeJson(r2);
         }

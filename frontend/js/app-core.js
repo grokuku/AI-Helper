@@ -63,7 +63,7 @@
       // presets IA / upload / partage)
       ['btn-login', 'user-info', 'btn-admin', 'btn-members', 'tab-btn-preview', 'tab-preview',
        'tab-btn-gallery', 'tab-gallery',
-       'enhance-preset', 'empty-import-btn', 'presets-list'].forEach(function(id) {
+       'enhance-preset', 'empty-import-btn', 'providers-list', 'models-list'].forEach(function(id) {
         var el = document.getElementById(id);
         if (el) el.classList.add('hidden');
       });

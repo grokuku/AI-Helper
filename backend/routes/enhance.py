@@ -7,6 +7,8 @@ import queue
 import re
 
 from context import *
+
+import llm_store
 from security.llm_url import (
     LLM_URL_OPTIN_HINT,
     _safe_llm_get,
@@ -770,12 +772,11 @@ def _rehydrate_llm_config(conn, prepared):
         return
     if llm_config.get('api_key'):
         return  # déjà présent
-    row = conn.execute(
-        "SELECT api_key_encrypted FROM ai_presets WHERE id = ?",
-        (preset_id,)
-    ).fetchone()
-    if row:
-        llm_config['api_key'] = decrypt_api_key(row['api_key_encrypted'])
+    # La clé vit sur le FOURNISSEUR du modèle (llm_providers), jamais sur le
+    # modèle lui-même : on la relit via le modèle (legacy_preset_id accepté).
+    api_key = llm_store.api_key_for_model(conn, preset_id)
+    if api_key:
+        llm_config['api_key'] = api_key
 
 
 def _delete_enhance_session(session_id):
@@ -1174,34 +1175,34 @@ def _build_merged_text(text, ordered_ep_results, rand_text, style_text):
 
 
 def _resolve_preset(conn, preset_id, user_id):
-    """Resout le preset IA a utiliser (par id ou fallback personnel/global).
+    """Resout le modele LLM a utiliser (par id ou fallback personnel/global).
 
-    Si `preset_id` est fourni, on le charge uniquement s'il appartient a
-    l'utilisateur courant ou est global (C5 : jamais la cle API d'un preset
-    prive d'autrui). Un preset inaccessible est traite exactement comme un
-    preset inexistant (fallback, puis erreur) pour eviter l'enumeration d'ids.
+    Lecture des tables ISSUES DU SPLIT : ``llm_models`` JOIN ``llm_providers``
+    (plus aucune lecture de ``ai_presets``). Une ligne ``ai_presets`` ecrite
+    hors API est d'abord promulgee par ``sync_legacy_presets``.
+
+    Double garde de propriete : le modele ET son fournisseur doivent etre
+    visibles de l'utilisateur courant — un modele personnel rattache au
+    fournisseur d'autrui est traite comme inexistant (pas d'enumeration d'ids).
 
     Args:
         conn: connexion sqlite3 active.
-        preset_id: identifiant du preset demande (peut etre None/falsy).
-        user_id (int): utilisateur courant.
+        preset_id: identifiant du preset/modele demande (peut etre None/falsy).
+        user_id (str): utilisateur courant.
 
     Returns:
-        Row sqlite3 si OK, sinon (jsonify, status) si aucun preset disponible.
+        dict (modele + fournisseur joints, cle chiffree incluse) si OK, sinon
+        (jsonify, status) si aucun modele disponible.
     """
+    llm_store.ensure_llm_schema(conn)
+    llm_store.sync_legacy_presets(conn)
     preset = None
     if preset_id:
-        # C5 : propriete obligatoire — preset personnel ou global uniquement
-        preset = conn.execute(
-            "SELECT * FROM ai_presets WHERE id = ? AND (user_id = ? OR is_global = 1)",
-            (preset_id, user_id)
-        ).fetchone()
+        # C5 : propriete obligatoire — modele personnel ou global uniquement
+        preset = llm_store.get_model(conn, preset_id, user_id)
     if not preset:
-        # Fallback : premier preset personnel ou global dispo
-        preset = conn.execute(
-            "SELECT * FROM ai_presets WHERE user_id = ? OR is_global = 1 ORDER BY is_global DESC LIMIT 1",
-            (user_id,)
-        ).fetchone()
+        # Fallback : premier modele personnel ou global dispo
+        preset = llm_store.resolve_default_model(conn, user_id)
     if not preset:
         return jsonify({'error': 'Aucun preset IA configure. Cree un preset dans la configuration.'}), 400
     return preset
@@ -1561,8 +1562,9 @@ def _prepare_enhance(user_id, data):
         api_key = decrypt_api_key(preset['api_key_encrypted'])
         base_url = preset['base_url'].rstrip('/')
         model = preset['model']
-        # Debug temporaire : tracer le preset utilise
-        logging.warning(f"[enhance] user={user_id} preset_id={preset['id']} name='{preset['name']}' is_global={preset['is_global']} model='{model}' base_url='{base_url}' api_key_len={len(api_key) if api_key else 0}")
+        # Trace du preset utilise — SANS l'URL ni aucun element de la cle
+        # (base_url et la longueur de cle ne doivent pas atterrir dans les logs).
+        logging.info(f"[enhance] user={user_id} preset_id={preset['id']} name='{preset['name']}' is_global={preset['is_global']} model='{model}' api_key_set={bool(api_key)}")
         # Construire le prompt systeme a partir du template selectionne
         logging.warning(f"[enhance] template_id={template_id} name='{template_name}' output_format='{output_format}' found={'yes' if template_system_prompt else 'no'} sys_len={len(template_system_prompt)}")
 
@@ -2097,13 +2099,12 @@ def _prepare_keywords_llm_call(data, user_id):
     if not instruction and not client_messages:
         return None, (jsonify({'error': 'instruction requise'}), 400)
 
+    # Resolution par les tables du split (llm_models + llm_providers) : cette
+    # route a sa propre requete et NE passe PAS par ``_resolve_preset``.
     conn = get_db()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT * FROM ai_presets WHERE id = ? AND (user_id = ? OR is_global = 1)",
-        (preset_id, user_id)
-    )
-    preset = cur.fetchone()
+    llm_store.ensure_llm_schema(conn)
+    llm_store.sync_legacy_presets(conn)
+    preset = llm_store.get_model(conn, preset_id, user_id)
     conn.close()
 
     if not preset:
