@@ -63,6 +63,8 @@ from security.llm_url import (
     _validate_llm_base_url,
 )
 from storage import get_storage
+import image_edits
+import media_render
 
 CHUNK_SIZE = 25 * 1024 * 1024  # 25 MB par chunk (cohérent avec files.py)
 DEFAULT_MAX_MEDIA_SIZE = 50 * 1024 * 1024 * 1024  # 50 GB max par défaut
@@ -165,6 +167,18 @@ _EXT_BY_KIND = {
     "audio": {".wav", ".mp3", ".flac"},
 }
 _SAFE_EXT_RE = re.compile(r"^\.[A-Za-z0-9]{1,8}$")
+
+# ── Édition d'image (``.edt`` v2 + masques PNG sidecar) ────────────────
+# Le document ``.edt`` vit en BASE (``media_edits.edits_json``), les masques
+# PNG vivent sur le STORAGE (dossier ``edit/`` du média, convention du pack
+# ComfyUI) : jusqu'à ~16 Mio par média (8 masques × 2 Mio), jamais en base.
+# Les bornes viennent du module de rendu normatif (``image_edits``) — une
+# seule source de vérité, alignée sur la brique JS.
+EDIT_DIR_NAME = "edit"
+EDIT_MASK_BYTES_MAX = image_edits.CONTROL_LIMITS["maxMaskBytes"]
+EDIT_MASKS_TOTAL_MAX = EDIT_MASK_BYTES_MAX * image_edits.CONTROL_LIMITS["maxMasks"]
+EDIT_MASK_SIDE_MAX = image_edits.CONTROL_LIMITS["maxMaskSide"]
+_EDIT_MASK_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # ── Tags média ────────────────────────────────────────────────────────
 # Un tag est une chaîne courte, normalisée (trim + espaces réduits), bornée
@@ -827,6 +841,8 @@ def _media_json(row, tag_rows=None):
         "created_at": row["created_at"] or "",
         "has_prompt": bool(row["has_prompt"]),
         "has_workflow": bool(row["has_workflow"]),
+        # Édition attachée (``.edt`` v2) : indicateur booléen pour l'UI.
+        "has_edits": _media_has_edits(row),
         "kind": row["kind"],
         # Durée (ms) si ffprobe l'a renseignée (vidéo/audio), sinon None :
         # sert au visuel « vidéo » de repli (▶ + durée) côté UI.
@@ -1179,7 +1195,9 @@ def _ensure_thumbnail_file(row, size, thumb_path):
                                  (type non couvert : audio, ou dépendance
                                  manquante dans le déploiement) ;
       - ``source_unavailable`` : le média source n'a pas pu être lu du storage ;
-      - ``generation_failed``  : l'outil a échoué (format/EXIF/taille illisible).
+      - ``generation_failed``  : l'outil a échoué (format/EXIF/taille illisible) ;
+      - ``render_pending`` : le rendu de l'édition (hors requête) est en cours ;
+      - ``render_failed``  : le rendu de l'édition a échoué (état ``error``).
 
     Aucune donnée sensible n'est journalisée (id + type + disponibilité des
     outils uniquement).
@@ -1229,19 +1247,43 @@ def _ensure_thumbnail_file(row, size, thumb_path):
         )
         return None, "no_tools"
 
-    # 4) Générer depuis le média source (téléchargé du storage).
+    # 3bis) ÉDITION : le rendu est fait HORS REQUÊTE (``media_render``). S'il
+    # est prêt, la vignette est générée depuis le PNG rendu (déjà
+    # EXIF-transposé puis édité — même ordre que le pack, resize APRÈS) ;
+    # sinon on répond un état HONNÊTE (pending/error), jamais une vignette de
+    # l'original qui ferait croire que l'édition n'existe pas.
+    src_rendered = None
+    if _media_has_edits(row):
+        erow = _edits_row(row["id"])
+        if erow is not None:
+            status, rendered_path = media_render.ensure_rendered(row, erow)
+            if status == "pending":
+                with contextlib.suppress(OSError):
+                    os.remove(tmp_out)
+                return None, "render_pending"
+            if status != "ready" or not rendered_path:
+                with contextlib.suppress(OSError):
+                    os.remove(tmp_out)
+                return None, "render_failed"
+            src_rendered = rendered_path
+
+    # 4) Générer depuis le média source (téléchargé du storage) — ou depuis le
+    #    rendu édité en cache local quand le média porte une édition.
     storage = get_storage()
-    src_tmp = os.path.join(TEMP_DIR, f"tsrc_{row['id']}{row['ext'] or ''}")
-    if not storage.download(row["final_path"], src_tmp):
-        with contextlib.suppress(OSError):
-            os.remove(tmp_out)
-        logging.warning(
-            "[media] vignette id=%s : média source illisible depuis le storage (%s)",
-            row["id"], row["final_path"],
-        )
-        return None, "source_unavailable"
+    src_tmp = None
+    if src_rendered is None:
+        src_tmp = os.path.join(TEMP_DIR, f"tsrc_{row['id']}{row['ext'] or ''}")
+        if not storage.download(row["final_path"], src_tmp):
+            with contextlib.suppress(OSError):
+                os.remove(tmp_out)
+            logging.warning(
+                "[media] vignette id=%s : média source illisible depuis le storage (%s)",
+                row["id"], row["final_path"],
+            )
+            return None, "source_unavailable"
+    src_for_thumb = src_rendered or src_tmp
     try:
-        if not _generate_thumbnail(row["kind"], src_tmp, tmp_out, size):
+        if not _generate_thumbnail(row["kind"], src_for_thumb, tmp_out, size):
             logging.warning(
                 "[media] vignette id=%s : génération échouée (kind=%s, Pillow=%s, ffmpeg=%s)",
                 row["id"], row["kind"], _pillow_available(), _ffmpeg_path() is not None,
@@ -1253,8 +1295,9 @@ def _ensure_thumbnail_file(row, size, thumb_path):
         logging.error("[media] écriture vignette locale impossible (%s) : %s", thumb_path, e)
         return None, "cache_unavailable"
     finally:
-        with contextlib.suppress(OSError):
-            os.remove(src_tmp)
+        if src_tmp is not None:
+            with contextlib.suppress(OSError):
+                os.remove(src_tmp)
         with contextlib.suppress(OSError):
             os.remove(tmp_out)
     return thumb_path, None
@@ -1353,6 +1396,7 @@ def _metadata_json(row):
         "workflow": row["workflow_json"] or "",
         "has_prompt": bool(row["has_prompt"]),
         "has_workflow": bool(row["has_workflow"]),
+        "has_edits": _media_has_edits(row),
         "favorite": bool(row["favorite"]),
         # Tags (manuel/IA) : liste de chaînes + détail (source). Utile au
         # panneau d'infos ET à l'auto-tagging IA à venir.
@@ -1713,6 +1757,204 @@ def _parse_favorite(value):
     return None
 
 
+# ── Édition d'image (``.edt`` v2) : accès base, masques sidecar, invalidation ──
+
+def _media_has_edits(row):
+    """Le média porte-t-il une édition ? (``False`` si colonne absente)."""
+    try:
+        return bool(row["has_edits"])
+    except (IndexError, KeyError, TypeError):
+        return False
+
+
+def _edits_row(media_id):
+    """Ligne ``media_edits`` d'un média (ou ``None``)."""
+    conn = get_db()
+    try:
+        return conn.execute(
+            "SELECT * FROM media_edits WHERE media_id = ?", (media_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def _edits_error(message, code, status=400):
+    """Réponse d'erreur d'édition : ``code`` stable + aucune mise en cache."""
+    resp = jsonify({"error": message, "code": code})
+    resp.status_code = status
+    resp.headers["Cache-Control"] = EXPORT_CACHE_CONTROL
+    return resp
+
+
+def _edits_mask_file_ref(row, ctrl_id):
+    """Référence relative d'un masque : ``edit/<base>_mask_<id>.png``.
+
+    Convention IDENTIQUE au pack ComfyUI (``edit_routes.py``) : le fichier
+    vit dans le dossier ``edit/`` voisin du média sur le storage.
+    """
+    base = _sanitize_filename(row["filename"] or f"media-{row['id']}")
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(ctrl_id or ""))[:64] or "mask"
+    return f"{EDIT_DIR_NAME}/{base}_mask_{safe_id}.png"
+
+
+def _edits_mask_remote_path(row, file_ref):
+    """Chemin STORAGE d'un masque référencé par un contrôle ``mask``.
+
+    Refuse toute référence hors du dossier ``edit/`` du média (anti
+    path-traversal) : la référence DOIT commencer par ``edit/`` et être un
+    chemin relatif sain. Lève ``ValueError`` sinon.
+    """
+    if not isinstance(file_ref, str) or not file_ref:
+        raise ValueError("référence de masque absente")
+    if not file_ref.startswith(EDIT_DIR_NAME + "/"):
+        raise ValueError(f"référence de masque hors du dossier {EDIT_DIR_NAME}/ : {file_ref!r}")
+    _assert_safe_relpath(file_ref)
+    media_dir = os.path.dirname(row["final_path"] or "")
+    rel = f"{media_dir}/{file_ref}" if media_dir else file_ref
+    _assert_safe_relpath(rel)
+    return rel
+
+
+def _edit_mask_files(edits_json):
+    """Références ``controls[].file`` des contrôles ``mask`` d'un ``.edt``."""
+    try:
+        doc = json.loads(edits_json) if isinstance(edits_json, str) else (edits_json or {})
+    except (TypeError, ValueError):
+        return []
+    controls = doc.get("controls") if isinstance(doc, dict) else None
+    if not isinstance(controls, list):
+        return []
+    files = []
+    for ctrl in controls:
+        if (isinstance(ctrl, dict) and ctrl.get("type") == "mask"
+                and isinstance(ctrl.get("file"), str) and ctrl.get("file")):
+            files.append(ctrl["file"])
+    return files
+
+
+def _edit_mask_file_for_id(edits_json, mask_id):
+    """Référence ``file`` du contrôle ``mask`` d'identifiant ``mask_id``.
+
+    Le ``mask_id`` reçu d'une URL n'est JAMAIS interprété comme un chemin : il
+    est seulement COMPARÉ aux identifiants des contrôles ``mask`` de la ligne
+    ``media_edits`` courante ; c'est la référence ``file`` de CE contrôle qui
+    est ensuite confinée au dossier ``edit/`` par ``_edits_mask_remote_path``.
+    Retourne ``None`` si aucun contrôle ``mask`` ne porte cet id (ou s'il n'a
+    pas de fichier) — l'appelant répond alors 404.
+    """
+    if not isinstance(mask_id, str) or not mask_id or len(mask_id) > 128:
+        return None
+    try:
+        doc = json.loads(edits_json) if isinstance(edits_json, str) else (edits_json or {})
+    except (TypeError, ValueError):
+        return None
+    controls = doc.get("controls") if isinstance(doc, dict) else None
+    if not isinstance(controls, list):
+        return None
+    for ctrl in controls:
+        if (isinstance(ctrl, dict) and ctrl.get("type") == "mask"
+                and isinstance(ctrl.get("id"), str) and ctrl["id"] == mask_id
+                and isinstance(ctrl.get("file"), str) and ctrl["file"]):
+            return ctrl["file"]
+    return None
+
+
+def _decode_edit_mask_png(raw):
+    """Décode et valide un masque PNG (data URL ou base64) → octets PNG ``L``.
+
+    Bornes : taille décodée <= ``maxMaskBytes`` (2 Mio) et côté <=
+    ``maxMaskSide`` (4096). Le mode est normalisé en niveaux de gris ``L``
+    (convention du pack). Lève ``ValueError`` (message FR) si invalide.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("masque vide ou illisible")
+    data = raw.strip()
+    if data.startswith("data:"):
+        data = data.split(",", 1)[1] if "," in data else ""
+    if not data:
+        raise ValueError("masque vide ou illisible")
+    try:
+        blob = base64.b64decode(data, validate=True)
+    except Exception:
+        raise ValueError("masque base64 invalide")
+    if len(blob) > EDIT_MASK_BYTES_MAX:
+        raise ValueError(
+            f"masque trop volumineux : {len(blob)} octets pour un maximum de "
+            f"{EDIT_MASK_BYTES_MAX}"
+        )
+    try:
+        from PIL import Image
+        import io
+        with Image.open(io.BytesIO(blob)) as im:
+            im.load()
+            if im.format != "PNG":
+                raise ValueError("le masque doit être un PNG")
+            if im.width <= 0 or im.height <= 0:
+                raise ValueError("dimensions de masque invalides")
+            if im.width > EDIT_MASK_SIDE_MAX or im.height > EDIT_MASK_SIDE_MAX:
+                raise ValueError(
+                    f"masque trop grand : {im.width}×{im.height} "
+                    f"(côté max {EDIT_MASK_SIDE_MAX})"
+                )
+            gray = im if im.mode == "L" else im.convert("L")
+            out = io.BytesIO()
+            gray.save(out, "PNG")
+            png = out.getvalue()
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError("masque PNG illisible")
+    if len(png) > EDIT_MASK_BYTES_MAX:
+        raise ValueError(
+            f"masque trop volumineux : {len(png)} octets pour un maximum de "
+            f"{EDIT_MASK_BYTES_MAX}"
+        )
+    return png
+
+
+def _storage_upload_bytes(storage, data, remote_path):
+    """Écrit ``data`` sur le storage via ``upload`` (jamais par list_dir)."""
+    local_tmp = os.path.join(TEMP_DIR, f"editmask_{secrets.token_hex(6)}.png")
+    try:
+        with open(local_tmp, "wb") as fh:
+            fh.write(data)
+        return bool(storage.upload(local_tmp, remote_path))
+    except Exception:
+        logging.exception("[media] écriture masque échouée : %s", remote_path)
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(local_tmp)
+
+
+def _delete_edit_masks(storage, row, files):
+    """Supprime des masques PNG du storage (best-effort) → nombre effacés."""
+    removed = 0
+    for file_ref in sorted(set(files or [])):
+        try:
+            remote = _edits_mask_remote_path(row, file_ref)
+        except ValueError:
+            continue
+        try:
+            if storage.delete(remote):
+                removed += 1
+        except Exception:
+            logging.warning("[media] suppression du masque échouée : %s", remote)
+    return removed
+
+
+def _invalidate_media_edits(row):
+    """Invalide le cache LOCAL de vignette après un changement d'édition.
+
+    La clé du cache local (``sha1('<id>:<final_path>')``) NE CONTIENT PAS
+    ``thumb_rev`` : incrémenter la révision ne suffit pas, il faut AUSSI
+    retirer les TROIS fichiers locaux (128/256/512), sinon l'ancienne vignette
+    resterait servie depuis le disque.
+    """
+    for path in _thumb_cache_paths(row):
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
 def _parse_bulk_ids(data):
     """Valide ``{ids: [...]}`` → liste d'entiers uniques (ou ``None`` si invalide).
 
@@ -1766,6 +2008,27 @@ def _purge_media_row(row):
         remove_media_from_albums(row["id"])
     except Exception:
         logging.exception("[media] propagation album échouée pour id=%s", row["id"])
+    # ÉDITION : la ligne ``media_edits`` (FK sans cascade) et les masques PNG
+    # sidecar (dossier ``edit/`` du média sur le storage) sont supprimés AVANT
+    # la ligne média → aucun orphelin possible (ni en base, ni sur le storage).
+    # Le rendu local en cache (``media_render``) est oublié aussi.
+    with contextlib.suppress(Exception):
+        media_render.invalidate(row["id"], row)
+    edit_files = []
+    try:
+        conn_edits = get_db()
+        try:
+            erow = conn_edits.execute(
+                "SELECT edits_json FROM media_edits WHERE media_id = ?", (row["id"],)
+            ).fetchone()
+            if erow:
+                edit_files = _edit_mask_files(erow["edits_json"])
+        finally:
+            conn_edits.close()
+        if edit_files:
+            _delete_edit_masks(storage, row, edit_files)
+    except Exception:
+        logging.exception("[media] nettoyage des masques d'édition échoué pour id=%s", row["id"])
     conn = get_db()
     try:
         # SUPPRESSION DES TAGS : EXPLICITE (la cascade demandée vit ICI). Elle
@@ -1775,6 +2038,8 @@ def _purge_media_row(row):
         # (soft delete) NE passe PAS par ici → elle conserve les tags : seule
         # la purge les efface avec le média.
         conn.execute("DELETE FROM media_tags WHERE media_id = ?", (row["id"],))
+        # ÉDITION : même garde-fou (FK ``media_edits.media_id`` sans cascade).
+        conn.execute("DELETE FROM media_edits WHERE media_id = ?", (row["id"],))
         conn.execute("DELETE FROM media_files WHERE id = ?", (row["id"],))
         conn.commit()
     finally:
@@ -3080,6 +3345,16 @@ def media_export_capabilities():
             ),
         },
         'codecs': {fmt: _export_codec_available(fmt) for fmt in EXPORT_IMAGE_FORMATS},
+        # Édition d'image (``.edt`` v2) : contrat RÉEL du renderer embarqué
+        # (brique holaf-image-editor portée en Python) et bornes acceptées.
+        'edits': {
+            'schema': image_edits.EDIT_SCHEMA_VERSION,
+            'renderer': f"holaf-image-editor {image_edits.VERSION}",
+            'max_controls': image_edits.CONTROL_LIMITS['maxControls'],
+            'max_masks': image_edits.CONTROL_LIMITS['maxMasks'],
+            'max_mask_bytes': image_edits.CONTROL_LIMITS['maxMaskBytes'],
+            'max_mask_side': image_edits.CONTROL_LIMITS['maxMaskSide'],
+        },
     })
 
 
@@ -3199,6 +3474,29 @@ def media_export(media_id):
             503,
         )
 
+    # ÉDITION : rendu HORS REQUÊTE (``media_render``). S'il est prêt, l'export
+    # part du PNG rendu (déjà EXIF-transposé puis édité = sortie EXACTE de
+    # ``image_edits.render``, 0 LSB) ; sinon 202 ``render_pending`` /
+    # 503 ``render_failed`` — jamais un fichier qui ferait croire au contraire.
+    rendered_ready = None
+    if _media_has_edits(row):
+        erow = _edits_row(media_id)
+        if erow is not None:
+            render_status, rendered_path = media_render.ensure_rendered(row, erow)
+            if render_status == "pending":
+                return _export_error(
+                    "Le rendu de l'édition est en cours : réessayez dans un instant.",
+                    'render_pending',
+                    202,
+                )
+            if render_status != "ready" or not rendered_path:
+                return _export_error(
+                    "Le rendu de l'édition a échoué.",
+                    'render_failed',
+                    503,
+                )
+            rendered_ready = rendered_path
+
     storage = get_storage()
     token = secrets.token_hex(6)
     src_tmp = os.path.join(TEMP_DIR, f"exp_src_{media_id}_{token}{row['ext'] or ''}")
@@ -3210,20 +3508,27 @@ def media_export(media_id):
             with contextlib.suppress(Exception):
                 os.remove(path)
 
-    if not storage.download(row['final_path'], src_tmp):
-        _cleanup_export_tmp()
-        return _export_error(
-            'Échec du téléchargement depuis le stockage',
-            'source_unavailable',
-            500,
-        )
+    if rendered_ready is not None:
+        try:
+            converted = _export_image_file(rendered_ready, out_tmp, fmt, quality, png_text=png_text)
+        except Exception:
+            _cleanup_export_tmp()
+            raise
+    else:
+        if not storage.download(row['final_path'], src_tmp):
+            _cleanup_export_tmp()
+            return _export_error(
+                'Échec du téléchargement depuis le stockage',
+                'source_unavailable',
+                500,
+            )
 
-    try:
-        converted = _export_image_file(src_tmp, out_tmp, fmt, quality, png_text=png_text)
-    finally:
-        # La source n'est plus utile dès la conversion faite (ou tentée).
-        with contextlib.suppress(OSError):
-            os.remove(src_tmp)
+        try:
+            converted = _export_image_file(src_tmp, out_tmp, fmt, quality, png_text=png_text)
+        finally:
+            # La source n'est plus utile dès la conversion faite (ou tentée).
+            with contextlib.suppress(OSError):
+                os.remove(src_tmp)
 
     if not converted:
         _cleanup_export_tmp()
@@ -3252,6 +3557,74 @@ def media_export(media_id):
 
     response.headers['Cache-Control'] = EXPORT_CACHE_CONTROL
     response.call_on_close(_cleanup_export_tmp)
+    return response
+
+
+@app.route('/api/media/<int:media_id>/preview', methods=['GET'])
+def media_preview(media_id):
+    """Aperçu de l'image ÉDITÉE (pour la lightbox), sans casser /download.
+
+    La lightbox web affichait l'ORIGINAL (``/download``) : une édition
+    n'apparaissait jamais en grand. Cette route dédiée sert :
+
+      * média SANS édition (ou non-image) → l'original, mêmes règles que
+        ``/download`` (délégation : contrat inchangé) ;
+      * média ÉDITÉ → le PNG rendu (``media_render``, cache local, sortie
+        exacte de ``image_edits.render``) avec ``Cache-Control: no-store`` ;
+      * rendu en cours → **202** ``{"code": "render_pending", "status":
+        "pending", ...}`` (état HONNÊTE : le client sait que ça arrive) ;
+      * rendu en échec → **503** ``{"code": "render_failed", ...}``.
+
+    Aucune écriture, aucun paramètre : GET pur utilisable dans un ``<img>``.
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    user_id = _get_current_user_id()
+
+    row = _fetch_media(media_id)
+    err = _media_owner_guard(row, user_id)
+    if err:
+        return err
+
+    erow = _edits_row(media_id)
+    if row['kind'] != 'image' or erow is None or not _media_has_edits(row):
+        # Pas d'édition : l'aperçu EST l'original (contrat /download inchangé).
+        return media_download(media_id)
+
+    render_status, rendered_path = media_render.ensure_rendered(row, erow)
+    rev = int(erow['rev'] or 0)
+    if render_status == "pending":
+        resp = jsonify({
+            'code': 'render_pending',
+            'status': 'pending',
+            'rev': rev,
+            'error': '',
+        })
+        resp.status_code = 202
+        resp.headers['Cache-Control'] = EXPORT_CACHE_CONTROL
+        return resp
+    if render_status != "ready" or not rendered_path:
+        state = media_render.get_state(media_id)
+        resp = jsonify({
+            'code': 'render_failed',
+            'status': 'error',
+            'rev': rev,
+            'error': state.get('error') or 'render_failed',
+        })
+        resp.status_code = 503
+        resp.headers['Cache-Control'] = EXPORT_CACHE_CONTROL
+        return resp
+
+    response = send_file(
+        rendered_path,
+        as_attachment=False,
+        download_name=f"{row['filename'] or f'media-{media_id}'}.png",
+        mimetype='image/png',
+        conditional=False,
+        max_age=0,
+    )
+    response.headers['Cache-Control'] = EXPORT_CACHE_CONTROL
     return response
 
 
@@ -3480,6 +3853,372 @@ def media_thumbnails_regenerate():
         len(items), regen_all, len(skipped), user_id,
     )
     return jsonify({'queued': len(items), 'items': items, 'skipped': skipped})
+
+
+# ── Édition d'image (``.edt`` v2) : GET / PUT / DELETE ────────────────
+
+
+@app.route('/api/media/<int:media_id>/edits', methods=['GET'])
+def media_edits_get(media_id):
+    """Lit l'édition attachée à un média (propriétaire ou admin).
+
+    Réponse : ``{"edits": <document .edt v2 ou null>, "rev": <n>,
+    "updated_at": "<iso|''>", "has_edits": <bool>}``. Absence d'édition →
+    ``edits: null, rev: 0`` (200, jamais 404 : le média existe).
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    user_id = _get_current_user_id()
+
+    row = _fetch_media(media_id)
+    err = _media_owner_guard(row, user_id)
+    if err:
+        return err
+
+    erow = _edits_row(media_id)
+    if not erow:
+        return jsonify({
+            'edits': None,
+            'rev': 0,
+            'updated_at': '',
+            'has_edits': _media_has_edits(row),
+            'render': media_render.get_state(media_id),
+        })
+    try:
+        doc = json.loads(erow['edits_json'])
+    except (TypeError, ValueError):
+        doc = None
+    render_state = media_render.get_state(media_id)
+    if media_render.read_cached(row, erow['rev']):
+        render_state = {'status': 'ready', 'rev': int(erow['rev'] or 0), 'error': ''}
+    return jsonify({
+        'edits': doc,
+        'rev': int(erow['rev'] or 0),
+        'updated_at': erow['updated_at'] or '',
+        'has_edits': _media_has_edits(row),
+        # État HONNÊTE du rendu hors requête : pending / running / ready / error
+        # (ou absent si jamais demandé) — l'UI n'a aucun bouton mort.
+        'render': render_state,
+    })
+
+
+@app.route('/api/media/<int:media_id>/edits/masks/<mask_id>', methods=['GET'])
+def media_edits_mask_get(media_id, mask_id):
+    """Sert le PNG mode ``L`` d'un masque de l'édition courante (propriétaire/admin).
+
+    Permet à l'éditeur web de RE-DESSINER un masque enregistré côté serveur :
+    son PNG sidecar (``edit/<base>_mask_<id>.png``) est relu tel quel
+    (``image/png``, octet pour octet le fichier écrit au PUT).
+
+    Anti-traversée : ``mask_id`` n'est JAMAIS un chemin. Il doit désigner l'``id``
+    d'un contrôle ``mask`` de la ligne ``media_edits`` COURANTE ; la référence
+    ``file`` de ce contrôle passe ensuite par ``_edits_mask_remote_path``
+    (dossier ``edit/`` du média uniquement). Id inconnu, édition absente ou
+    fichier manquant → **404** (anti-énumération, comme les autres routes
+    d'édition) ; sans session → 401 ; média d'autrui → 403.
+
+    ``Cache-Control: no-store, max-age=0`` : le sidecar est ÉCRASÉ au même
+    chemin à chaque PUT du masque (même ``file``, même ``id``) — toute copie en
+    cache serait périmée après un nouveau tracé. Même choix que ``/preview`` et
+    les routes ``/edits`` ; le client garde ses pixels décodés localement.
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    user_id = _get_current_user_id()
+
+    row = _fetch_media(media_id)
+    err = _media_owner_guard(row, user_id)
+    if err:
+        return err
+
+    erow = _edits_row(media_id)
+    file_ref = _edit_mask_file_for_id(erow['edits_json'], mask_id) if erow else None
+    if not file_ref:
+        return _edits_error("Masque introuvable", 'edits_mask_not_found', 404)
+    try:
+        remote = _edits_mask_remote_path(row, file_ref)
+    except ValueError:
+        logging.warning(
+            "[media] référence de masque invalide id=%s mask=%r", media_id, mask_id
+        )
+        return _edits_error("Masque introuvable", 'edits_mask_not_found', 404)
+
+    storage = get_storage()
+    local_tmp = os.path.join(TEMP_DIR, f"editmask_{media_id}_{secrets.token_hex(6)}.png")
+    if not storage.download(remote, local_tmp):
+        return _edits_error("Masque introuvable", 'edits_mask_not_found', 404)
+
+    def _cleanup_mask_tmp():
+        with contextlib.suppress(Exception):
+            os.remove(local_tmp)
+
+    try:
+        size = os.path.getsize(local_tmp)
+    except OSError:
+        size = 0
+    if size <= 0 or size > EDIT_MASK_BYTES_MAX:
+        # Défensif : le PUT a déjà borné le fichier. Un sidecar vide ou énorme
+        # = stockage altéré → jamais servi comme un masque valide.
+        _cleanup_mask_tmp()
+        logging.warning("[media] masque stocké hors bornes id=%s (%s octets)", media_id, size)
+        return _edits_error("Masque stocké illisible", 'edits_mask_invalid', 500)
+
+    try:
+        response = send_file(
+            local_tmp,
+            as_attachment=False,
+            download_name=os.path.basename(remote),
+            mimetype='image/png',
+            conditional=False,
+            max_age=0,
+        )
+    except Exception:
+        _cleanup_mask_tmp()
+        raise
+
+    response.headers['Cache-Control'] = EXPORT_CACHE_CONTROL
+    response.call_on_close(_cleanup_mask_tmp)
+    return response
+
+
+@app.route('/api/media/<int:media_id>/edits', methods=['PUT'])
+def media_edits_put(media_id):
+    """Écrit (crée ou remplace) l'édition d'un média — propriétaire only.
+
+    Body JSON : ``{"edits": <.edt v1/v2/plat>, "masks": {"<ctrlId>": "<PNG
+    base64 ou data URL>"}}`` (``masks`` optionnel).
+
+    Étapes : normalisation ``image_edits.normalize_edits`` (v2), validation
+    ``image_edits.validate_edits`` (400 sur code STABLE), écriture des masques
+    PNG mode ``L`` sur le STORAGE (sidecar ``edit/<base>_mask_<id>.png``,
+    convention du pack), upsert ``media_edits`` (``rev`` +1 à chaque PUT),
+    ``media_files.has_edits = 1``, ``thumb_rev`` +1, suppression des masques
+    orphelins (anciens − actifs), purge des 3 vignettes du cache LOCAL.
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    user_id = _get_current_user_id()
+
+    row = _fetch_media(media_id)
+    err = _media_owner_guard(row, user_id)
+    if err:
+        return err
+    if row['kind'] != 'image':
+        return _edits_error(
+            f"L'édition ne s'applique qu'aux images (média de type '{row['kind']}')",
+            'edits_not_image',
+        )
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _edits_error("body JSON attendu", 'edits_invalid')
+    raw_edits = data.get('edits')
+    if not isinstance(raw_edits, dict):
+        return _edits_error("'edits' (objet .edt) requis", 'edits_invalid')
+
+    normalized = image_edits.normalize_edits(raw_edits)
+    if not isinstance(normalized, dict):
+        return _edits_error("'edits' illisible", 'edits_invalid')
+    controls = normalized.get('controls') if isinstance(normalized.get('controls'), list) else []
+
+    masks_in = data.get('masks')
+    if masks_in is not None and not isinstance(masks_in, dict):
+        return _edits_error("'masks' doit être un objet {id: PNG base64}", 'edits_invalid')
+    masks_in = masks_in or {}
+
+    # Garde-fou AVANT tout décaissement storage : bornes de nombre / type.
+    mask_controls = [c for c in controls if isinstance(c, dict) and c.get('type') == 'mask']
+    if len(mask_controls) > image_edits.CONTROL_LIMITS['maxMasks']:
+        return _edits_error(
+            f"{len(mask_controls)} masques pour un maximum de "
+            f"{image_edits.CONTROL_LIMITS['maxMasks']}",
+            'too_many_controls',
+        )
+    if masks_in and not _pillow_available():
+        return _edits_error(
+            "Les masques PNG requièrent Pillow (absent de ce déploiement)",
+            'edits_unavailable',
+            503,
+        )
+
+    storage = get_storage()
+    pending = []          # [(remote_path, png_bytes)] à uploader après validation
+    active_files = []
+    total_bytes = 0
+    for ctrl in controls:
+        if not isinstance(ctrl, dict):
+            continue
+        if ctrl.get('type') == 'mask':
+            ctrl_id = ctrl.get('id')
+            if isinstance(ctrl_id, str) and ctrl_id and ctrl_id in masks_in:
+                try:
+                    png = _decode_edit_mask_png(masks_in[ctrl_id])
+                except ValueError as e:
+                    return _edits_error(str(e), 'edits_mask_invalid')
+                total_bytes += len(png)
+                if total_bytes > EDIT_MASKS_TOTAL_MAX:
+                    return _edits_error(
+                        f"masques trop volumineux : {total_bytes} octets pour un "
+                        f"maximum de {EDIT_MASKS_TOTAL_MAX}",
+                        'edits_mask_too_large',
+                    )
+                file_ref = _edits_mask_file_ref(row, ctrl_id)
+                remote = _edits_mask_remote_path(row, file_ref)
+                pending.append((remote, png))
+                ctrl['file'] = file_ref
+                active_files.append(file_ref)
+            else:
+                file_ref = ctrl.get('file')
+                if isinstance(file_ref, str) and file_ref:
+                    try:
+                        _edits_mask_remote_path(row, file_ref)
+                    except ValueError as e:
+                        return _edits_error(str(e), 'edits_mask_invalid')
+                    active_files.append(file_ref)
+
+    validation = image_edits.validate_edits(
+        normalized, {"maskIds": sorted(set(active_files))}
+    )
+    if not validation.get('ok'):
+        first = (validation.get('errors') or [{}])[0]
+        resp = jsonify({
+            'error': first.get('message') or "édition invalide",
+            'code': first.get('code') or 'edits_invalid',
+            'errors': validation.get('errors') or [],
+        })
+        resp.status_code = 400
+        resp.headers['Cache-Control'] = EXPORT_CACHE_CONTROL
+        return resp
+
+    # Upload des masques (storage uniquement, jamais en base).
+    uploaded = []
+    for remote, png in pending:
+        if not _storage_upload_bytes(storage, png, remote):
+            for done in uploaded:
+                with contextlib.suppress(Exception):
+                    storage.delete(done)
+            return _edits_error(
+                "Écriture du masque sur le stockage impossible",
+                'edits_storage_failed',
+                500,
+            )
+        uploaded.append(remote)
+
+    edits_json = json.dumps(normalized, ensure_ascii=False)
+    # Photo de l'ANCIENNE édition AVANT l'upsert : les masques orphelins en
+    # sont déduits (anciens − actifs). Relire après l'upsert ne verrait plus
+    # que la nouvelle ligne.
+    old = _edits_row(media_id)
+    old_files = set(_edit_mask_files(old['edits_json'])) if old else set()
+    try:
+        conn = get_db()
+        try:
+            conn.execute(
+                "INSERT INTO media_edits (media_id, user_id, edits_json, rev, updated_at) "
+                "VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(media_id) DO UPDATE SET user_id = excluded.user_id, "
+                "edits_json = excluded.edits_json, rev = media_edits.rev + 1, "
+                "updated_at = CURRENT_TIMESTAMP",
+                (media_id, user_id, edits_json),
+            )
+            conn.execute(
+                "UPDATE media_files SET has_edits = 1, thumb_rev = thumb_rev + 1 "
+                "WHERE id = ?",
+                (media_id,),
+            )
+            conn.commit()
+            erow = conn.execute(
+                "SELECT rev FROM media_edits WHERE media_id = ?", (media_id,)
+            ).fetchone()
+            frow = conn.execute(
+                "SELECT * FROM media_files WHERE id = ?", (media_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        for done in uploaded:
+            with contextlib.suppress(Exception):
+                storage.delete(done)
+        logging.exception("[media] écriture d'édition échouée id=%s", media_id)
+        return _edits_error(
+            "Enregistrement de l'édition impossible", 'edits_storage_failed', 500
+        )
+
+    # Masques orphelins : référencés par l'ancienne édition, absents de la
+    # nouvelle → supprimés du storage (jamais list_dir).
+    _delete_edit_masks(storage, row, [f for f in old_files if f not in set(active_files)])
+
+    rev = int(erow['rev'] or 0)
+    _invalidate_media_edits(row)
+    # Rendu HORS REQUÊTE : purge du cache de rendu précédent puis enfilage du
+    # job pour la nouvelle révision (la requête ne rend JAMAIS l'image).
+    media_render.invalidate(media_id, frow)
+    media_render.ensure_rendered(frow, {'rev': rev, 'edits_json': edits_json})
+    return jsonify({
+        'ok': True,
+        'rev': rev,
+        'edits': normalized,
+        'edits_json': edits_json,
+        'has_edits': True,
+        'thumb_rev': _thumb_rev(frow),
+        'thumb': _thumb_url(frow),
+        'render': media_render.get_state(media_id),
+    })
+
+
+@app.route('/api/media/<int:media_id>/edits', methods=['DELETE'])
+def media_edits_delete(media_id):
+    """Supprime l'édition d'un média + ses masques PNG (idempotent).
+
+    ``media_edits`` supprimée, ``media_files.has_edits = 0``, ``thumb_rev`` +1
+    et les 3 vignettes du cache LOCAL retirées (seulement s'il y avait une
+    édition). L'original du média n'est JAMAIS touché (``/download`` inchangé).
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    user_id = _get_current_user_id()
+
+    row = _fetch_media(media_id)
+    err = _media_owner_guard(row, user_id)
+    if err:
+        return err
+
+    old = _edits_row(media_id)
+    files = _edit_mask_files(old['edits_json']) if old else []
+    storage = get_storage()
+    deleted = False
+    frow = row
+    if old:
+        conn = get_db()
+        try:
+            conn.execute("DELETE FROM media_edits WHERE media_id = ?", (media_id,))
+            conn.execute(
+                "UPDATE media_files SET has_edits = 0, thumb_rev = thumb_rev + 1 "
+                "WHERE id = ?",
+                (media_id,),
+            )
+            conn.commit()
+            frow = conn.execute(
+                "SELECT * FROM media_files WHERE id = ?", (media_id,)
+            ).fetchone()
+            deleted = True
+        finally:
+            conn.close()
+        _invalidate_media_edits(row)
+        media_render.invalidate(media_id, row)
+    removed = _delete_edit_masks(storage, row, files)
+    return jsonify({
+        'ok': True,
+        'deleted': deleted,
+        'masks_removed': removed,
+        'has_edits': False if deleted else _media_has_edits(row),
+        'thumb_rev': _thumb_rev(frow),
+        'thumb': _thumb_url(frow),
+    })
 
 
 @app.route('/api/media/<int:media_id>/metadata', methods=['GET'])

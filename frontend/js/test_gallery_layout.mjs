@@ -119,6 +119,14 @@ const ADDED_IDS = [
   // L4 : barre d'état + pilules de défilement.
   "gallery-statusbar", "gallery-statusbar-count", "gallery-statusbar-selection",
   "gallery-goto-newest", "gallery-goto-oldest",
+  // P3 : éditeur d'image (panneau PLEINE LARGEUR en surimpression de l'onglet).
+  "gallery-editor", "gallery-editor-close", "gallery-editor-title",
+  "gallery-editor-filename", "gallery-editor-state", "gallery-editor-preview",
+  "gallery-editor-live-wrap", "gallery-editor-live", "gallery-editor-live-note",
+  "gallery-editor-mask-wrap", "gallery-editor-mask-bg", "gallery-editor-mask-canvas",
+  "gallery-editor-mask-note",
+  "gallery-editor-side", "gallery-editor-mode", "gallery-editor-controls",
+  "gallery-editor-masks", "gallery-editor-footer",
 ];
 const KEPT_IDS = BEFORE_IDS.filter((id) => RETIRED_IDS.indexOf(id) === -1);
 const EXPECTED_IDS = KEPT_IDS

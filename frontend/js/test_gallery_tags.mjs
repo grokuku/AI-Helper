@@ -187,6 +187,7 @@ globalThis.fetch = (url, opts = {}) => {
 for (const b of ["collection", "thumbcache", "virtual-grid", "viewport", "lightbox", "infopane", "toast", "modal"]) {
   await import("../vendor/holaf/holaf-" + b + ".js");
 }
+await import("./holaf-image-editor-bridge.js");
 if (window.HolafToast && window.HolafToast.configure) {
   window.HolafToast.configure({ duration: 0, position: "bottom-right" });
 }
@@ -452,7 +453,7 @@ console.log("9. Briques holaf non modifiées");
   const { readFileSync, existsSync } = await import("node:fs");
   const { resolve } = await import("node:path");
   const LIB = "/projects/holaf-lib/js/";
-  const pairs = ["collection", "thumbcache", "virtual-grid", "viewport", "lightbox", "infopane", "toast", "modal"];
+  const pairs = ["collection", "thumbcache", "virtual-grid", "viewport", "lightbox", "infopane", "toast", "modal", "image-editor"];
   if (existsSync(LIB)) {
     let identical = 0;
     for (const b of pairs) {

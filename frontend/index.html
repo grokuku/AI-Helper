@@ -1277,6 +1277,50 @@
           <button type="button" id="gallery-goto-oldest" class="gallery-statusbar-pill" onclick="galleryScrollToEdge('oldest')"
                   title="Défiler jusqu'au média le plus ancien">↓ Anciennes</button>
         </footer>
+        <!-- ══ ÉDITEUR D'IMAGE (P3) ══════════════════════════════════════════
+             Panneau PLEINE LARGEUR en surimpression de l'onglet Galerie. Squelette
+             monté UNE SEULE FOIS ici ; le contenu (contrôles, aperçu, masques) est
+             construit par app-gallery.js. Aucune brique vendorée modifiée, aucun
+             id dupliqué. L'original n'est JAMAIS écrasé : éditer crée un sidecar
+             `.edt` + ses masques, servis par /preview et /export. -->
+        <div id="gallery-editor" class="gallery-editor hidden" role="dialog" aria-modal="true"
+             aria-labelledby="gallery-editor-title" aria-hidden="true">
+          <header class="gallery-editor-head">
+            <button type="button" id="gallery-editor-close" class="gallery-editor-close"
+                    title="Fermer l'éditeur (Échap)" aria-label="Fermer l'éditeur">✕</button>
+            <h3 id="gallery-editor-title" class="gallery-editor-title">Édition de l'image</h3>
+            <span id="gallery-editor-filename" class="gallery-editor-filename"></span>
+            <div class="flex-1"></div>
+            <span id="gallery-editor-state" class="gallery-editor-state" role="status" aria-live="polite"></span>
+          </header>
+          <div class="gallery-editor-body">
+            <div class="gallery-editor-stage">
+              <div id="gallery-editor-preview" class="gallery-editor-preview"></div>
+              <!-- Aperçu LOCAL en direct (rendu de la brique côté client, aucun
+                   appel serveur par mouvement) : affiché tant que le brouillon
+                   n'est pas enregistré. -->
+              <div id="gallery-editor-live-wrap" class="gallery-editor-live-wrap hidden">
+                <canvas id="gallery-editor-live" class="gallery-editor-live" width="1" height="1"></canvas>
+                <p id="gallery-editor-live-note" class="gallery-editor-preview-note"></p>
+              </div>
+              <!-- Surface de DESSIN du masque (P3c) : l'image d'origine en fond,
+                   le canvas semi-transparent par-dessus (pinceau/gomme). -->
+              <div id="gallery-editor-mask-wrap" class="gallery-editor-mask-wrap hidden">
+                <div class="gallery-editor-mask-surface">
+                  <img id="gallery-editor-mask-bg" class="gallery-editor-mask-bg" alt="" draggable="false">
+                  <canvas id="gallery-editor-mask-canvas" class="gallery-editor-mask-canvas" width="1" height="1"></canvas>
+                </div>
+                <p id="gallery-editor-mask-note" class="gallery-editor-preview-note"></p>
+              </div>
+            </div>
+            <aside id="gallery-editor-side" class="gallery-editor-side">
+              <p id="gallery-editor-mode" class="gallery-editor-mode"></p>
+              <div id="gallery-editor-controls" class="gallery-editor-controls"></div>
+              <div id="gallery-editor-masks" class="gallery-editor-masks hidden"></div>
+              <div id="gallery-editor-footer" class="gallery-editor-footer hidden"></div>
+            </aside>
+          </div>
+        </div>
         <!-- MODÈLE de la MODALE D'EXPORT (L1). Le contenu d'un <template> est
              INERTE : aucun de ses `id` n'existe tant que galleryOpenExportModal()
              ne l'a pas cloné dans la brique holaf-modal. Les valeurs de radio
@@ -1429,7 +1473,8 @@
 
   <!-- Briques holaf VENDUES (DUAL ESM + global) : chargées en modules (deferred)
        → les globals window.Holaf* sont prêts avant l'ouverture de l'onglet.
-       AUCUNE brique modifiée — cf. vendor/holaf/holaf-manifest.json + `holaf check`. -->
+       10 briques + adaptateur image-editor — AUCUNE brique modifiée — cf.
+       vendor/holaf/holaf-manifest.json + `holaf check`. -->
   <script type="module" src="/vendor/holaf/holaf-collection.js"></script>
   <script type="module" src="/vendor/holaf/holaf-thumbcache.js"></script>
   <script type="module" src="/vendor/holaf/holaf-virtual-grid.js"></script>
@@ -1439,6 +1484,10 @@
   <script type="module" src="/vendor/holaf/holaf-toast.js"></script>
   <script type="module" src="/vendor/holaf/holaf-modal.js"></script>
   <script type="module" src="/vendor/holaf/holaf-qrcode.js"></script>
+  <!-- Adaptateur de la brique imageeditor : elle ne pose AUCUN global elle-même
+       (module pur, test headless) → cet adaptateur module l'expose sous
+       window.HolafImageEditor avant l'ouverture de l'onglet Galerie. -->
+  <script type="module" src="/js/holaf-image-editor-bridge.js"></script>
   <!-- Adaptateur galerie (script classique, comme les autres app-*.js) -->
   <script src="/js/app-gallery.js" id="script-gallery"></script>
   <!-- Albums publics phase 3 : intégration galerie (script classique, APRÈS

@@ -132,6 +132,7 @@ globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ it
 for (const b of ["collection", "thumbcache", "virtual-grid", "viewport", "lightbox", "infopane"]) {
   await import("../vendor/holaf/holaf-" + b + ".js");
 }
+await import("./holaf-image-editor-bridge.js");
 await import("./app-gallery.js");
 const AppGallery = window.AppGallery;
 

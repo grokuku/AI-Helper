@@ -336,6 +336,7 @@ globalThis.fetch = (url, opts = {}) => {
 for (const b of ["collection", "thumbcache", "virtual-grid", "viewport", "lightbox", "infopane", "toast", "modal", "qrcode"]) {
   await import("../vendor/holaf/holaf-" + b + ".js");
 }
+await import("./holaf-image-editor-bridge.js");
 if (window.HolafToast && window.HolafToast.configure) {
   window.HolafToast.configure({ duration: 0, position: "bottom-right" });
 }
@@ -1056,6 +1057,7 @@ console.log("8. Non-régression");
       ["holaf-toast.js", "holaf-toast.js"],
       ["holaf-modal.js", "holaf-modal.js"],
       ["holaf-qrcode.js", "holaf-qrcode.js"],
+      ["holaf-image-editor.js", "holaf-image-editor.js"],
     ];
     let identical = 0;
     for (const [local, lib] of pairs) {

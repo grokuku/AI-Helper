@@ -681,7 +681,7 @@ def _create_post_migration_tables(conn):
 
     Inclut : ``filter_unions``, ``enhance_sessions``, ``blobby_memories``,
     ``shared_workflows``, ``file_uploads``, ``media_files``, ``media_tags``,
-    ``albums`` et ``album_media``.
+    ``media_edits``, ``albums`` et ``album_media``.
 
     Args:
         conn (sqlite3.Connection): La connexion SQLite active.
@@ -817,6 +817,10 @@ def _create_post_migration_tables(conn):
             -- dans l'ETag ET dans l'URL (``?v=``) pour invalider le cache
             -- navigateur (cf. ``_migrate_media_files``).
             thumb_rev INTEGER NOT NULL DEFAULT 0,
+            -- Édition (``.edt`` v2) attachée au média : dénormalisation de la
+            -- présence d'une ligne ``media_edits`` (0 = aucune édition). Sert
+            -- d'indicateur d'UI (``has_edits``) sans jointure.
+            has_edits INTEGER NOT NULL DEFAULT 0,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users(id)
         )
@@ -899,6 +903,29 @@ def _create_post_migration_tables(conn):
             FOREIGN KEY (media_id) REFERENCES media_files(id) ON DELETE CASCADE,
             UNIQUE (album_id, media_id),
             UNIQUE (album_id, item_no)
+        )
+    """)
+
+    # ── Table Media edits (édition ``.edt`` v2 attachée à UN média) ──
+    # Une ligne au plus par média (``media_id`` clé primaire) : ``edits_json``
+    # porte le document ``.edt`` v2 NORMALISÉ (``image_edits.normalize_edits``),
+    # strictement tel quel (v1/plat migrés à l'écriture). ``rev`` est incrémentée
+    # à chaque PUT. Les masques PNG ne vivent PAS en base : sidecar sur le
+    # storage (dossier ``edit/`` du média, convention du pack ComfyUI),
+    # référencés par ``controls[].file`` — nettoyés à la purge.
+    # FK ``media_id`` SANS cascade : la purge EXPLICITE passe par
+    # ``_purge_media_row`` (même garde-fou que ``media_tags`` : impossible de
+    # laisser une ligne d'édition orpheline). Pas de FK sur ``user_id``
+    # (les harnais de test font ``INSERT OR REPLACE INTO users`` = DELETE +
+    # INSERT, ce qui viderait/refuserait la référence).
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS media_edits (
+            media_id INTEGER PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            edits_json TEXT NOT NULL,
+            rev INTEGER NOT NULL DEFAULT 1,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (media_id) REFERENCES media_files(id)
         )
     """)
 
@@ -985,6 +1012,9 @@ def _migrate_media_files(conn):
         # d'une vignette régénérée. 0 pour toutes les lignes existantes =
         # URL/ETag d'origine (aucune régression).
         ("thumb_rev", "INTEGER NOT NULL DEFAULT 0"),
+        # Édition attachée au média (dénormalisation de ``media_edits``) : 0
+        # pour toutes les lignes existantes (aucune régression).
+        ("has_edits", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if col not in cols:
             conn.execute(f"ALTER TABLE media_files ADD COLUMN {col} {ddl}")

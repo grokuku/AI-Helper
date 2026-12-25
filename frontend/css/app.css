@@ -865,6 +865,267 @@
       border-color: var(--accent);
     }
 
+    /* ===== Galerie : ÉDITEUR D'IMAGE (P3) — panneau PLEINE LARGEUR =====
+       Surimpression de l'onglet (`position: absolute` dans #tab-gallery) : il
+       occupe TOUTE la largeur, sans marge ni colonne centrée. Le canvas de
+       prévisualisation vit à gauche (fluide), les contrôles à droite (largeur
+       fixe, défilable). */
+    .gallery-editor {
+      position: absolute;
+      inset: 0;
+      z-index: 40;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-body);
+      color: var(--text-primary);
+    }
+    .gallery-editor.hidden { display: none; }
+    .gallery-editor-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-panel-left);
+      flex-shrink: 0;
+    }
+    .gallery-editor-close {
+      border: 1px solid var(--border);
+      background: var(--input-bg);
+      color: var(--text-primary);
+      border-radius: 6px;
+      padding: 4px 10px;
+      cursor: pointer;
+      font-size: 14px;
+      line-height: 1;
+    }
+    .gallery-editor-close:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); }
+    .gallery-editor-close:disabled { opacity: 0.5; cursor: not-allowed; }
+    .gallery-editor-title { font-size: 13px; font-weight: 600; margin: 0; }
+    .gallery-editor-filename {
+      font-size: 12px;
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 40vw;
+    }
+    .gallery-editor-state {
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+    .gallery-editor-state--error { color: #e11d48; }
+    .gallery-editor-body { flex: 1; display: flex; min-height: 0; }
+    .gallery-editor-stage {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 14px;
+      background: var(--bg-body);
+      overflow: auto;
+    }
+    .gallery-editor-preview {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      max-width: 100%;
+      max-height: 100%;
+    }
+    .gallery-editor-img {
+      max-width: 100%;
+      max-height: calc(100vh - 220px);
+      object-fit: contain;
+      background: var(--bg-body);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      -webkit-user-drag: none;
+    }
+    .gallery-editor-preview-note { font-size: 11px; color: var(--text-secondary); margin: 0; }
+    .gallery-editor-preview-note--error { color: #e11d48; }
+    .gallery-editor-live-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      max-width: 100%;
+    }
+    .gallery-editor-live-wrap.hidden { display: none; }
+    .gallery-editor-live {
+      max-width: 100%;
+      max-height: calc(100vh - 220px);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg-body);
+    }
+    .gallery-editor-slider-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+    }
+    .gallery-editor-slider-label {
+      flex: 0 0 42%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text-primary);
+    }
+    .gallery-editor-slider {
+      flex: 1 1 auto;
+      min-width: 0;
+      accent-color: var(--accent);
+    }
+    .gallery-editor-slider-value {
+      flex: 0 0 52px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-secondary);
+    }
+    .gallery-editor-footer-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .gallery-editor-action:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    /* Masques au pinceau (P3c) : l'image d'origine sert de fond, le canvas
+       superpose la zone peinte (rouge semi-transparent). */
+    .gallery-editor-mask-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      max-width: 100%;
+    }
+    .gallery-editor-mask-wrap.hidden { display: none; }
+    .gallery-editor-mask-surface {
+      position: relative;
+      display: inline-block;
+      max-width: 100%;
+      line-height: 0;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .gallery-editor-mask-bg {
+      display: block;
+      max-width: 100%;
+      max-height: calc(100vh - 240px);
+      -webkit-user-drag: none;
+      user-select: none;
+    }
+    .gallery-editor-mask-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      cursor: crosshair;
+      touch-action: none;
+    }
+    .gallery-editor-masks-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .gallery-editor-masks-title {
+      margin: 0;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .gallery-editor-mask-tools {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+    }
+    .gallery-editor-mask-tool.is-active {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .gallery-editor-mask-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--input-bg);
+      font-size: 11px;
+    }
+    .gallery-editor-mask-row.is-active { border-color: var(--accent); }
+    .gallery-editor-mask-name { flex: 0 0 auto; font-weight: 600; }
+    .gallery-editor-mask-meta {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text-secondary);
+    }
+    .gallery-editor-side {
+      width: 380px;
+      min-width: 320px;
+      flex-shrink: 0;
+      border-left: 1px solid var(--border);
+      padding: 12px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      background: var(--bg-panel-left);
+      font-size: 12px;
+    }
+    .gallery-editor-mode { margin: 0; font-size: 11px; line-height: 1.4; color: var(--text-secondary); }
+    .gallery-editor-controls { display: flex; flex-direction: column; gap: 8px; }
+    .gallery-editor-masks,
+    .gallery-editor-footer { display: flex; flex-direction: column; gap: 8px; }
+    .gallery-editor-masks.hidden,
+    .gallery-editor-footer.hidden { display: none; }
+    .gallery-editor-control {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      background: var(--input-bg);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .gallery-editor-control-head {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin: 0;
+    }
+    .gallery-editor-control-pos {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-secondary);
+    }
+    .gallery-editor-control-name { font-size: 12px; font-weight: 600; color: var(--text-primary); }
+    .gallery-editor-control-id { font-size: 10px; color: var(--text-secondary); }
+    .gallery-editor-control-row {
+      margin: 0;
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+    .gallery-editor-msg { margin: 0; font-size: 12px; line-height: 1.4; color: var(--text-secondary); }
+    .gallery-editor-msg--error { color: #e11d48; }
+    .gallery-editor-msg--pending { color: var(--accent); }
+    .gallery-editor-retry { align-self: flex-start; }
+
     /* ===== Galerie : MODALE D'EXPORT (contenu hébergé par holaf-modal) =====
        Le contenu hérite du thème de la modale (--hm-*) — mêmes variables que la
        modale « dossiers ». */

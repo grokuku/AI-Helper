@@ -705,6 +705,62 @@ var galleryState = {
   // drapeau « à appliquer au prochain chargement » (une seule fois).
   pendingScrollTop: 0,
   restoreScrollPending: false,
+  // ÉDITION D'IMAGE (P3) : panneau PLEINE LARGEUR en surimpression de l'onglet
+  // + état de l'édition et de l'aperçu rendu hors requête (media_render).
+  editor: {
+    open: false,
+    item: null,
+    loading: false,
+    error: '',
+    edits: null,          // document .edt v2 NORMALISÉ (brique normaliseEdits)
+    rev: 0,               // révision serveur (GET /edits → rev)
+    updatedAt: '',
+    serverHasEdits: false,
+    serverRender: null,   // { status, rev, error } exposé par GET /edits
+    // P3b : copie de travail éditable du `.edt` + état d'enregistrement.
+    draft: null,          // document .edt v2 en cours d'édition (brouillon)
+    masks: {},            // P3c : { idContrôle: { gray: Uint8Array, w, h } }
+    dirty: false,         // le brouillon diffère de l'édition enregistrée
+    saving: false,
+    deleting: false,
+    saveError: '',
+    // P3b : rendu CLIENT immédiat de la brique sur l'image d'origine (réduite
+    // à GALLERY_EDITOR_PREVIEW_MAX_SIDE) — aucun appel serveur par mouvement.
+    source: { status: 'idle', rgba: null, w: 0, h: 0, scale: 1, error: '' },
+    live: { status: 'idle', w: 0, h: 0, error: '', warnings: [] },
+    liveRgba: null,
+    liveTimer: null,
+    liveRenders: 0,       // observable : nb de rendus CLIENT effectivement lancés
+    // P3c : masques au pinceau (zone des réglages).
+    maskTool: { size: 24, erase: false },
+    activeMaskId: null,
+    maskDragging: false,
+    maskDragLast: null,
+    maskLimitError: '',
+    // P3c : chargement du PNG d'un masque SERVEUR (GET /edits/masks/<id>).
+    maskLoadPending: {},  // { idContrôle: true } pendant la requête
+    maskLoadError: {},    // { idContrôle: message FR } si le PNG est illisible
+    lastMaskLoad: null,   // observable de test : { id, ok, error }
+    lastMaskPaint: null,  // observable de test : { id, tool, size, points }
+    // P3b : suivi BORNÉ du rendu hors requête (GET /edits → render.status).
+    pollTimer: null,
+    renderRetries: 0,
+    // Aperçu : état HONNÊTE du rendu hors requête.
+    //   status : idle | loading | pending | timeout | error | ready | original
+    preview: { status: 'idle', retries: 0, attempt: 0, timer: null, url: '', urlFromBlob: false, error: '' },
+  },
+  // Dernière disponibilité évaluée pour l'action « Éditer » (observable + hint).
+  editHintScheduled: false,
+  lastEditAvailability: null,
+  // Délai entre deux tentatives d'aperçu (surchargeable en test headless).
+  previewRetryMs: GALLERY_PREVIEW_RETRY_MS,
+  // Debounce du rendu CLIENT d'aperçu (surchargeable en test headless).
+  editorPreviewDebounceMs: GALLERY_EDITOR_PREVIEW_DEBOUNCE,
+  // Période de suivi du rendu hors requête (surchargeable en test headless).
+  editorRenderPollMs: GALLERY_EDITOR_RENDER_POLL_MS,
+  // Observables de test : dernier corps de PUT /edits + dernière erreur d'écriture.
+  lastEditorSaveBody: null,
+  lastEditsError: null,
 };
 
 var galleryKeyHandler = null;
@@ -729,6 +785,9 @@ function galleryStop() {
   if (galleryState.lightbox && galleryState.lightbox.isOpen()) {
     try { galleryState.lightbox.close(); } catch (e) { /* ignore */ }
   }
+  // L'éditeur d'image est un panneau de l'onglet : quitter l'onglet le ferme
+  // (aucun minuteur de réessai d'aperçu ne continue en arrière-plan).
+  if (galleryState.editor && galleryState.editor.open) galleryCloseEditor();
   galleryPreloadPause(); // quitter l'onglet ne laisse pas de pré-charge en file
   // ... ni de vidéo d'aperçu en lecture (décodage inutile).
   galleryVideoPreviewPauseAll();
@@ -1067,7 +1126,8 @@ function galleryInit() {
   if (!gridEl || !infoEl) return false;
 
   if (!window.HolafCollection || !window.HolafThumbCache || !window.HolafGrid
-      || !window.HolafLightbox || !window.HolafInfoPane) {
+      || !window.HolafLightbox || !window.HolafInfoPane
+      || !window.HolafImageEditor) {
     galleryShowError('Briques de galerie indisponibles (vendor/holaf).');
     return false;
   }
@@ -1138,7 +1198,10 @@ function galleryInit() {
   galleryState.lightbox = window.HolafLightbox.create({
     host: document.body,
     getId: function (m) { return m.id; },
-    urlFor: function (m) { return galleryDownloadUrl(m); },
+    // URL de l'image ZOOMÉE : l'aperçu ÉDITÉ quand le média porte une édition,
+    // l'original sinon (comportement historique inchangé). Sert aussi au
+    // PRÉ-CHARGEMENT des voisins.
+    urlFor: function (m) { return galleryImageUrl(m); },
     renderMedia: galleryRenderMedia,
     viewport: window.HolafViewport,
     viewportOptions: { maxZoom: 12, doubleClickZoom: true, wheel: true, drag: true },
@@ -1166,6 +1229,21 @@ function galleryInit() {
     // champs restent en textContent (comportement inchangé).
     html: true,
     actions: [
+      // ÉDITION D'IMAGE (P3) : ouvre l'éditeur PLEINE LARGEUR. JAMAIS retiré —
+      // désactivé ET EXPLIQUÉ (title + aria-label posés après rendu) quand
+      // l'édition est impossible : média non-image, brique ou capacités
+      // absentes. ACTIF sur une image même SANS édition : c'est le chemin pour
+      // en créer une (l'original n'est jamais écrasé, l'édition est un sidecar).
+      {
+        id: 'edit',
+        label: '✎ Éditer',
+        isEnabled: function (item) {
+          var av = galleryEditAvailability(item);
+          galleryScheduleEditActionHint(av);
+          return av.enabled;
+        },
+        run: function (item) { return galleryOpenEditor(item); },
+      },
       {
         id: 'download',
         label: 'Télécharger',
@@ -1231,6 +1309,11 @@ function galleryInit() {
   // Facettes (dossiers + formats) de la colonne de gauche : premier chargement.
   galleryRefreshFacets();
   galleryBindInfoPaneEvents();
+  galleryBindEditorControls();
+  // Capacités serveur (dont `edits`) : chargées tôt pour que l'action « Éditer »
+  // soit active dès la première sélection (sinon elle resterait désactivée à
+  // tort). Silencieux en échec : le bouton reste alors désactivé ET expliqué.
+  galleryPrimeEditCapabilities();
 
   // 8) Premier chargement : on restaure d'abord l'état de travail mémorisé
   // (filtres/tri/vue/dossiers/tags/favori + position de défilement) pour que
@@ -2185,6 +2268,11 @@ function galleryRenderMedia(ctx) {
 
   // Image (défaut). La vignette peut servir de placeholder flou le temps du
   // chargement pleine résolution — ici on va droit au download (simple).
+  // ÉDITION (P3) : quand le média porte une édition, l'image affichée est
+  // l'APERÇU rendu hors requête (`GET /preview`), dont le STATUT est lu
+  // réellement (200 / 202 → réessai BORNÉ / 503 → message). Sans édition :
+  // comportement historique inchangé (`/download` direct dans un <img>).
+  if (item.kind === 'image' && item.has_edits) return galleryLightboxRenderEdited(ctx, item);
   var img = document.createElement('img');
   img.className = 'gallery-lightbox-img';
   img.draggable = false;
@@ -5283,6 +5371,15 @@ function galleryBindKeyHandler() {
   if (galleryKeyHandler) return;
   galleryKeyHandler = function (e) {
     if (!galleryState.started || galleryLocalMode()) return;
+    // ÉDITEUR ouvert : Échap ferme le panneau, le reste des raccourcis de la
+    // grille/visionneuse est neutralisé (pas de suppression en pleine édition).
+    if (galleryState.editor && galleryState.editor.open) {
+      if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        galleryCloseEditor();
+      }
+      return;
+    }
     if (galleryIsInputFocused(e)) return;
     var t = e && e.target;
     // Espace sur la CASE À COCHER focalisée : le navigateur gère nativement le
@@ -5518,6 +5615,2678 @@ function galleryEnsureItem(index) {
   });
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * ÉDITION D'IMAGE (P3) — panneau plein écran + aperçu rendu hors requête
+ * ──────────────────────────────────────────────────────────────────────────
+ * Contrat serveur (backend/routes/media.py + backend/media_render.py) :
+ *   GET    /api/media/<id>/edits    → { edits, rev, updated_at, has_edits, render }
+ *   PUT    /api/media/<id>/edits    → { edits, masks } (P3b/P3c)
+ *   DELETE /api/media/<id>/edits    → réinitialise (P3b)
+ *   GET    /api/media/<id>/preview  → 200 PNG rendu | 202 render_pending | 503 render_failed
+ *
+ * Sans édition, l'aperçu EST l'original (/download) : comportement historique
+ * inchangé. Le rendu n'est JAMAIS fait ici ni dans la requête : un PUT enfile
+ * un job (media_render). L'UI affiche donc HONNÊTEMENT 200 / 202 (réessai
+ * BORNÉ, jamais un spinner éternel) / 503 (message d'erreur renvoyé).
+ *
+ * Toutes les bornes et libellés de contrôles viennent de la brique
+ * `window.HolafImageEditor.CONTROLS_EXPORT` — AUCUNE borne n'est recopiée ici
+ * (les unités ×100 du pack ComfyUI n'ont aucune existence côté web).
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+// Délai entre deux tentatives d'aperçu pendant un rendu (ms) et nombre MAXIMAL
+// de tentatives : au-delà, l'état « trop long » est affiché avec un bouton
+// « Réessayer » (jamais un spinner éternel). 24 × 2,5 s ≈ 60 s : le rendu mesuré
+// d'un pipeline typique 12 Mpx prend ~38 s hors requête (backend/media_render).
+var GALLERY_PREVIEW_RETRY_MS = 2500;
+var GALLERY_PREVIEW_MAX_RETRY = 24;
+
+// Aperçu LOCAL en direct (brique côté client) : débounce des mouvements de
+// curseur (aucun appel serveur par mouvement) et côté max de la source réduite
+// (le rendu client est une PRÉVISUALISATION ; le fichier final reste rendu par
+// le serveur à pleine résolution).
+var GALLERY_EDITOR_PREVIEW_DEBOUNCE = 120;
+var GALLERY_EDITOR_PREVIEW_MAX_SIDE = 1024;
+
+// Suivi BORNÉ du rendu hors requête après un enregistrement (GET /edits).
+var GALLERY_EDITOR_RENDER_POLL_MS = 1500;
+var GALLERY_EDITOR_RENDER_POLL_MAX = 40;
+
+// Libellés FR des contrôles (les ids viennent du `.edt` / de CONTROLS_EXPORT).
+var GALLERY_EDIT_CONTROL_LABELS = {
+  brightness: 'Luminosité',
+  contrast: 'Contraste',
+  saturation: 'Saturation',
+  hue: 'Teinte',
+  blur: 'Flou',
+  pixelate: 'Pixellisation',
+  vignette: 'Vignette',
+  sharpen: 'Netteté',
+  mask: 'Masque',
+};
+var GALLERY_EDIT_ZONE_LABELS = {
+  all: 'Toutes les zones',
+  shadows: 'Ombres',
+  midtones: 'Tons moyens',
+  highlights: 'Hautes lumières',
+};
+
+function galleryEditControlLabel(type) {
+  return GALLERY_EDIT_CONTROL_LABELS[type] || String(type || 'Contrôle');
+}
+
+function galleryEditZoneLabel(zone) {
+  return GALLERY_EDIT_ZONE_LABELS[zone] || String(zone || '');
+}
+
+/** Définition d'un contrôle dans la brique (bornes du MODÈLE + displayScale). */
+function galleryEditorDef(type) {
+  var api = window.HolafImageEditor;
+  var list = (api && api.CONTROLS_EXPORT && Array.isArray(api.CONTROLS_EXPORT.controls))
+    ? api.CONTROLS_EXPORT.controls : [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] && list[i].id === type) return list[i];
+  }
+  return null;
+}
+
+/** Bloc `CONTROLS_EXPORT` (seule source des bornes/types/limites côté web). */
+function galleryEditorExport() {
+  var api = window.HolafImageEditor;
+  return (api && api.CONTROLS_EXPORT && typeof api.CONTROLS_EXPORT === 'object')
+    ? api.CONTROLS_EXPORT : null;
+}
+
+/** Capacités d'édition annoncées par le serveur (GET /export/capabilities). */
+function galleryEditCapability() {
+  var caps = galleryState.exportCapabilities;
+  return (caps && caps.edits && typeof caps.edits === 'object') ? caps.edits : null;
+}
+
+/**
+ * L'action « Éditer » est-elle possible pour CE média ? Rend `{enabled, reason}`.
+ *
+ * Décision produit documentée : sur une IMAGE, l'action est ACTIVE même sans
+ * édition existante — c'est le seul chemin pour en CRÉER une (l'original n'est
+ * jamais écrasé). Elle n'est désactivée que pour une cause RÉELLE, toujours
+ * expliquée : média non-image, brique absente, capacités serveur absentes.
+ */
+function galleryEditAvailability(item) {
+  if (!item) return { enabled: false, reason: 'Aucun média sélectionné.' };
+  if (item.kind !== 'image') {
+    return {
+      enabled: false,
+      reason: "Édition indisponible : seule une image peut être éditée (média de type "
+        + galleryKindLabel(item.kind).toLowerCase() + ').',
+    };
+  }
+  if (!window.HolafImageEditor) {
+    return { enabled: false, reason: "Édition indisponible : la brique image-editor n'est pas chargée." };
+  }
+  if (!galleryEditCapability()) {
+    return { enabled: false, reason: "Édition indisponible : ce serveur n'annonce pas les capacités d'édition." };
+  }
+  return {
+    enabled: true,
+    reason: item.has_edits
+      ? "Modifier l'édition enregistrée de cette image"
+      : "Créer une édition pour cette image (aucune édition enregistrée pour l'instant)",
+  };
+}
+
+/**
+ * Pose (après rendu de la brique) l'explication d'un bouton « Éditer »
+ * DÉSACTIVÉ : un bouton grisé n'est jamais muet — `title` + `aria-label`
+ * disent POURQUOI. La brique HolafInfoPane ne porte pas de slot de hint :
+ * on annote le bouton du pied de panneau par un microtâche post-rendu.
+ */
+function galleryScheduleEditActionHint(av) {
+  galleryState.lastEditAvailability = av;
+  if (galleryState.editHintScheduled) return;
+  galleryState.editHintScheduled = true;
+  var run = function () {
+    galleryState.editHintScheduled = false;
+    galleryApplyEditActionHint();
+  };
+  if (typeof queueMicrotask === 'function') queueMicrotask(run);
+  else Promise.resolve().then(run);
+}
+
+function galleryApplyEditActionHint() {
+  var btns;
+  try {
+    btns = document.querySelectorAll(
+      '#gallery-info .holaf-infopane-actions--footer .holaf-infopane-button');
+  } catch (e) { return; }
+  if (!btns) return;
+  var av = galleryState.lastEditAvailability;
+  for (var i = 0; i < btns.length; i++) {
+    var b = btns[i];
+    if (!b || !/Éditer/.test(b.textContent || '')) continue;
+    var reason = (av && av.reason) ? av.reason : '';
+    b.setAttribute('data-gallery-edit-action', '1');
+    b.title = reason;
+    b.setAttribute('aria-label', reason ? ('Éditer — ' + reason) : 'Éditer');
+  }
+}
+
+/**
+ * Charge les capacités (une seule requête par session, mise en cache) pour que
+ * l'action « Éditer » ne reste pas désactivée faute de connaître `edits`.
+ * Re-rend le panneau courant UNIQUEMENT si la disponibilité change.
+ */
+function galleryPrimeEditCapabilities() {
+  var before = !!galleryEditCapability();
+  var done = function () {
+    var after = !!galleryEditCapability();
+    if (before !== after) galleryRefreshEditActionForCurrent();
+    return galleryState.exportCapabilities;
+  };
+  return galleryLoadExportCapabilities(false).then(done, function () { done(); return null; });
+}
+
+/** Re-rend le panneau d'infos de l'item courant (repose l'explication du bouton). */
+function galleryRefreshEditActionForCurrent() {
+  var pane = galleryState.infoPane;
+  if (!pane) return;
+  var cur = null;
+  try { cur = (typeof pane.current === 'function') ? pane.current() : null; } catch (e) { cur = null; }
+  if (!cur) { galleryApplyEditActionHint(); return; }
+  if (typeof pane.refresh === 'function') pane.refresh();
+  else if (typeof pane.show === 'function') pane.show(cur);
+}
+
+/* ── URLs de l'aperçu édité ─────────────────────────────────────────────── */
+
+/** URL de GET /api/media/<id>/preview (cache-buster `?v=<thumb_rev>`). */
+function galleryPreviewUrl(item) {
+  if (!item) return null;
+  var url = galleryApiBase() + '/media/' + encodeURIComponent(item.id) + '/preview';
+  var rev = Number(item.thumb_rev || 0);
+  if (isFinite(rev) && rev > 0) url += '?v=' + rev;
+  return url;
+}
+
+/**
+ * URL de l'image AFFICHÉE d'un média : l'APERÇU ÉDITÉ quand le média porte une
+ * édition, l'ORIGINAL sinon (comportement historique inchangé). Utilisée par
+ * la visionneuse (urlFor + préchargement) ET par l'éditeur.
+ */
+function galleryImageUrl(item) {
+  if (!item) return null;
+  if (item.kind === 'image' && item.has_edits) return galleryPreviewUrl(item);
+  return galleryDownloadUrl(item);
+}
+
+/** API URL() du contexte (browser : window.URL ; jsdom : window.URL aussi). */
+function galleryUrlApi() {
+  try {
+    if (typeof window !== 'undefined' && window.URL) return window.URL;
+    if (typeof URL !== 'undefined') return URL;
+  } catch (e) { /* ignore */ }
+  return null;
+}
+
+function galleryPreviewObjectUrl(blob) {
+  try {
+    var api = galleryUrlApi();
+    if (blob && api && typeof api.createObjectURL === 'function') return api.createObjectURL(blob);
+  } catch (e) { /* ignore */ }
+  return '';
+}
+
+function galleryPreviewRevokeUrl(url) {
+  if (!url || String(url).indexOf('blob:') !== 0) return;
+  try {
+    var api = galleryUrlApi();
+    if (api && typeof api.revokeObjectURL === 'function') api.revokeObjectURL(url);
+  } catch (e) { /* ignore */ }
+}
+
+/**
+ * Lit l'aperçu édité en LISANT LE STATUT HTTP (jamais un <img src> aveugle :
+ * un 202 est du JSON, pas une image).
+ *
+ * @returns {Promise<{state:'ready',url:string,fromBlob:boolean}
+ *   | {state:'pending',rev:number} | {state:'error',error:string}>}
+ */
+function galleryFetchPreview(item) {
+  var url = galleryPreviewUrl(item);
+  return fetch(url, { credentials: 'same-origin' }).then(function (res) {
+    if (res.status === 200) {
+      if (typeof res.blob === 'function') {
+        return res.blob().then(function (blob) {
+          var objectUrl = galleryPreviewObjectUrl(blob);
+          return { state: 'ready', url: objectUrl || url, fromBlob: !!objectUrl };
+        }, function () {
+          return { state: 'error', error: "Aperçu édité illisible (lecture de la réponse impossible)." };
+        });
+      }
+      return { state: 'ready', url: url, fromBlob: false };
+    }
+    return galleryJson(res).then(function (data) {
+      if (res.status === 202) return { state: 'pending', rev: Number((data && data.rev) || 0) || 0 };
+      if (res.status === 503) {
+        return { state: 'error', error: (data && data.error) || "Le rendu de l'édition a échoué." };
+      }
+      if (res.status === 403) return { state: 'error', error: "Accès refusé à l'aperçu de ce média." };
+      if (res.status === 404) return { state: 'error', error: 'Aperçu introuvable (média supprimé ?).' };
+      return {
+        state: 'error',
+        error: (data && data.error) || ('Aperçu indisponible (HTTP ' + res.status + ').'),
+      };
+    }, function () {
+      return { state: 'error', error: 'Aperçu indisponible (réponse illisible).' };
+    });
+  }, function (err) {
+    return {
+      state: 'error',
+      error: 'Aperçu indisponible : ' + ((err && err.message) ? err.message : 'erreur réseau'),
+    };
+  });
+}
+
+/**
+ * Appel JSON du contrat d'édition : même forme que `galleryApiRequest`, mais
+ * l'erreur porte le STATUT (`err.status`), le CODE stable (`err.code`) et les
+ * erreurs détaillées de la brique (`err.errors`) — indispensables pour
+ * afficher un refus de validation (400) autrement qu'en « erreur inconnue ».
+ */
+function galleryEditsRequest(method, path, body) {
+  var url = galleryApiBase() + path;
+  var opts = { method: method, credentials: 'same-origin' };
+  if (body !== undefined) {
+    opts.headers = { 'Content-Type': 'application/json' };
+    opts.body = JSON.stringify(body);
+  }
+  galleryState.lastRequest = { method: method, url: url, body: (body === undefined ? null : body) };
+  return fetch(url, opts).then(function (res) {
+    return galleryJson(res).then(function (data) {
+      if (!res.ok) {
+        var err = new Error((data && data.error) || ('HTTP ' + res.status));
+        err.status = res.status;
+        err.code = (data && data.code) || '';
+        err.errors = (data && data.errors) || null;
+        throw err;
+      }
+      return data || {};
+    }, function () {
+      var err = new Error('HTTP ' + res.status);
+      err.status = res.status;
+      err.code = '';
+      err.errors = null;
+      throw err;
+    });
+  });
+}
+
+/** Message FR d'une erreur du contrat d'édition (statut + message serveur). */
+function galleryEditorErrorMessage(err) {
+  var status = (err && err.status) || 0;
+  var msg = (err && err.message) ? String(err.message) : '';
+  if (status === 401) return 'Connexion requise pour éditer ce média.';
+  if (status === 403) return "Accès refusé : vous ne pouvez pas éditer ce média.";
+  if (status === 404) return 'Média introuvable (il a peut-être été supprimé).';
+  if (status === 400 && msg) return 'Édition refusée : ' + msg;
+  return 'Édition indisponible' + (msg ? ' : ' + msg : '.');
+}
+
+/* ── Panneau d'édition : ouverture / fermeture / état ───────────────────── */
+
+function galleryEditorEl() { return galleryById('gallery-editor'); }
+
+function galleryEditorCancelPreviewRetry() {
+  var p = galleryState.editor.preview;
+  if (p && p.timer) { clearTimeout(p.timer); p.timer = null; }
+}
+
+function galleryEditorRevokePreviewUrl() {
+  var p = galleryState.editor.preview;
+  if (p && p.urlFromBlob && p.url) galleryPreviewRevokeUrl(p.url);
+  if (p) { p.url = ''; p.urlFromBlob = false; }
+}
+
+function galleryEditorResetState() {
+  var ed = galleryState.editor;
+  galleryEditorCancelPreviewRetry();
+  galleryEditorRevokePreviewUrl();
+  galleryEditorCancelLive();
+  galleryEditorStopRenderPoll();
+  ed.open = false;
+  ed.item = null;
+  ed.loading = false;
+  ed.error = '';
+  ed.edits = null;
+  ed.draft = null;
+  ed.masks = {};
+  ed.rev = 0;
+  ed.updatedAt = '';
+  ed.serverHasEdits = false;
+  ed.serverRender = null;
+  ed.dirty = false;
+  ed.saving = false;
+  ed.deleting = false;
+  ed.saveError = '';
+  ed.source = { status: 'idle', rgba: null, w: 0, h: 0, scale: 1, error: '' };
+  ed.live = { status: 'idle', w: 0, h: 0, error: '', warnings: [] };
+  ed.liveRgba = null;
+  ed.liveTimer = null;
+  ed.liveRenders = 0;
+  ed.maskTool = { size: 24, erase: false };
+  ed.activeMaskId = null;
+  ed.maskDragging = false;
+  ed.maskDragLast = null;
+  ed.maskLimitError = '';
+  ed.maskLoadPending = {};
+  ed.maskLoadError = {};
+  ed.lastMaskLoad = null;
+  ed.lastMaskPaint = null;
+  ed.pollTimer = null;
+  ed.renderRetries = 0;
+  ed.preview = { status: 'idle', retries: 0, attempt: 0, timer: null, url: '', urlFromBlob: false, error: '' };
+}
+
+/** Branche les boutons fixes du panneau (une seule fois). */
+function galleryBindEditorControls() {
+  var closeBtn = galleryById('gallery-editor-close');
+  if (closeBtn && !closeBtn.__galleryEditorBound) {
+    closeBtn.__galleryEditorBound = true;
+    closeBtn.addEventListener('click', function () { galleryCloseEditor(); });
+  }
+}
+
+function galleryEditorMessage(text, kind) {
+  var p = document.createElement('p');
+  p.className = 'gallery-editor-msg' + (kind ? ' gallery-editor-msg--' + kind : '');
+  p.textContent = String(text === null || text === undefined ? '' : text);
+  return p;
+}
+
+/**
+ * Ouvre l'éditeur en LECTURE SEULE pour un média (P3a). Ne s'ouvre que si
+ * `galleryEditAvailability` l'autorise (l'action du panneau est déjà
+ * désactivée sinon).
+ */
+function galleryOpenEditor(item) {
+  if (!item) { galleryToast('Sélectionnez une image à éditer.', 'info'); return false; }
+  var av = galleryEditAvailability(item);
+  if (!av.enabled) { galleryToast(av.reason, 'info'); return false; }
+  var el = galleryEditorEl();
+  if (!el) { galleryToast('Éditeur introuvable (index.html).', 'error'); return false; }
+  galleryEditorResetState();
+  var ed = galleryState.editor;
+  ed.open = true;
+  ed.item = item;
+  ed.loading = true;
+  el.classList.remove('hidden');
+  el.setAttribute('aria-hidden', 'false');
+  galleryBindEditorControls();
+  galleryRenderEditor();
+  galleryEditorLoadEdits(item);
+  return true;
+}
+
+function galleryCloseEditor() {
+  var ed = galleryState.editor;
+  if (!ed || !ed.open) return false;
+  galleryEditorResetState();
+  var el = galleryEditorEl();
+  if (el) {
+    el.classList.add('hidden');
+    el.setAttribute('aria-hidden', 'true');
+  }
+  return true;
+}
+
+/** GET /api/media/<id>/edits → document NORMALISÉ + état du rendu. */
+function galleryEditorLoadEdits(item) {
+  var ed = galleryState.editor;
+  var id = item.id;
+  ed.loading = true;
+  ed.error = '';
+  galleryRenderEditor();
+  return galleryEditsRequest('GET', '/media/' + encodeURIComponent(id) + '/edits')
+    .then(function (data) {
+      if (!ed.open || !ed.item || String(ed.item.id) !== String(id)) return null;
+      ed.loading = false;
+      var api = window.HolafImageEditor;
+      var doc = (data && data.edits) ? data.edits : null;
+      var normalized = doc
+        ? ((api && typeof api.normalizeEdits === 'function') ? api.normalizeEdits(doc) : doc)
+        : null;
+      // Modèle LOGIQUE de l'éditeur web : un réglage par type + les masques
+      // (cf. galleryEditorLogicalFromDoc).
+      ed.edits = normalized ? galleryEditorLogicalFromDoc(normalized) : null;
+      ed.rev = Number((data && data.rev) || 0) || 0;
+      ed.updatedAt = (data && data.updated_at) || '';
+      ed.serverHasEdits = !!(data && data.has_edits);
+      ed.serverRender = (data && data.render) || null;
+      // Copie de TRAVAIL éditable (brouillon) : les curseurs ne touchent jamais
+      // l'édition enregistrée avant le PUT.
+      ed.draft = ed.edits
+        ? (galleryEditorCloneEdits(ed.edits) || galleryEditorEmptyDraft())
+        : galleryEditorEmptyDraft();
+      ed.dirty = false;
+      ed.saveError = '';
+      // L'aperçu suit la VÉRITÉ serveur : `has_edits` a pu changer depuis la
+      // liste (édition créée/supprimée dans un autre onglet).
+      ed.item.has_edits = !!ed.serverHasEdits;
+      galleryRenderEditor();
+      galleryEditorStartPreview(ed.item);
+      // Source du rendu CLIENT (original) : chargée une fois par ouverture.
+      galleryEditorLoadSource(ed.item);
+      return data;
+    })
+    .catch(function (err) {
+      if (!ed.open || !ed.item || String(ed.item.id) !== String(id)) return null;
+      ed.loading = false;
+      ed.error = galleryEditorErrorMessage(err);
+      galleryRenderEditor();
+      return null;
+    });
+}
+
+/* ── Aperçu de l'éditeur : 200 / 202 (réessai borné) / 503 ──────────────── */
+
+/** Délai courant entre deux tentatives d'aperçu (surchargeable en test). */
+function galleryPreviewRetryMs() {
+  var ms = Number(galleryState.previewRetryMs);
+  return (isFinite(ms) && ms >= 0) ? ms : GALLERY_PREVIEW_RETRY_MS;
+}
+
+function galleryEditorStartPreview(item) {
+  var ed = galleryState.editor;
+  galleryEditorCancelPreviewRetry();
+  galleryEditorRevokePreviewUrl();
+  var p = ed.preview;
+  p.retries = 0;
+  p.error = '';
+  if (!ed.serverHasEdits) {
+    // Sans édition : l'aperçu EST l'original (comportement historique).
+    p.status = 'original';
+    p.url = galleryDownloadUrl(item);
+    p.urlFromBlob = false;
+    galleryRenderEditorPreview();
+    return Promise.resolve(null);
+  }
+  return galleryEditorPreviewAttempt(item);
+}
+
+function galleryEditorPreviewAttempt(item) {
+  var ed = galleryState.editor;
+  var p = ed.preview;
+  p.attempt = (p.attempt || 0) + 1;
+  var token = p.attempt;
+  p.status = 'loading';
+  p.error = '';
+  galleryRenderEditorPreview();
+  return galleryFetchPreview(item).then(function (r) {
+    if (!ed.open || ed.item !== item || p.attempt !== token) return;
+    if (r.state === 'ready') {
+      p.status = 'ready';
+      p.url = r.url;
+      p.urlFromBlob = !!r.fromBlob;
+      galleryRenderEditorPreview();
+      return;
+    }
+    if (r.state === 'pending') {
+      if (p.retries < GALLERY_PREVIEW_MAX_RETRY) {
+        p.retries += 1;
+        p.status = 'pending';
+        galleryRenderEditorPreview();
+        var timer = setTimeout(function () {
+          p.timer = null;
+          if (!ed.open || ed.item !== item || p.attempt !== token) return;
+          galleryEditorPreviewAttempt(item);
+        }, galleryPreviewRetryMs());
+        if (timer && typeof timer.unref === 'function') timer.unref();
+        p.timer = timer;
+      } else {
+        p.status = 'timeout';
+        galleryRenderEditorPreview();
+      }
+      return;
+    }
+    p.status = 'error';
+    p.error = r.error || "Le rendu de l'édition a échoué.";
+    galleryRenderEditorPreview();
+  });
+}
+
+function galleryEditorRetryButton() {
+  var btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'gallery-action-btn gallery-editor-retry';
+  btn.textContent = '↻ Réessayer';
+  btn.title = "Relancer la demande d'aperçu";
+  btn.addEventListener('click', function () {
+    var ed = galleryState.editor;
+    if (!ed.open || !ed.item) return;
+    galleryEditorCancelPreviewRetry();
+    ed.preview.retries = 0;
+    galleryEditorPreviewAttempt(ed.item);
+  });
+  return btn;
+}
+
+/* ── Rendu du panneau : en-tête, contrôles (lecture seule), aperçu ────────── */
+
+function galleryEditNumber(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return String(v === undefined || v === null ? '' : v);
+  if (Math.round(v) === v) return String(v);
+  return String(Math.round(v * 1000) / 1000);
+}
+
+/**
+ * Résumé SÉRIALISABLE et en LECTURE SEULE des contrôles d'une édition (PUR,
+ * testable) : bornes lues dans `CONTROLS_EXPORT` (jamais recopiées), zones
+ * dans `zoneKeys`. Sert de vue de contrôle (tests de bornes) — l'UI éditable
+ * de P3b construit ses curseurs directement depuis CONTROLS_EXPORT
+ * (`galleryEditorSliderCard`).
+ */
+function galleryEditControlsSummary(edits) {
+  var exp = galleryEditorExport() || {};
+  var zoneKeys = Array.isArray(exp.zoneKeys) ? exp.zoneKeys : [];
+  var neutral = exp.neutral || {};
+  var maskType = (typeof exp.maskType === 'string') ? exp.maskType : '';
+  var list = (edits && Array.isArray(edits.controls)) ? edits.controls : [];
+  var out = [];
+  for (var i = 0; i < list.length; i++) {
+    var ctrl = list[i] || {};
+    var type = String(ctrl.type || '');
+    var entry = {
+      position: i + 1,
+      id: String(ctrl.id || ''),
+      type: type,
+      label: galleryEditControlLabel(type),
+      model: 'unknown',
+      values: [],
+      file: '',
+      feather: null,
+    };
+    if (maskType && type === maskType) {
+      entry.model = 'mask';
+      entry.label = galleryEditControlLabel(maskType);
+      entry.file = (typeof ctrl.file === 'string') ? ctrl.file : '';
+      entry.feather = (typeof ctrl.value === 'number') ? ctrl.value : 0;
+      out.push(entry);
+      continue;
+    }
+    var def = galleryEditorDef(type);
+    if (!def) { out.push(entry); continue; }
+    entry.model = (def.model === 'zones') ? 'zones' : 'value';
+    if (entry.model === 'zones') {
+      var zones = (ctrl.zones && typeof ctrl.zones === 'object') ? ctrl.zones : {};
+      var nv = neutral[type];
+      for (var z = 0; z < zoneKeys.length; z++) {
+        var zone = zoneKeys[z];
+        var v = (typeof zones[zone] === 'number') ? zones[zone] : nv;
+        entry.values.push({
+          zone: zone,
+          zoneLabel: galleryEditZoneLabel(zone),
+          value: v,
+          min: def.min,
+          max: def.max,
+          unit: def.unit || '',
+          displayScale: def.displayScale,
+        });
+      }
+    } else {
+      entry.values.push({
+        zone: '',
+        zoneLabel: '',
+        value: (typeof ctrl.value === 'number') ? ctrl.value : def.neutral,
+        min: def.min,
+        max: def.max,
+        unit: def.unit || '',
+        displayScale: def.displayScale,
+      });
+    }
+    out.push(entry);
+  }
+  return { count: out.length, controls: out };
+}
+
+
+/* ── P3b : brouillon éditable (curseurs générés depuis CONTROLS_EXPORT) ─── */
+
+function galleryEditorCloneEdits(doc) {
+  if (!doc || typeof doc !== 'object') return null;
+  try { return JSON.parse(JSON.stringify(doc)); } catch (e) { return null; }
+}
+
+function galleryEditorEmptyDraft() {
+  var exp = galleryEditorExport() || {};
+  return {
+    v: (typeof exp.schemaVersion === 'number') ? exp.schemaVersion : 2,
+    controls: [],
+  };
+}
+
+/** Définitions de contrôles de la brique (bornes MODÈLE + displayScale). */
+function galleryEditorSliderDefs() {
+  var exp = galleryEditorExport();
+  var list = (exp && Array.isArray(exp.controls)) ? exp.controls : [];
+  var out = [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] && typeof list[i].id === 'string' && list[i].id) out.push(list[i]);
+  }
+  return out;
+}
+
+/** Premier contrôle du brouillon ayant ce type (les autres sont conservés). */
+function galleryEditorDraftControl(draft, type) {
+  if (!draft || !Array.isArray(draft.controls)) return null;
+  for (var i = 0; i < draft.controls.length; i++) {
+    var c = draft.controls[i];
+    if (c && typeof c === 'object' && c.type === type) return c;
+  }
+  return null;
+}
+
+/** Id de contrôle libre du brouillon (`c_<type>`, suffixé si collision). */
+function galleryEditorUniqueId(draft, base) {
+  var used = {};
+  var list = (draft && Array.isArray(draft.controls)) ? draft.controls : [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] && typeof list[i].id === 'string') used[list[i].id] = true;
+  }
+  if (!used[base]) return base;
+  var n = 2;
+  while (used[base + '_' + n]) n += 1;
+  return base + '_' + n;
+}
+
+/** Valeur MODÈLE courante d'un contrôle/bande du brouillon (défaut : neutre). */
+function galleryEditorDraftValue(draft, def, zone) {
+  var ctrl = galleryEditorDraftControl(draft, def.id);
+  var neutral = (typeof def.neutral === 'number') ? def.neutral : 0;
+  if (def.model === 'zones') {
+    var z = (ctrl && ctrl.zones && typeof ctrl.zones === 'object') ? ctrl.zones[zone] : null;
+    if (typeof z === 'number') return z;
+    var exp = galleryEditorExport() || {};
+    var nv = (exp.neutral && typeof exp.neutral[def.id] === 'number') ? exp.neutral[def.id] : neutral;
+    return nv;
+  }
+  if (ctrl && typeof ctrl.value === 'number') return ctrl.value;
+  return neutral;
+}
+
+/**
+ * Insère un NOUVEAU contrôle dans le brouillon : à la fin, ou juste AVANT le
+ * premier masque (un contrôle placé après un masque ne s'appliquerait qu'à
+ * l'intérieur de ce segment) — l'ordre relatif aux masques est preservé.
+ */
+function galleryEditorInsertControl(draft, ctrl) {
+  var exp = galleryEditorExport() || {};
+  var maskType = (typeof exp.maskType === 'string') ? exp.maskType : '';
+  var idx = -1;
+  for (var i = 0; i < draft.controls.length; i++) {
+    if (maskType && draft.controls[i] && draft.controls[i].type === maskType) { idx = i; break; }
+  }
+  if (idx < 0) draft.controls.push(ctrl);
+  else draft.controls.splice(idx, 0, ctrl);
+}
+
+/**
+ * Pose une valeur MODÈLE dans le brouillon (borne aux bornes de la brique).
+ * Crée le contrôle s'il n'existe pas. Rend `true` si le brouillon a changé.
+ */
+function galleryEditorSetControlValue(def, zone, modelValue) {
+  var ed = galleryState.editor;
+  if (!def || typeof def.id !== 'string') return false;
+  if (!ed.draft) ed.draft = galleryEditorEmptyDraft();
+  if (!Array.isArray(ed.draft.controls)) ed.draft.controls = [];
+  var v = Number(modelValue);
+  if (!isFinite(v)) return false;
+  if (v < def.min) v = def.min;
+  if (v > def.max) v = def.max;
+  var exp = galleryEditorExport() || {};
+  var zoneKeys = Array.isArray(exp.zoneKeys) ? exp.zoneKeys : [];
+  var neutral = (typeof def.neutral === 'number') ? def.neutral : 0;
+  var ctrl = galleryEditorDraftControl(ed.draft, def.id);
+  if (!ctrl) {
+    ctrl = { id: galleryEditorUniqueId(ed.draft, 'c_' + def.id), type: def.id };
+    if (def.model === 'zones') {
+      ctrl.zones = {};
+      for (var i = 0; i < zoneKeys.length; i++) ctrl.zones[zoneKeys[i]] = neutral;
+      if (zoneKeys.indexOf(zone) === -1 && zone) ctrl.zones[zone] = neutral;
+    } else {
+      ctrl.value = neutral;
+    }
+    galleryEditorInsertControl(ed.draft, ctrl);
+  }
+  var changed = false;
+  if (def.model === 'zones') {
+    if (!ctrl.zones || typeof ctrl.zones !== 'object') ctrl.zones = {};
+    if (ctrl.zones[zone] !== v) { ctrl.zones[zone] = v; changed = true; }
+  } else {
+    if (ctrl.value !== v) { ctrl.value = v; changed = true; }
+  }
+  if (changed) {
+    ed.dirty = true;
+    ed.saveError = '';
+    galleryRenderEditorState();
+    galleryRenderEditorFooter();
+  }
+  return changed;
+}
+
+/**
+ * « Réinitialiser les réglages » (LOCAL, non enregistré) : retire les contrôles
+ * tonaux/spatiaux du brouillon ; les MASQUES et le recadrage sont conservés.
+ */
+function galleryEditorResetDraft() {
+  var ed = galleryState.editor;
+  if (!ed.draft) ed.draft = galleryEditorEmptyDraft();
+  var exp = galleryEditorExport() || {};
+  var maskType = (typeof exp.maskType === 'string') ? exp.maskType : '';
+  var list = Array.isArray(ed.draft.controls) ? ed.draft.controls : [];
+  var kept = [];
+  for (var i = 0; i < list.length; i++) {
+    var c = list[i];
+    if (c && typeof c === 'object' && maskType && c.type === maskType) kept.push(c);
+  }
+  ed.draft.controls = kept;
+  ed.dirty = true;
+  ed.saveError = '';
+  galleryRenderEditorControls();
+  galleryRenderEditorState();
+  galleryRenderEditorFooter();
+  galleryEditorScheduleLive();
+  return true;
+}
+
+
+/* ── P3b : source client + rendu LOCAL debouncé (aucun appel par mouvement) ── */
+
+function galleryEditorDebounceMs() {
+  var ms = Number(galleryState.editorPreviewDebounceMs);
+  return (isFinite(ms) && ms >= 0) ? ms : GALLERY_EDITOR_PREVIEW_DEBOUNCE;
+}
+
+function galleryEditorCancelLive() {
+  var ed = galleryState.editor;
+  if (ed && ed.liveTimer) { clearTimeout(ed.liveTimer); ed.liveTimer = null; }
+}
+
+/**
+ * Charge l'ORIGINAL du média et le réduit à une taille d'aperçu (≤ 1024 px)
+ * pour le rendu CLIENT de la brique. Une seule requête par ouverture.
+ */
+function galleryEditorLoadSource(item) {
+  var ed = galleryState.editor;
+  var src = ed.source;
+  if (!src || src.status === 'loading' || src.status === 'ready') return Promise.resolve(null);
+  src.status = 'loading';
+  src.error = '';
+  var doc = (typeof window !== 'undefined' && window.document) ? window.document : document;
+  return fetch(galleryDownloadUrl(item), { credentials: 'same-origin' }).then(function (res) {
+    if (!res || !res.ok) throw new Error('HTTP ' + (res ? res.status : 0));
+    return res.blob();
+  }).then(function (blob) {
+    return new Promise(function (resolve, reject) {
+      var objUrl = galleryPreviewObjectUrl(blob);
+      if (!objUrl) { reject(new Error('Blob URL indisponible')); return; }
+      var ImgCtor = (typeof window !== 'undefined' && window.Image) ? window.Image : Image;
+      var img = new ImgCtor();
+      img.onload = function () {
+        try {
+          var w = img.naturalWidth || img.width || 0;
+          var h = img.naturalHeight || img.height || 0;
+          if (!(w > 0) || !(h > 0)) { reject(new Error('dimensions source invalides')); return; }
+          var scale = Math.min(1, GALLERY_EDITOR_PREVIEW_MAX_SIDE / Math.max(w, h));
+          var pw = Math.max(1, Math.round(w * scale));
+          var ph = Math.max(1, Math.round(h * scale));
+          var canvas = doc.createElement('canvas');
+          canvas.width = pw;
+          canvas.height = ph;
+          var ctx = canvas.getContext && canvas.getContext('2d');
+          if (!ctx) { reject(new Error('Canvas 2D indisponible')); return; }
+          ctx.drawImage(img, 0, 0, pw, ph);
+          var data = ctx.getImageData(0, 0, pw, ph);
+          resolve({ rgba: new Uint8ClampedArray(data.data), w: pw, h: ph, scale: scale });
+        } catch (e) {
+          reject(e);
+        } finally {
+          galleryPreviewRevokeUrl(objUrl);
+        }
+      };
+      img.onerror = function () {
+        galleryPreviewRevokeUrl(objUrl);
+        reject(new Error('image source illisible'));
+      };
+      img.src = objUrl;
+    });
+  }).then(function (source) {
+    if (!ed.open || ed.item !== item) return null;
+    src.status = 'ready';
+    src.rgba = source.rgba;
+    src.w = source.w;
+    src.h = source.h;
+    src.scale = source.scale;
+    src.error = '';
+    galleryEditorApplyLivePreview();
+    return source;
+  }).catch(function (err) {
+    if (!ed.open || ed.item !== item) return null;
+    src.status = 'error';
+    src.error = (err && err.message) ? err.message : 'source illisible';
+    galleryRenderEditorLiveNote();
+    return null;
+  });
+}
+
+/** Débounce le rendu CLIENT (un seul rendu après une rafale de mouvements). */
+function galleryEditorScheduleLive() {
+  var ed = galleryState.editor;
+  if (!ed.open) return;
+  galleryEditorCancelLive();
+  var timer = setTimeout(function () {
+    ed.liveTimer = null;
+    if (!galleryState.editor.open) return;
+    galleryEditorApplyLivePreview();
+  }, galleryEditorDebounceMs());
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  ed.liveTimer = timer;
+}
+
+/**
+ * Aperçu IMMÉDIAT côté client : `window.HolafImageEditor.render` (le MÊME code
+ * que le serveur, 0 LSB) appliqué au brouillon sur la source réduite. AUCUN
+ * appel serveur : le fichier final reste rendu hors requête après sauvegarde.
+ * @returns {object|null} résultat de la brique ({rgba,w,h,warnings})
+ */
+function galleryEditorApplyLivePreview() {
+  var ed = galleryState.editor;
+  var src = ed.source;
+  if (!ed.open) return null;
+  if (!src || src.status !== 'ready' || !src.rgba) {
+    ed.live = { status: 'idle', w: 0, h: 0, error: '', warnings: [] };
+    galleryRenderEditorLiveNote();
+    galleryRenderEditorPreview();
+    return null;
+  }
+  var api = window.HolafImageEditor;
+  if (!api || typeof api.render !== 'function') {
+    ed.live = { status: 'error', w: 0, h: 0, error: 'brique image-editor indisponible', warnings: [] };
+    galleryRenderEditorLiveNote();
+    return null;
+  }
+  var result;
+  try {
+    result = api.render(src.rgba, src.w, src.h,
+      galleryEditorRenderControlsDoc(ed.draft || galleryEditorEmptyDraft()),
+      { masks: ed.masks || {} });
+  } catch (e) {
+    ed.live = {
+      status: 'error', w: 0, h: 0,
+      error: (e && e.message) ? e.message : 'rendu local impossible', warnings: [],
+    };
+    galleryRenderEditorLiveNote();
+    galleryRenderEditorPreview();
+    return null;
+  }
+  ed.live = {
+    status: 'ready', w: result.w, h: result.h, error: '',
+    warnings: (result && result.warnings) || [],
+  };
+  ed.liveRgba = result.rgba;
+  ed.liveRenders = (ed.liveRenders || 0) + 1;
+  galleryEditorBlitLive(result);
+  galleryRenderEditorLiveNote();
+  galleryRenderEditorPreview();
+  return result;
+}
+
+/** Recopie le rendu client dans le canvas d'aperçu (no-op sans Canvas 2D). */
+function galleryEditorBlitLive(result) {
+  var canvas = galleryById('gallery-editor-live');
+  if (!canvas || !result) return false;
+  var ctx = null;
+  try { ctx = canvas.getContext && canvas.getContext('2d'); } catch (e) { ctx = null; }
+  if (!ctx) return false;
+  try {
+    canvas.width = result.w;
+    canvas.height = result.h;
+    var data = ctx.createImageData(result.w, result.h);
+    data.data.set(result.rgba);
+    ctx.putImageData(data, 0, 0);
+    return true;
+  } catch (e) { return false; }
+}
+
+function galleryRenderEditorLiveNote() {
+  var ed = galleryState.editor;
+  var note = galleryById('gallery-editor-live-note');
+  if (!note) return;
+  if (ed.live && ed.live.status === 'error') {
+    note.className = 'gallery-editor-preview-note gallery-editor-preview-note--error';
+    note.textContent = 'Aperçu local indisponible : ' + (ed.live.error || 'erreur');
+  } else if (ed.source && ed.source.status === 'error') {
+    note.className = 'gallery-editor-preview-note gallery-editor-preview-note--error';
+    note.textContent = 'Aperçu local indisponible : ' + (ed.source.error || 'source illisible');
+  } else if (ed.dirty) {
+    note.className = 'gallery-editor-preview-note';
+    note.textContent = 'Aperçu local (non enregistré) — ' + (ed.live && ed.live.w
+      ? (ed.live.w + '×' + ed.live.h) : 'calcul en cours…');
+  } else {
+    note.className = 'gallery-editor-preview-note';
+    note.textContent = '';
+  }
+}
+
+/* ── P3b : enregistrement (PUT) / suppression (DELETE) / suivi du rendu ─── */
+
+/** Message FR d'un refus d'écriture (statut + CODE de validation + message). */
+function galleryEditorSaveMessage(err) {
+  var status = (err && err.status) || 0;
+  var code = (err && err.code) ? String(err.code) : '';
+  var msg = (err && err.message) ? String(err.message) : '';
+  var suffix = (code ? ' (' + code + ')' : '') + (msg ? ' : ' + msg : '');
+  if (status === 401) return 'Connexion requise pour enregistrer cette édition.';
+  if (status === 403) return "Accès refusé : vous ne pouvez pas éditer ce média.";
+  if (status === 404) return 'Média introuvable (il a peut-être été supprimé).';
+  if (status === 400) return 'Édition refusée' + suffix;
+  return 'Enregistrement impossible' + suffix;
+}
+
+/**
+ * Met à jour l'item (liste) + la vignette affichée après un PUT/DELETE :
+ * nouvelle révision → NOUVELLE URL (`?v=<rev>`), cache local invalidé, cellules
+ * visibles repeintes. L'ancienne vignette n'est JAMAIS resservie.
+ */
+function galleryApplyItemEditState(item, data) {
+  if (!item) return null;
+  var col = galleryState.collection;
+  var target = null;
+  if (col && typeof col.forEachLoaded === 'function') {
+    col.forEachLoaded(function (it) {
+      if (!target && it && String(it.id) === String(item.id)) target = it;
+    });
+  }
+  var row = {
+    id: item.id,
+    thumb_rev: (data && data.thumb_rev !== undefined && data.thumb_rev !== null)
+      ? (Number(data.thumb_rev) || 0) : (Number(item.thumb_rev) || 0),
+    thumb: (data && data.thumb) ? String(data.thumb) : String(item.thumb || ''),
+    has_edits: (data && data.has_edits !== undefined) ? !!data.has_edits : !!item.has_edits,
+  };
+  var refs = [item];
+  if (target && target !== item) refs.push(target);
+  for (var i = 0; i < refs.length; i++) {
+    refs[i].thumb_rev = row.thumb_rev;
+    refs[i].has_edits = row.has_edits;
+    if (row.thumb) refs[i].thumb = row.thumb;
+  }
+  var cache = galleryState.thumbCache;
+  if (cache && typeof cache.invalidate === 'function') {
+    try { cache.invalidate(item.id); } catch (e) { /* ignore */ }
+  }
+  galleryPatchVisibleThumbs([{ id: item.id, thumb_rev: row.thumb_rev, thumb: row.thumb }]);
+  return row;
+}
+
+/**
+ * Force le rechargement des cellules visibles de CET item sur la MÊME URL
+ * révisée (déjà en échec pendant le rendu) : un `_retry=` est nécessaire, car
+ * réaffecter un `src` identique ne relance AUCUNE requête.
+ */
+function galleryEditorForceThumbReload(item) {
+  if (!item) return 0;
+  var cells = null;
+  try { cells = document.querySelectorAll('#gallery-grid [data-media-id]'); } catch (e) { cells = null; }
+  if (!cells) return 0;
+  var url = galleryThumbUrl(item, galleryState.serverSize);
+  var retry = galleryThumbRetryUrl(url, 1);
+  var done = 0;
+  for (var c = 0; c < cells.length; c++) {
+    var cell = cells[c];
+    if (!cell.getAttribute || String(cell.getAttribute('data-media-id')) !== String(item.id)) continue;
+    var img = cell._gImg;
+    if (!img) continue;
+    if (cell._gPendingTimer) { clearTimeout(cell._gPendingTimer); cell._gPendingTimer = null; }
+    if (cell._gPh) cell._gPh.classList.add('is-hidden');
+    cell._gToken = (cell._gToken || 0) + 1;
+    cell._gExpectedUrl = url;
+    cell._gThumbRetried = true;
+    img.classList.remove('gallery-cell-img--hidden');
+    img.src = retry;
+    done++;
+  }
+  return done;
+}
+
+/**
+ * Enregistre le brouillon : `PUT /api/media/<id>/edits` avec le `.edt` v2
+ * NORMALISÉ par la brique (`normalizeEdits`). 200 → vignette révisée + suivi
+ * du rendu ; 400 → code de validation + message affichés ; 403/404 → message.
+ */
+function galleryEditorSave() {
+  var ed = galleryState.editor;
+  if (!ed.open || !ed.item || ed.saving || ed.deleting) return Promise.resolve(false);
+  var api = window.HolafImageEditor;
+  if (!api || typeof api.normalizeEdits !== 'function') {
+    ed.saveError = "Enregistrement impossible : la brique image-editor n'est pas chargée.";
+    galleryRenderEditorFooter();
+    return Promise.resolve(false);
+  }
+  // NORMALISATION OBLIGATOIRE du corps envoyé (le serveur renormalise aussi).
+  var draft = galleryEditorCloneEdits(ed.draft) || galleryEditorEmptyDraft();
+  // Les masques scoped les réglages : le document de pipeline est EXPANSÉ
+  // (un segment par masque, réglages dupliqués avec des ids uniques).
+  var pipelineDoc = galleryEditorRenderControlsDoc(draft);
+  var normalized = api.normalizeEdits(pipelineDoc);
+  var body = { edits: normalized };
+  // P3c : bornes des masques AVANT tout décaissement réseau — un masque
+  // hors limites est REFUSÉ avec un message, jamais envoyé tronqué.
+  var maskError = galleryEditorMaskLimitError();
+  ed.maskLimitError = maskError;
+  if (maskError) {
+    ed.saveError = maskError;
+    galleryRenderEditorMasks();
+    galleryRenderEditorFooter();
+    galleryToast(maskError, 'error');
+    return Promise.resolve(false);
+  }
+  var masks = galleryEditorMasksPayload();
+  if (masks && Object.keys(masks).length) body.masks = masks;
+  galleryState.lastEditorSaveBody = body;
+  galleryState.lastEditsError = null;
+  ed.saving = true;
+  ed.saveError = '';
+  galleryRenderEditorFooter();
+  var item = ed.item;
+  var id = item.id;
+  return galleryEditsRequest('PUT', '/media/' + encodeURIComponent(id) + '/edits', body)
+    .then(function (data) {
+      ed.saving = false;
+      if (!ed.open || !ed.item || String(ed.item.id) !== String(id)) return false;
+      var savedRaw = (data && data.edits) ? data.edits : normalized;
+      var saved = galleryEditorLogicalFromDoc(savedRaw) || galleryEditorEmptyDraft();
+      ed.edits = saved;
+      ed.draft = galleryEditorCloneEdits(saved) || galleryEditorEmptyDraft();
+      ed.rev = Number((data && data.rev) || 0) || ed.rev;
+      ed.updatedAt = (data && data.updated_at) || ed.updatedAt;
+      ed.serverHasEdits = true;
+      ed.serverRender = (data && data.render) || null;
+      ed.dirty = false;
+      ed.error = '';
+      ed.saveError = '';
+      // Vignette : révision suivante → nouvelle URL (jamais l'ancienne relue
+      // depuis le cache immutable du navigateur) ; le rendu n'est pas prêt.
+      galleryApplyItemEditState(item, {
+        thumb_rev: (data && data.thumb_rev !== undefined) ? data.thumb_rev : undefined,
+        thumb: data && data.thumb,
+        has_edits: true,
+      });
+      galleryRenderEditor();
+      galleryEditorStartPreview(item);
+      galleryEditorPollRender(item);
+      galleryToast('Édition enregistrée (révision ' + ed.rev + ').', 'success');
+      return true;
+    })
+    .catch(function (err) {
+      ed.saving = false;
+      if (!ed.open || !ed.item || String(ed.item.id) !== String(id)) return false;
+      galleryState.lastEditsError = {
+        status: (err && err.status) || 0,
+        code: (err && err.code) || '',
+        message: (err && err.message) || '',
+        errors: (err && err.errors) || null,
+      };
+      // Le brouillon est CONSERVÉ : l'utilisateur peut corriger et réessayer.
+      ed.dirty = true;
+      ed.saveError = galleryEditorSaveMessage(err);
+      galleryRenderEditorFooter();
+      galleryToast(ed.saveError, 'error');
+      return false;
+    });
+}
+
+/** Demande de suppression de l'édition (confirmation AVANT le DELETE). */
+function galleryEditorRequestDelete() {
+  var ed = galleryState.editor;
+  if (!ed.open || !ed.item || ed.deleting) return false;
+  if (!ed.serverHasEdits) {
+    galleryToast('Aucune édition enregistrée à supprimer.', 'info');
+    return false;
+  }
+  var item = ed.item;
+  galleryConfirm("Supprimer l'édition de cette image ?",
+    "L'image d'origine n'est jamais modifiée : seule l'édition enregistrée (réglages + masques) est supprimée.",
+    function (ok) { if (ok) galleryEditorDeleteEdits(item); });
+  return true;
+}
+
+/** `DELETE /api/media/<id>/edits` : réinitialise l'édition (original retrouvé). */
+function galleryEditorDeleteEdits(item) {
+  var ed = galleryState.editor;
+  if (!ed.open || !item || ed.deleting) return Promise.resolve(false);
+  var id = item.id;
+  ed.deleting = true;
+  ed.saveError = '';
+  galleryRenderEditorFooter();
+  return galleryEditsRequest('DELETE', '/media/' + encodeURIComponent(id) + '/edits')
+    .then(function (data) {
+      ed.deleting = false;
+      if (!ed.open || !ed.item || String(ed.item.id) !== String(id)) return false;
+      galleryEditorStopRenderPoll();
+      ed.edits = null;
+      ed.draft = galleryEditorEmptyDraft();
+      ed.masks = {};
+      ed.rev = Number((data && data.rev) || 0) || 0;
+      ed.serverHasEdits = false;
+      ed.serverRender = null;
+      ed.dirty = false;
+      ed.liveRgba = null;
+      ed.live = { status: 'idle', w: 0, h: 0, error: '', warnings: [] };
+      galleryApplyItemEditState(item, {
+        thumb_rev: (data && data.thumb_rev !== undefined) ? data.thumb_rev : undefined,
+        thumb: data && data.thumb,
+        has_edits: false,
+      });
+      galleryRenderEditor();
+      galleryEditorStartPreview(item);
+      galleryToast("Édition supprimée : l'original est de nouveau affiché.", 'success');
+      return true;
+    })
+    .catch(function (err) {
+      ed.deleting = false;
+      if (!ed.open || !ed.item || String(ed.item.id) !== String(id)) return false;
+      galleryState.lastEditsError = {
+        status: (err && err.status) || 0,
+        code: (err && err.code) || '',
+        message: (err && err.message) || '',
+        errors: (err && err.errors) || null,
+      };
+      ed.saveError = galleryEditorSaveMessage(err);
+      galleryRenderEditorFooter();
+      galleryToast(ed.saveError, 'error');
+      return false;
+    });
+}
+
+/** Arrête le suivi du rendu (fermeture de l'éditeur, nouvelle sauvegarde). */
+function galleryEditorStopRenderPoll() {
+  var ed = galleryState.editor;
+  if (ed && ed.pollTimer) { clearTimeout(ed.pollTimer); ed.pollTimer = null; }
+}
+
+function galleryEditorPollMs() {
+  var ms = Number(galleryState.editorRenderPollMs);
+  return (isFinite(ms) && ms >= 0) ? ms : GALLERY_EDITOR_RENDER_POLL_MS;
+}
+
+/**
+ * Suit HONNÊTEMENT le rendu hors requête après un enregistrement : `GET /edits`
+ * → `render.status` (pending/running → ready/error), borné à
+ * GALLERY_EDITOR_RENDER_POLL_MAX. Quand le rendu est prêt : l'état est mis à
+ * jour, la vignette en échec est rechargée sur la nouvelle révision et
+ * l'aperçu est relancé s'il avait abandonné.
+ */
+function galleryEditorPollRender(item) {
+  var ed = galleryState.editor;
+  galleryEditorStopRenderPoll();
+  ed.renderRetries = 0;
+  return galleryEditorPollTick(item);
+}
+
+function galleryEditorPollTick(item) {
+  var ed = galleryState.editor;
+  var id = item && item.id;
+  if (!ed.open || !ed.item || String(ed.item.id) !== String(id)) return Promise.resolve(null);
+  return galleryEditsRequest('GET', '/media/' + encodeURIComponent(id) + '/edits')
+    .then(function (data) {
+      if (!ed.open || !ed.item || String(ed.item.id) !== String(id)) return null;
+      var render = (data && data.render) || null;
+      var prevStatus = ed.serverRender && ed.serverRender.status;
+      ed.serverRender = render;
+      galleryRenderEditorState();
+      var status = render && render.status;
+      if (status === 'ready') {
+        // Rendu prêt : la vignette de la cellule visée a échoué pendant
+        // l'attente → on la redemande (même URL révisée, cache-buster).
+        if (prevStatus !== 'ready') galleryEditorForceThumbReload(ed.item);
+        var p = ed.preview;
+        if (p && (p.status === 'timeout' || p.status === 'error' || p.status === 'pending')) {
+          p.retries = 0;
+          galleryEditorPreviewAttempt(ed.item);
+        }
+        return render;
+      }
+      if (status === 'error') return render;
+      if (ed.renderRetries >= GALLERY_EDITOR_RENDER_POLL_MAX) return render;
+      ed.renderRetries += 1;
+      var timer = setTimeout(function () {
+        ed.pollTimer = null;
+        galleryEditorPollTick(item);
+      }, galleryEditorPollMs());
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      ed.pollTimer = timer;
+      return render;
+    })
+    .catch(function () {
+      // Erreur réseau sur le suivi : silencieuse mais BORNÉE (on abandonne).
+      if (ed.renderRetries < GALLERY_EDITOR_RENDER_POLL_MAX) {
+        ed.renderRetries += 1;
+        var timer = setTimeout(function () {
+          ed.pollTimer = null;
+          galleryEditorPollTick(item);
+        }, galleryEditorPollMs());
+        if (timer && typeof timer.unref === 'function') timer.unref();
+        ed.pollTimer = timer;
+      }
+      return null;
+    });
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * P3c : MASQUES AU PINCEAU
+ * ──────────────────────────────────────────────────────────────────────────
+ * Sémantique de l'éditeur WEB (documentée) : les réglages s'appliquent À
+ * L'INTÉRIEUR de chaque masque dessiné. Le `.edt` envoyé est donc EXPANSÉ en
+ * segments (un par masque, réglages dupliqués avec des ids uniques) — c'est
+ * exactement ce que `buildPipeline` de la brique attend : un contrôle `mask`
+ * ouvre un segment, les passes qui suivent s'appliquent à travers le masque.
+ * Sans masque, le document est inchangé (réglages globaux).
+ *
+ * Contrat serveur (backend/routes/media.py: PUT /edits) :
+ *   { "edits": {..., "controls": [{"id":"m_1","type":"mask","value":<feather>,"file":
+ *       "edit/<base>_mask_m_1.png"}]},
+ *     "masks": { "m_1": "data:image/png;base64,..." } }
+ * Le serveur remplit `file` lui-même, normalise le PNG en mode `L`, refuse
+ * au-delà de max_mask_bytes / max_mask_side / max_masks et supprime les
+ * masques orphelins (anciens − actifs). L'original n'est JAMAIS touché.
+ *
+ * PNG côté client : encodeur MINIMAL en JavaScript pur (type couleur 0 =
+ * niveaux de gris `L`, 8 bits, zlib en blocs STOCKÉS) — aucune dépendance,
+ * aucun accès réseau, résultat déterministe et vérifiable octet pour octet.
+ *
+ * Relecture (P3d) : `GET /api/media/<id>/edits/masks/<maskId>` sert le PNG mode
+ * `L` du masque (`image/png`, `Cache-Control: no-store` — le sidecar est
+ * réécrit au même chemin à chaque PUT). Le `maskId` n'est jamais un chemin :
+ * le serveur le compare aux contrôles `mask` de l'édition courante (404 sinon).
+ * L'éditeur décode ce PNG par le CANVAS (`Image` → `drawImage` →
+ * `getImageData` → gris) vers `ed.masks[id]` : le masque serveur redevient
+ * DESSINABLE (même chemin de dessin que P3c) et le PUT suivant renvoie ses
+ * pixels modifiés. Échec de chargement → bouton « Dessiner » désactivé et
+ * EXPLIQUÉ (jamais de bouton mort).
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+// Bornes de feather du contrôle `mask` : celles de la brique (validateEdits :
+// « feather hors bornes [0, 64] ») — CONTROLS_EXPORT ne les expose pas
+// (mask n'est pas un type de CONTROL_TYPES).
+var GALLERY_EDITOR_MASK_FEATHER_MAX = 64;
+var GALLERY_EDITOR_MASK_SIZE_MIN = 4;
+var GALLERY_EDITOR_MASK_SIZE_MAX = 128;
+var GALLERY_EDITOR_MASK_SIZE_STEP = 4;
+var GALLERY_EDITOR_MASK_SIZE_DEFAULT = 24;
+
+/** Contrôles `mask` du brouillon (dans l'ordre). */
+function galleryEditorMaskControls(draft) {
+  var exp = galleryEditorExport() || {};
+  var maskType = (typeof exp.maskType === 'string') ? exp.maskType : '';
+  var list = (draft && Array.isArray(draft.controls)) ? draft.controls : [];
+  var out = [];
+  for (var i = 0; i < list.length; i++) {
+    if (maskType && list[i] && list[i].type === maskType) out.push(list[i]);
+  }
+  return out;
+}
+
+/**
+ * Modèle LOGIQUE de l'éditeur web à partir d'un `.edt` (serveur) : un seul
+ * réglage par type (le premier), les masques conservés dans l'ordre, les
+ * autres champs (crop, v, clés inconnues) recopiés.
+ */
+function galleryEditorLogicalFromDoc(doc) {
+  if (!doc || typeof doc !== 'object') return null;
+  var exp = galleryEditorExport() || {};
+  var maskType = (typeof exp.maskType === 'string') ? exp.maskType : '';
+  var out = {};
+  for (var k in doc) {
+    if (Object.prototype.hasOwnProperty.call(doc, k) && k !== 'controls') out[k] = doc[k];
+  }
+  var adjustments = [];
+  var masks = [];
+  var seenType = {};
+  var list = Array.isArray(doc.controls) ? doc.controls : [];
+  for (var i = 0; i < list.length; i++) {
+    var c = list[i];
+    if (!c || typeof c !== 'object') continue;
+    if (maskType && c.type === maskType) {
+      var dup = false;
+      for (var z = 0; z < masks.length; z++) {
+        if (masks[z].id === c.id) { dup = true; break; }
+      }
+      if (!dup) masks.push(c);
+      continue;
+    }
+    if (seenType[c.type]) continue; // un seul réglage par type dans l'éditeur web
+    seenType[c.type] = true;
+    adjustments.push(c);
+  }
+  out.controls = adjustments.concat(masks);
+  return out;
+}
+
+/**
+ * Document de PIPELINE (`.edt` prêt à rendre/envoyer) à partir du brouillon
+ * logique : sans masque, copie à l'identique ; avec masques, un segment par
+ * masque (`mask` suivi des réglages, ids suffixés au-delà du premier).
+ */
+function galleryEditorRenderControlsDoc(draft) {
+  var exp = galleryEditorExport() || {};
+  var maskType = (typeof exp.maskType === 'string') ? exp.maskType : '';
+  var list = (draft && Array.isArray(draft.controls)) ? draft.controls : [];
+  var adjustments = [];
+  var masks = [];
+  for (var i = 0; i < list.length; i++) {
+    var c = list[i];
+    if (!c || typeof c !== 'object') continue;
+    if (maskType && c.type === maskType) masks.push(c);
+    else adjustments.push(c);
+  }
+  var doc = {};
+  if (draft && typeof draft === 'object') {
+    for (var k in draft) {
+      if (Object.prototype.hasOwnProperty.call(draft, k) && k !== 'controls') doc[k] = draft[k];
+    }
+  }
+  if (!masks.length) { doc.controls = adjustments; return doc; }
+  var out = [];
+  for (var m = 0; m < masks.length; m++) {
+    out.push(masks[m]);
+    for (var a = 0; a < adjustments.length; a++) {
+      var copy = galleryEditorCloneEdits(adjustments[a]);
+      if (!copy) continue;
+      if (m > 0) {
+        copy.id = String(copy.id || copy.type || 'c') + '__' + String(masks[m].id || ('m' + m));
+      }
+      out.push(copy);
+    }
+  }
+  doc.controls = out;
+  return doc;
+}
+
+/* ── Encodeur PNG minimal (mode L) + base64 ─────────────────────────────── */
+
+var GALLERY_PNG_CRC_TABLE = null;
+
+function galleryPngCrcTable() {
+  if (GALLERY_PNG_CRC_TABLE) return GALLERY_PNG_CRC_TABLE;
+  var table = new Uint32Array(256);
+  for (var n = 0; n < 256; n++) {
+    var c = n;
+    for (var k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[n] = c >>> 0;
+  }
+  GALLERY_PNG_CRC_TABLE = table;
+  return table;
+}
+
+function galleryPngCrc32(bytes, start, end) {
+  var table = galleryPngCrcTable();
+  var crc = 0xFFFFFFFF;
+  for (var i = start; i < end; i++) {
+    crc = table[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+function galleryAdler32(bytes) {
+  var a = 1, b = 0;
+  for (var i = 0; i < bytes.length; i++) {
+    a = (a + bytes[i]) % 65521;
+    b = (b + a) % 65521;
+  }
+  return (((b << 16) | a) >>> 0);
+}
+
+/** Flux zlib valide en blocs DEFLATE STOCKÉS (aucune compression, sans zlib). */
+function galleryZlibStored(raw) {
+  var blocks = Math.max(1, Math.ceil(raw.length / 65535));
+  var out = new Uint8Array(2 + raw.length + blocks * 5 + 4);
+  var p = 0;
+  out[p++] = 0x78;
+  out[p++] = 0x01;
+  for (var b = 0; b < blocks; b++) {
+    var start = b * 65535;
+    var len = Math.min(65535, raw.length - start);
+    out[p++] = (b === blocks - 1) ? 1 : 0; // BFINAL + BTYPE=00 (stocké)
+    out[p++] = len & 0xFF;
+    out[p++] = (len >> 8) & 0xFF;
+    var nlen = (~len) & 0xFFFF;
+    out[p++] = nlen & 0xFF;
+    out[p++] = (nlen >> 8) & 0xFF;
+    out.set(raw.subarray(start, start + len), p);
+    p += len;
+  }
+  var ad = galleryAdler32(raw);
+  out[p++] = (ad >>> 24) & 0xFF;
+  out[p++] = (ad >>> 16) & 0xFF;
+  out[p++] = (ad >>> 8) & 0xFF;
+  out[p++] = ad & 0xFF;
+  return out.subarray(0, p);
+}
+
+function galleryPngChunk(type, data) {
+  var out = new Uint8Array(12 + data.length);
+  var dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  dv.setUint32(0, data.length);
+  for (var i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  var crc = galleryPngCrc32(out, 4, 8 + data.length);
+  dv.setUint32(8 + data.length, crc);
+  return out;
+}
+
+/**
+ * Encode un masque de gris (0..255, `w×h` octets) en PNG **mode L** (type
+ * couleur 0, 8 bits, filtre 0, zlib stocké). Pur, déterministe, sans
+ * dépendance : identique octet pour octet dans le navigateur et sous Node.
+ * @returns {Uint8Array|string} les octets PNG (ou '' si dimensions invalides)
+ */
+function galleryEncodeMaskPng(gray, w, h) {
+  w = Math.floor(Number(w));
+  h = Math.floor(Number(h));
+  if (!(w > 0) || !(h > 0) || !gray || gray.length < w * h) return '';
+  var raw = new Uint8Array((w + 1) * h);
+  for (var y = 0; y < h; y++) {
+    raw[y * (w + 1)] = 0; // filtre None
+    raw.set(gray.subarray(y * w, y * w + w), y * (w + 1) + 1);
+  }
+  var idat = galleryZlibStored(raw);
+  var ihdr = new Uint8Array(13);
+  var dv = new DataView(ihdr.buffer, ihdr.byteOffset, ihdr.byteLength);
+  dv.setUint32(0, w);
+  dv.setUint32(4, h);
+  ihdr[8] = 8;  // bit depth
+  ihdr[9] = 0;  // color type 0 = niveaux de gris (mode L)
+  ihdr[10] = 0; // compression
+  ihdr[11] = 0; // filtre
+  ihdr[12] = 0; // entrelacement
+  var chunks = [
+    new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+    galleryPngChunk('IHDR', ihdr),
+    galleryPngChunk('IDAT', idat),
+    galleryPngChunk('IEND', new Uint8Array(0)),
+  ];
+  var total = 0;
+  for (var i = 0; i < chunks.length; i++) total += chunks[i].length;
+  var png = new Uint8Array(total);
+  var off = 0;
+  for (var c = 0; c < chunks.length; c++) {
+    png.set(chunks[c], off);
+    off += chunks[c].length;
+  }
+  return png;
+}
+
+var GALLERY_B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/** base64 pur (aucun `btoa`/`Buffer` : même résultat partout). */
+function galleryBytesToBase64(bytes) {
+  if (!bytes || !bytes.length) return '';
+  var out = [];
+  var i = 0;
+  for (; i + 2 < bytes.length; i += 3) {
+    var n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out.push(GALLERY_B64_CHARS[(n >> 18) & 63] + GALLERY_B64_CHARS[(n >> 12) & 63]
+      + GALLERY_B64_CHARS[(n >> 6) & 63] + GALLERY_B64_CHARS[n & 63]);
+  }
+  var rem = bytes.length - i;
+  if (rem === 1) {
+    var a = bytes[i] << 16;
+    out.push(GALLERY_B64_CHARS[(a >> 18) & 63] + GALLERY_B64_CHARS[(a >> 12) & 63] + '==');
+  } else if (rem === 2) {
+    var b = (bytes[i] << 16) | (bytes[i + 1] << 8);
+    out.push(GALLERY_B64_CHARS[(b >> 18) & 63] + GALLERY_B64_CHARS[(b >> 12) & 63]
+      + GALLERY_B64_CHARS[(b >> 6) & 63] + '=');
+  }
+  return out.join('');
+}
+
+function galleryPngDataUrl(png) {
+  return 'data:image/png;base64,' + galleryBytesToBase64(png);
+}
+
+/* ── Modèle des masques : création, dessin, feather, suppression ────────── */
+
+/** Id de masque libre (`m_N`), aligné sur les masques déjà présents. */
+function galleryEditorNextMaskId() {
+  var ed = galleryState.editor;
+  var max = 0;
+  var controls = galleryEditorMaskControls(ed.draft);
+  for (var i = 0; i < controls.length; i++) {
+    var m = /^m_(\d+)$/.exec(String(controls[i].id || ''));
+    if (m) max = Math.max(max, parseInt(m[1], 10));
+  }
+  var keys = Object.keys(ed.masks || {});
+  for (var k = 0; k < keys.length; k++) {
+    var mk = /^m_(\d+)$/.exec(String(keys[k]));
+    if (mk) max = Math.max(max, parseInt(mk[1], 10));
+  }
+  return galleryEditorUniqueId(ed.draft, 'm_' + (max + 1));
+}
+
+/** PNG encodé d'un masque local (mis en cache, invalidé à chaque trait). */
+function galleryEditorMaskPng(id) {
+  var m = galleryState.editor.masks[id];
+  if (!m || !m.gray) return null;
+  if (!m.png) m.png = galleryEncodeMaskPng(m.gray, m.w, m.h);
+  return m.png || null;
+}
+
+function galleryEditorMaskInvalidate(id) {
+  var m = galleryState.editor.masks[id];
+  if (m) m.png = null;
+}
+
+/**
+ * Dépasse-t-on une borne annoncée par le serveur (max_masks / max_mask_side /
+ * max_mask_bytes) ? Rend un message FR (ou '' si tout est dans les bornes).
+ */
+function galleryEditorMaskLimitError() {
+  var ed = galleryState.editor;
+  var cap = galleryEditCapability() || {};
+  var maxMasks = Number(cap.max_masks);
+  var maxSide = Number(cap.max_mask_side);
+  var maxBytes = Number(cap.max_mask_bytes);
+  var controls = galleryEditorMaskControls(ed.draft);
+  if (isFinite(maxMasks) && maxMasks > 0 && controls.length > maxMasks) {
+    return 'Trop de masques : ' + controls.length + ' pour un maximum de ' + maxMasks + '.';
+  }
+  var ids = Object.keys(ed.masks || {});
+  for (var i = 0; i < ids.length; i++) {
+    var m = ed.masks[ids[i]];
+    if (!m || !m.gray) continue;
+    if (isFinite(maxSide) && maxSide > 0 && (m.w > maxSide || m.h > maxSide)) {
+      return 'Masque trop grand : ' + m.w + '×' + m.h + ' (côté maximum ' + maxSide + ').';
+    }
+    var png = galleryEditorMaskPng(ids[i]);
+    if (png && isFinite(maxBytes) && maxBytes > 0 && png.length > maxBytes) {
+      return 'Masque trop volumineux : ' + png.length + ' octets pour un maximum de '
+        + maxBytes + ' par masque.';
+    }
+  }
+  return '';
+}
+
+/**
+ * Masques à joindre au PUT : uniquement ceux dont on a les PIXELS (dessinés
+ * ici). Les masques chargés du serveur (sans pixels locaux) gardent leur
+ * `file` dans le `.edt` et ne sont pas renvoyés. Le backend supprime les
+ * orphelins (anciens − actifs).
+ */
+function galleryEditorMasksPayload() {
+  var ed = galleryState.editor;
+  var controls = galleryEditorMaskControls(ed.draft);
+  var payload = {};
+  var any = false;
+  for (var i = 0; i < controls.length; i++) {
+    var id = String(controls[i].id || '');
+    if (!id) continue;
+    var m = ed.masks[id];
+    if (!m || !m.gray) continue;
+    var png = galleryEditorMaskPng(id);
+    if (!png) continue;
+    payload[id] = galleryPngDataUrl(png);
+    any = true;
+  }
+  return any ? payload : {};
+}
+
+/** Crée un masque vierge (même résolution que la source d'aperçu) et l'active. */
+function galleryEditorAddMask() {
+  var ed = galleryState.editor;
+  if (!ed.open || !ed.item) return null;
+  var cap = galleryEditCapability() || {};
+  var maxMasks = Number(cap.max_masks);
+  var controls = galleryEditorMaskControls(ed.draft);
+  if (isFinite(maxMasks) && maxMasks > 0 && controls.length >= maxMasks) {
+    galleryToast('Maximum de ' + maxMasks + ' masque' + (maxMasks > 1 ? 's' : '') + ' atteint.', 'info');
+    return null;
+  }
+  if (!ed.source || ed.source.status !== 'ready' || !ed.source.w || !ed.source.h) {
+    galleryToast("Impossible de créer un masque : l'image source n'est pas chargée (aperçu local indisponible).", 'error');
+    return null;
+  }
+  var maxSide = Number(cap.max_mask_side);
+  if (isFinite(maxSide) && maxSide > 0
+      && (ed.source.w > maxSide || ed.source.h > maxSide)) {
+    galleryToast('Impossible de créer un masque : image de ' + ed.source.w + '×' + ed.source.h
+      + ' pour un côté maximum de ' + maxSide + '.', 'error');
+    return null;
+  }
+  if (!ed.draft) ed.draft = galleryEditorEmptyDraft();
+  if (!Array.isArray(ed.draft.controls)) ed.draft.controls = [];
+  var id = galleryEditorNextMaskId();
+  var exp = galleryEditorExport() || {};
+  var maskType = (typeof exp.maskType === 'string') ? exp.maskType : 'mask';
+  var ctrl = { id: id, type: maskType, value: 0 };
+  ed.draft.controls.push(ctrl);
+  ed.masks[id] = {
+    gray: new Uint8Array(ed.source.w * ed.source.h),
+    w: ed.source.w,
+    h: ed.source.h,
+    png: null,
+  };
+  ed.activeMaskId = id;
+  ed.dirty = true;
+  ed.maskLimitError = '';
+  ed.saveError = '';
+  galleryRenderEditorState();
+  galleryRenderEditorMasks();
+  galleryRenderEditorPreview();
+  galleryRenderEditorFooter();
+  galleryEditorScheduleLive();
+  return ctrl;
+}
+
+/** Retire un masque du brouillon (le backend supprimera son PNG orphelin). */
+function galleryEditorRemoveMask(id) {
+  var ed = galleryState.editor;
+  if (!ed.open || !id) return false;
+  var controls = galleryEditorMaskControls(ed.draft);
+  var found = false;
+  for (var i = 0; i < controls.length; i++) {
+    if (String(controls[i].id) === String(id)) { found = true; break; }
+  }
+  if (!found) return false;
+  ed.draft.controls = (ed.draft.controls || []).filter(function (c) {
+    return !(c && String(c.id) === String(id) && String(c.type) === String((galleryEditorExport() || {}).maskType || 'mask'));
+  });
+  if (ed.masks[id]) delete ed.masks[id];
+  if (String(ed.activeMaskId) === String(id)) {
+    var left = galleryEditorMaskControls(ed.draft);
+    ed.activeMaskId = left.length ? String(left[0].id) : null;
+  }
+  ed.dirty = true;
+  ed.maskLimitError = '';
+  ed.saveError = '';
+  galleryRenderEditorState();
+  galleryRenderEditorMasks();
+  galleryRenderEditorPreview();
+  galleryRenderEditorFooter();
+  galleryEditorScheduleLive();
+  return true;
+}
+
+/** Active (ou désactive) un masque pour le dessin. */
+function galleryEditorSelectMask(id) {
+  var ed = galleryState.editor;
+  if (String(ed.activeMaskId) === String(id)) return false;
+  ed.activeMaskId = (id === null || id === undefined) ? null : String(id);
+  galleryRenderEditorMasks();
+  galleryRenderEditorPreview();
+  return true;
+}
+
+/* ── Masque SERVEUR : relecture du PNG sidecar pour le redessiner ────────── */
+
+/** URL du PNG d'un masque du serveur (`GET /api/media/<id>/edits/masks/<maskId>`). */
+function galleryEditorMaskUrl(item, maskId) {
+  if (!item || item.id === null || item.id === undefined) return '';
+  var id = String(maskId === null || maskId === undefined ? '' : maskId);
+  if (!id) return '';
+  return galleryApiBase() + '/media/' + encodeURIComponent(item.id)
+    + '/edits/masks/' + encodeURIComponent(id);
+}
+
+/**
+ * Décode le PNG (mode L) d'un masque en `gray` (w×h octets, gris 0..255).
+ *
+ * C'est le CANVAS du navigateur qui lit l'image (`drawImage` → `getImageData`) :
+ * aucun décodeur PNG maison, aucun flottant, et pour un PNG niveaux de gris
+ * opaque les composantes R/G/B sont ÉGALES à la valeur du pixel → `R` suffit.
+ * @returns {Promise<{gray: Uint8Array, w: number, h: number}>}
+ */
+function galleryEditorDecodeMaskPng(blob) {
+  return new Promise(function (resolve, reject) {
+    var objUrl = galleryPreviewObjectUrl(blob);
+    if (!objUrl) { reject(new Error('Blob URL indisponible')); return; }
+    var ImgCtor = (typeof window !== 'undefined' && window.Image) ? window.Image : Image;
+    var img = new ImgCtor();
+    img.onload = function () {
+      try {
+        var w = img.naturalWidth || img.width || 0;
+        var h = img.naturalHeight || img.height || 0;
+        if (!(w > 0) || !(h > 0)) { reject(new Error('dimensions de masque invalides')); return; }
+        var doc = (typeof window !== 'undefined' && window.document) ? window.document : document;
+        var canvas = doc.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        var ctx = canvas.getContext && canvas.getContext('2d');
+        if (!ctx) { reject(new Error('Canvas 2D indisponible')); return; }
+        ctx.drawImage(img, 0, 0, w, h);
+        var data = ctx.getImageData(0, 0, w, h);
+        var rgba = data && data.data;
+        if (!rgba || rgba.length < w * h * 4) {
+          reject(new Error('pixels du masque illisibles')); return;
+        }
+        var gray = new Uint8Array(w * h);
+        for (var i = 0; i < w * h; i++) gray[i] = rgba[i * 4];
+        resolve({ gray: gray, w: w, h: h });
+      } catch (e) {
+        reject(e);
+      } finally {
+        galleryPreviewRevokeUrl(objUrl);
+      }
+    };
+    img.onerror = function () {
+      galleryPreviewRevokeUrl(objUrl);
+      reject(new Error('masque PNG illisible'));
+    };
+    img.src = objUrl;
+  });
+}
+
+/**
+ * Charge le PNG d'un masque SERVEUR et le rend DESSINABLE (pixels locaux).
+ *
+ * Chemin : GET `/api/media/<id>/edits/masks/<maskId>` → Blob → `Image` →
+ * canvas → `ImageData` → `ed.masks[id]` (même modèle que `editorAddMask`) puis
+ * masque ACTIF : le dessin réutilise `galleryMaskPaintDot/Line` et
+ * `galleryBindMaskCanvas` sans modification. Les bornes annoncées par le
+ * serveur (max_mask_bytes / max_mask_side) sont vérifiées AVANT d'accepter les
+ * pixels. En cas d'échec, RIEN n'est chargé : le bouton « Dessiner » reste
+ * désactivé et EXPLIQUÉ (`ed.maskLoadError[id]`) — jamais un bouton mort.
+ * @returns {Promise<boolean>} true si le masque est chargé et actif
+ */
+function galleryEditorLoadServerMask(id) {
+  var ed = galleryState.editor;
+  var item = ed.item;
+  var maskId = String(id === null || id === undefined ? '' : id);
+  if (!ed.open || !item || !maskId) return Promise.resolve(false);
+  if (ed.masks[maskId] && ed.masks[maskId].gray) {
+    galleryEditorSelectMask(maskId);
+    return Promise.resolve(true);
+  }
+  if (ed.maskLoadPending && ed.maskLoadPending[maskId]) return Promise.resolve(false);
+  if (!ed.maskLoadPending) ed.maskLoadPending = {};
+  if (!ed.maskLoadError) ed.maskLoadError = {};
+  ed.maskLoadPending[maskId] = true;
+  ed.maskLoadError[maskId] = '';
+  galleryRenderEditorMasks();
+
+  var cap = galleryEditCapability() || {};
+  var maxSide = Number(cap.max_mask_side);
+  var maxBytes = Number(cap.max_mask_bytes);
+  var url = galleryEditorMaskUrl(item, maskId);
+  return fetch(url, { credentials: 'same-origin' }).then(function (res) {
+    if (!res || !res.ok) {
+      throw new Error(res && res.status === 404
+        ? 'masque introuvable sur le serveur'
+        : 'HTTP ' + (res ? res.status : 0));
+    }
+    return res.blob();
+  }).then(function (blob) {
+    if (!blob) throw new Error('réponse vide');
+    if (isFinite(maxBytes) && maxBytes > 0 && Number(blob.size || 0) > maxBytes) {
+      throw new Error('masque trop volumineux : ' + blob.size + ' octets pour un maximum de '
+        + maxBytes + ' par masque');
+    }
+    return galleryEditorDecodeMaskPng(blob);
+  }).then(function (mask) {
+    if (isFinite(maxSide) && maxSide > 0 && (mask.w > maxSide || mask.h > maxSide)) {
+      throw new Error('masque trop grand : ' + mask.w + '×' + mask.h
+        + ' (côté maximum ' + maxSide + ')');
+    }
+    delete ed.maskLoadPending[maskId];
+    if (!ed.open || ed.item !== item) return false;
+    ed.masks[maskId] = { gray: mask.gray, w: mask.w, h: mask.h, png: null };
+    ed.maskLoadError[maskId] = '';
+    ed.activeMaskId = maskId;
+    ed.maskLimitError = '';
+    ed.saveError = '';
+    ed.lastMaskLoad = { id: maskId, ok: true, error: '' };
+    galleryRenderEditorState();
+    galleryRenderEditorMasks();
+    galleryRenderEditorPreview();
+    galleryRenderEditorFooter();
+    galleryEditorScheduleLive();
+    return true;
+  }).catch(function (err) {
+    delete ed.maskLoadPending[maskId];
+    var msg = (err && err.message) ? err.message : 'masque illisible';
+    if (!ed.open || ed.item !== item) return false;
+    ed.lastMaskLoad = { id: maskId, ok: false, error: msg };
+    ed.maskLoadError[maskId] = msg;
+    // Aucun pixel local n'est posé : le bouton « Dessiner » redevient
+    // DÉSACTIVÉ avec l'explication (feather et suppression restent possibles).
+    galleryRenderEditorMasks();
+    return false;
+  });
+}
+
+/** Change le feather (valeur du contrôle `mask`) — rendu serveur inchangé. */
+function galleryEditorSetMaskFeather(id, feather) {
+  var ed = galleryState.editor;
+  var controls = galleryEditorMaskControls(ed.draft);
+  var f = Number(feather);
+  if (!isFinite(f)) return false;
+  if (f < 0) f = 0;
+  if (f > GALLERY_EDITOR_MASK_FEATHER_MAX) f = GALLERY_EDITOR_MASK_FEATHER_MAX;
+  var ctrl = null;
+  for (var i = 0; i < controls.length; i++) {
+    if (String(controls[i].id) === String(id)) { ctrl = controls[i]; break; }
+  }
+  if (!ctrl) return false;
+  if (ctrl.value === f) return false;
+  ctrl.value = f;
+  ed.dirty = true;
+  ed.saveError = '';
+  galleryRenderEditorState();
+  galleryRenderEditorFooter();
+  galleryEditorScheduleLive();
+  return true;
+}
+
+/* ── Dessin (pinceau / gomme) : pur, testable, sans canvas ──────────────── */
+
+function galleryMaskPaintDot(mask, cx, cy, radius, erase) {
+  if (!mask || !mask.gray) return 0;
+  var w = mask.w, h = mask.h, gray = mask.gray;
+  var r = Math.max(0.5, Number(radius) || 0.5);
+  var r2 = r * r;
+  var x0 = Math.max(0, Math.floor(cx - r));
+  var x1 = Math.min(w - 1, Math.ceil(cx + r));
+  var y0 = Math.max(0, Math.floor(cy - r));
+  var y1 = Math.min(h - 1, Math.ceil(cy + r));
+  var value = erase ? 0 : 255;
+  var painted = 0;
+  for (var y = y0; y <= y1; y++) {
+    for (var x = x0; x <= x1; x++) {
+      var dx = x - cx, dy = y - cy;
+      if (dx * dx + dy * dy > r2) continue;
+      if (gray[y * w + x] !== value) { gray[y * w + x] = value; painted += 1; }
+    }
+  }
+  return painted;
+}
+
+/** Trace un segment (pinceau ou gomme) — interpolation pas à pas. */
+function galleryMaskPaintLine(mask, x0, y0, x1, y1, radius, erase) {
+  if (!mask || !mask.gray) return 0;
+  var dx = x1 - x0, dy = y1 - y0;
+  var dist = Math.sqrt(dx * dx + dy * dy);
+  var steps = Math.max(1, Math.ceil(dist));
+  var painted = 0;
+  for (var i = 0; i <= steps; i++) {
+    var t = i / steps;
+    painted += galleryMaskPaintDot(mask, x0 + dx * t, y0 + dy * t, radius, erase);
+  }
+  return painted;
+}
+
+/** Peint UN point (coordonnées du masque) sur le masque actif + rafraîchit. */
+function galleryEditorMaskPaintAt(x, y, erase) {
+  var ed = galleryState.editor;
+  var id = ed.activeMaskId;
+  var mask = id ? ed.masks[id] : null;
+  if (!mask) return 0;
+  var tool = ed.maskTool || { size: GALLERY_EDITOR_MASK_SIZE_DEFAULT, erase: false };
+  var useErase = (erase === undefined) ? !!tool.erase : !!erase;
+  var radius = Math.max(0.5, (Number(tool.size) || GALLERY_EDITOR_MASK_SIZE_DEFAULT) / 2);
+  var painted = galleryMaskPaintLine(mask, x, y, x, y, radius, useErase);
+  galleryEditorAfterMaskPaint(id, painted);
+  return painted;
+}
+
+/** Trace un trait (coordonnées du masque) sur le masque actif. */
+function galleryEditorMaskPaintStroke(x0, y0, x1, y1) {
+  var ed = galleryState.editor;
+  var id = ed.activeMaskId;
+  var mask = id ? ed.masks[id] : null;
+  if (!mask) return 0;
+  var tool = ed.maskTool || { size: GALLERY_EDITOR_MASK_SIZE_DEFAULT, erase: false };
+  var radius = Math.max(0.5, (Number(tool.size) || GALLERY_EDITOR_MASK_SIZE_DEFAULT) / 2);
+  var painted = galleryMaskPaintLine(mask, x0, y0, x1, y1, radius, !!tool.erase);
+  galleryEditorAfterMaskPaint(id, painted);
+  return painted;
+}
+
+function galleryEditorAfterMaskPaint(id, painted) {
+  var ed = galleryState.editor;
+  galleryEditorMaskInvalidate(id);
+  if (painted > 0) {
+    ed.dirty = true;
+    ed.maskLimitError = '';
+    ed.saveError = '';
+  }
+  galleryEditorMaskDirtyHook();
+  galleryEditorMaskOverlay();
+  galleryEditorScheduleLive();
+}
+
+function galleryEditorMaskDirtyHook() {
+  // Pas de reconstruction du panneau des masques ici : appelé à CHAQUE trait,
+  // il ne change pas (seuls l'état et le pied d'actions suivent le dirty).
+  galleryRenderEditorState();
+  galleryRenderEditorFooter();
+}
+
+/** Recopie le masque actif dans le canvas de surimpression (rouge translucide). */
+function galleryEditorMaskOverlay() {
+  var ed = galleryState.editor;
+  var canvas = galleryById('gallery-editor-mask-canvas');
+  var bg = galleryById('gallery-editor-mask-bg');
+  var wrap = galleryById('gallery-editor-mask-wrap');
+  var id = ed.activeMaskId;
+  var mask = id ? ed.masks[id] : null;
+  var show = !!(ed.open && id && mask);
+  if (wrap) wrap.classList.toggle('hidden', !show);
+  if (bg && ed.item) bg.src = galleryDownloadUrl(ed.item);
+  if (!canvas) return false;
+  if (!show) { canvas.width = 1; canvas.height = 1; return false; }
+  canvas.width = mask.w;
+  canvas.height = mask.h;
+  var ctx = null;
+  try { ctx = canvas.getContext && canvas.getContext('2d'); } catch (e) { ctx = null; }
+  if (!ctx) return false;
+  try {
+    var img = ctx.createImageData(mask.w, mask.h);
+    for (var i = 0; i < mask.gray.length; i++) {
+      img.data[i * 4] = 235;
+      img.data[i * 4 + 1] = 40;
+      img.data[i * 4 + 2] = 40;
+      img.data[i * 4 + 3] = Math.round(mask.gray[i] * 0.55);
+    }
+    ctx.putImageData(img, 0, 0);
+    return true;
+  } catch (e) { return false; }
+}
+
+/** Coordonnées MASK d'un évènement souris sur le canvas (null si hors cadre). */
+function galleryEditorMaskCoords(canvas, ev) {
+  if (!canvas || !ev) return null;
+  var rect = null;
+  try { rect = canvas.getBoundingClientRect(); } catch (e) { rect = null; }
+  if (!rect || !rect.width || !rect.height) return null;
+  var x = (ev.clientX - rect.left) * (canvas.width / rect.width);
+  var y = (ev.clientY - rect.top) * (canvas.height / rect.height);
+  if (!isFinite(x) || !isFinite(y)) return null;
+  return { x: x, y: y };
+}
+
+/** Branche les évènements de dessin du canvas de masque (une seule fois). */
+function galleryBindMaskCanvas() {
+  var canvas = galleryById('gallery-editor-mask-canvas');
+  if (!canvas) return;
+  if (!canvas.__galleryMaskBound) {
+    canvas.__galleryMaskBound = true;
+    var ed = galleryState.editor;
+    var down = function (ev) {
+      var p = galleryEditorMaskCoords(canvas, ev);
+      if (!p) return;
+      var id = ed.activeMaskId;
+      if (!id || !ed.masks[id]) return;
+      ed.maskDragging = true;
+      ed.maskDragLast = p;
+      var painted = galleryEditorMaskPaintAt(p.x, p.y);
+      ed.lastMaskPaint = {
+        id: String(id),
+        points: [{ x: p.x, y: p.y }],
+        painted: painted,
+        erase: !!(ed.maskTool && ed.maskTool.erase),
+      };
+      if (ev.preventDefault) ev.preventDefault();
+    };
+    var move = function (ev) {
+      if (!ed.maskDragging || !ed.maskDragLast) return;
+      var p = galleryEditorMaskCoords(canvas, ev);
+      if (!p) return;
+      var painted = galleryEditorMaskPaintStroke(ed.maskDragLast.x, ed.maskDragLast.y, p.x, p.y);
+      if (ed.lastMaskPaint) {
+        ed.lastMaskPaint.points.push({ x: p.x, y: p.y });
+        ed.lastMaskPaint.painted += painted;
+      }
+      ed.maskDragLast = p;
+      if (ev.preventDefault) ev.preventDefault();
+    };
+    var up = function () {
+      ed.maskDragging = false;
+      ed.maskDragLast = null;
+    };
+    var hasPointer = (typeof window !== 'undefined' && typeof window.PointerEvent !== 'undefined');
+    if (hasPointer) {
+      canvas.addEventListener('pointerdown', down);
+      canvas.addEventListener('pointermove', move);
+      canvas.addEventListener('pointerup', up);
+      canvas.addEventListener('pointerleave', up);
+    } else {
+      canvas.addEventListener('mousedown', down);
+      canvas.addEventListener('mousemove', move);
+      canvas.addEventListener('mouseup', up);
+      canvas.addEventListener('mouseleave', up);
+    }
+  }
+  // La surimpression et l'image de fond sont (re)posées à chaque rendu.
+  galleryEditorMaskOverlay();
+}
+
+/* ── Panneau « Masques » ─────────────────────────────────────────────────── */
+
+function galleryRenderEditorMasks() {
+  var ed = galleryState.editor;
+  var host = galleryById('gallery-editor-masks');
+  if (!host) return;
+  while (host.firstChild) host.removeChild(host.firstChild);
+  if (!ed.open) { host.classList.add('hidden'); return; }
+  host.classList.remove('hidden');
+  if (ed.loading || ed.error) return;
+
+  var cap = galleryEditCapability() || {};
+  var maxMasks = Number(cap.max_masks);
+  var controls = galleryEditorMaskControls(ed.draft);
+  var maxReached = isFinite(maxMasks) && maxMasks > 0 && controls.length >= maxMasks;
+
+  var head = document.createElement('p');
+  head.className = 'gallery-editor-masks-head';
+  var title = document.createElement('span');
+  title.className = 'gallery-editor-masks-title';
+  title.textContent = 'Masques' + (controls.length ? ' (' + controls.length
+    + (isFinite(maxMasks) && maxMasks > 0 ? ' / ' + maxMasks : '') + ')' : '');
+  head.appendChild(title);
+  host.appendChild(head);
+
+  var help = galleryEditorMessage(
+    'Les réglages s\'appliquent à l\'intérieur de chaque masque. Le feather adoucit le bord.');
+  host.appendChild(help);
+
+  // Outils : pinceau / gomme / taille.
+  var tools = document.createElement('div');
+  tools.className = 'gallery-editor-mask-tools';
+  var tool = ed.maskTool || { size: GALLERY_EDITOR_MASK_SIZE_DEFAULT, erase: false };
+  var brush = document.createElement('button');
+  brush.type = 'button';
+  brush.className = 'gallery-action-btn gallery-editor-mask-tool' + (!tool.erase ? ' is-active' : '');
+  brush.setAttribute('data-mask-tool', 'brush');
+  brush.textContent = '✎ Pinceau';
+  brush.title = 'Pinceau : ajoute de la zone masquée';
+  brush.setAttribute('aria-pressed', tool.erase ? 'false' : 'true');
+  brush.addEventListener('click', function () {
+    ed.maskTool.erase = false;
+    galleryRenderEditorMasks();
+  });
+  var eraser = document.createElement('button');
+  eraser.type = 'button';
+  eraser.className = 'gallery-action-btn gallery-editor-mask-tool' + (tool.erase ? ' is-active' : '');
+  eraser.setAttribute('data-mask-tool', 'erase');
+  eraser.textContent = '⌫ Gomme';
+  eraser.title = 'Gomme : retire de la zone masquée';
+  eraser.setAttribute('aria-pressed', tool.erase ? 'true' : 'false');
+  eraser.addEventListener('click', function () {
+    ed.maskTool.erase = true;
+    galleryRenderEditorMasks();
+  });
+  tools.appendChild(brush);
+  tools.appendChild(eraser);
+
+  var sizeLabel = document.createElement('label');
+  sizeLabel.className = 'gallery-editor-slider-label';
+  sizeLabel.textContent = 'Taille';
+  var sizeInput = document.createElement('input');
+  sizeInput.type = 'range';
+  sizeInput.className = 'gallery-editor-slider';
+  sizeInput.setAttribute('data-mask-size', '1');
+  sizeInput.min = String(GALLERY_EDITOR_MASK_SIZE_MIN);
+  sizeInput.max = String(GALLERY_EDITOR_MASK_SIZE_MAX);
+  sizeInput.step = String(GALLERY_EDITOR_MASK_SIZE_STEP);
+  sizeInput.value = String(galleryEditorMaskSize(tool));
+  sizeInput.title = 'Taille du pinceau en pixels du masque';
+  sizeInput.setAttribute('aria-label', sizeInput.title);
+  var sizeOut = document.createElement('span');
+  sizeOut.className = 'gallery-editor-slider-value';
+  sizeOut.textContent = galleryEditorMaskSize(tool) + ' px';
+  sizeInput.addEventListener('input', function () {
+    var v = Number(sizeInput.value);
+    if (!isFinite(v)) return;
+    ed.maskTool.size = v;
+    sizeOut.textContent = v + ' px';
+  });
+  tools.appendChild(sizeLabel);
+  tools.appendChild(sizeInput);
+  tools.appendChild(sizeOut);
+  host.appendChild(tools);
+
+  // Liste des masques du brouillon.
+  for (var i = 0; i < controls.length; i++) {
+    var ctrl = controls[i];
+    var id = String(ctrl.id || '');
+    var local = ed.masks[id] || null;
+    var row = document.createElement('div');
+    row.className = 'gallery-editor-mask-row'
+      + (String(ed.activeMaskId) === id ? ' is-active' : '');
+    row.setAttribute('data-mask-id', id);
+    var name = document.createElement('span');
+    name.className = 'gallery-editor-mask-name';
+    name.textContent = id;
+    row.appendChild(name);
+    // Bouton « dessiner » : sélectionne un masque dont on a les PIXELS. Pour un
+    // masque SERVEUR (aucun pixel local), le clic CHARGE son PNG
+    // (`GET /api/media/<id>/edits/masks/<maskId>`) puis le rend dessinable.
+    // Désactivé = toujours EXPLIQUÉ : chargement en cours, PNG illisible, ou
+    // masque déjà en cours de dessin.
+    var pending = !!(ed.maskLoadPending && ed.maskLoadPending[id]);
+    var loadErr = (ed.maskLoadError && ed.maskLoadError[id]) || '';
+    var isActive = String(ed.activeMaskId) === id;
+    var serverMask = !local && !!ctrl.file;
+    var pick = document.createElement('button');
+    pick.type = 'button';
+    pick.className = 'gallery-action-btn gallery-editor-mask-pick';
+    pick.textContent = '✎ Dessiner';
+    pick.disabled = pending || isActive || (!local && (!serverMask || !!loadErr));
+    pick.title = pending
+      ? 'Chargement du masque depuis le serveur…'
+      : (isActive
+        ? 'Masque en cours de dessin'
+        : (loadErr
+          ? "Masque du serveur illisible (" + loadErr
+            + ") : impossible de le redessiner ici (feather et suppression restent possibles)"
+          : (local
+            ? 'Dessiner sur ce masque'
+            : (serverMask
+              ? 'Charger ce masque du serveur et le redessiner ici'
+              : "Masque sans pixels ni fichier serveur : suppression seulement"))));
+    pick.setAttribute('aria-label', pick.title);
+    if (!pick.disabled) {
+      pick.addEventListener('click', function () {
+        var mid = pick.getAttribute('data-mask-pick');
+        if (galleryState.editor.masks[mid]) galleryEditorSelectMask(mid);
+        else galleryEditorLoadServerMask(mid);
+      });
+    }
+    pick.setAttribute('data-mask-pick', id);
+    row.appendChild(pick);
+    // Feather (0..64).
+    var featherInput = document.createElement('input');
+    featherInput.type = 'range';
+    featherInput.className = 'gallery-editor-slider';
+    featherInput.setAttribute('data-mask-feather', id);
+    featherInput.min = '0';
+    featherInput.max = String(GALLERY_EDITOR_MASK_FEATHER_MAX);
+    featherInput.step = '1';
+    var featherVal = Number(ctrl.value) || 0;
+    featherInput.value = String(featherVal);
+    featherInput.title = 'Feather du masque (0 à ' + GALLERY_EDITOR_MASK_FEATHER_MAX + ' px)';
+    featherInput.setAttribute('aria-label', featherInput.title);
+    var featherOut = document.createElement('span');
+    featherOut.className = 'gallery-editor-slider-value';
+    featherOut.textContent = featherVal + ' px';
+    featherInput.addEventListener('input', function () {
+      var v = Number(featherInput.value);
+      if (!isFinite(v)) return;
+      galleryEditorSetMaskFeather(featherInput.getAttribute('data-mask-feather'), v);
+      featherOut.textContent = v + ' px';
+    });
+    row.appendChild(featherInput);
+    row.appendChild(featherOut);
+    // Suppression du masque (le backend supprime le PNG orphelin au PUT).
+    var del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'gallery-action-btn gallery-editor-mask-remove';
+    del.setAttribute('data-mask-remove', id);
+    del.textContent = '✕';
+    del.title = 'Retirer ce masque (son PNG sera supprimé du stockage à l\'enregistrement)';
+    del.setAttribute('aria-label', del.title);
+    del.addEventListener('click', function () {
+      galleryEditorRemoveMask(del.getAttribute('data-mask-remove'));
+    });
+    row.appendChild(del);
+    host.appendChild(row);
+
+    // Ligne d'information pour un masque local (pixels locaux, à envoyer).
+    if (local) {
+      var meta = document.createElement('p');
+      meta.className = 'gallery-editor-mask-meta';
+      meta.setAttribute('data-mask-meta', id);
+      meta.textContent = local.w + '×' + local.h + ' px — dessin local'
+        + (String(ed.activeMaskId) === id ? ' (actif)' : '');
+      host.appendChild(meta);
+    } else if (ctrl.file) {
+      var meta2 = document.createElement('p');
+      meta2.className = 'gallery-editor-mask-meta';
+      meta2.setAttribute('data-mask-meta', id);
+      meta2.textContent = 'fichier ' + String(ctrl.file) + ' — pas encore chargé ici';
+      host.appendChild(meta2);
+    }
+  }
+
+  // Bouton « Nouveau masque » : jamais muet — désactivé = expliqué.
+  var add = document.createElement('button');
+  add.type = 'button';
+  add.className = 'gallery-action-btn gallery-editor-mask-add';
+  add.setAttribute('data-mask-add', '1');
+  add.textContent = '＋ Nouveau masque';
+  var srcOk = !!(ed.source && ed.source.status === 'ready' && ed.source.w && ed.source.h);
+  add.disabled = maxReached || !srcOk;
+  add.title = maxReached
+    ? ('Maximum de ' + maxMasks + ' masque' + (maxMasks > 1 ? 's' : '') + ' atteint')
+    : (!srcOk ? "Image source non chargée : impossible de dessiner un masque"
+      : 'Créer un masque et le dessiner à la souris');
+  add.setAttribute('aria-label', add.title);
+  if (!add.disabled) add.addEventListener('click', function () { galleryEditorAddMask(); });
+  host.appendChild(add);
+
+  // Message de dépassement (max_masks / max_mask_side / max_mask_bytes).
+  if (ed.maskLimitError) {
+    var err = galleryEditorMessage(ed.maskLimitError, 'error');
+    err.setAttribute('role', 'alert');
+    host.appendChild(err);
+  }
+
+  galleryBindMaskCanvas();
+}
+
+function galleryEditorMaskSize(tool) {
+  var v = Number(tool && tool.size);
+  return (isFinite(v) && v > 0) ? v : GALLERY_EDITOR_MASK_SIZE_DEFAULT;
+}
+
+/* ── P3b : construction des CURSEURS depuis CONTROLS_EXPORT ──────────────── */
+
+/** Nombre de curseur arrondi (évite 0.05 × 100 = 5.000000000000001). */
+function galleryEditorSliderNumber(v) {
+  var n = Number(v);
+  if (!isFinite(n)) return 0;
+  return Math.round(n * 1e6) / 1e6;
+}
+
+function galleryEditorSliderRow(def, zone) {
+  var scale = (typeof def.displayScale === 'number' && def.displayScale > 0) ? def.displayScale : 1;
+  var row = document.createElement('div');
+  row.className = 'gallery-editor-slider-row';
+  var label = document.createElement('label');
+  label.className = 'gallery-editor-slider-label';
+  var input = document.createElement('input');
+  input.type = 'range';
+  input.className = 'gallery-editor-slider';
+  input.id = 'gallery-editor-slider-' + def.id + (zone ? '-' + zone : '');
+  label.setAttribute('for', input.id);
+  label.textContent = zone ? galleryEditZoneLabel(zone) : galleryEditControlLabel(def.id);
+  input.setAttribute('data-edit-type', def.id);
+  if (zone) input.setAttribute('data-edit-zone', zone);
+  // BORNES issues de CONTROLS_EXPORT (valeur MODÈLE × displayScale) — jamais
+  // recopiées, jamais les unités ×100 du pack ComfyUI.
+  input.min = String(galleryEditorSliderNumber(def.min * scale));
+  input.max = String(galleryEditorSliderNumber(def.max * scale));
+  input.step = String(galleryEditorSliderNumber((def.step || 1) * scale));
+  input.title = galleryEditControlLabel(def.id)
+    + (zone ? ' — ' + galleryEditZoneLabel(zone) : '')
+    + ' (' + galleryEditNumber(def.min) + ' à ' + galleryEditNumber(def.max)
+    + (def.unit || '') + ' en valeur modèle)';
+  input.setAttribute('aria-label', input.title);
+  var model = galleryEditorDraftValue(galleryState.editor.draft, def, zone);
+  input.value = String(galleryEditorSliderNumber(model * scale));
+  var readout = document.createElement('span');
+  readout.className = 'gallery-editor-slider-value';
+  readout.textContent = galleryEditNumber(galleryEditorSliderNumber(model * scale)) + (def.unit || '');
+  input.addEventListener('input', function () {
+    var shown = Number(input.value);
+    if (!isFinite(shown)) return;
+    var modelValue = shown / scale;
+    galleryEditorSetControlValue(def, zone, modelValue);
+    readout.textContent = galleryEditNumber(galleryEditorSliderNumber(shown)) + (def.unit || '');
+    // Aperçu LOCAL debouncé : AUCUN appel serveur par mouvement.
+    galleryEditorScheduleLive();
+  });
+  row.appendChild(label);
+  row.appendChild(input);
+  row.appendChild(readout);
+  return row;
+}
+
+function galleryEditorSliderCard(def) {
+  var card = document.createElement('section');
+  card.className = 'gallery-editor-control';
+  card.setAttribute('data-control-type', def.id);
+  var head = document.createElement('p');
+  head.className = 'gallery-editor-control-head';
+  var name = document.createElement('span');
+  name.className = 'gallery-editor-control-name';
+  name.textContent = galleryEditControlLabel(def.id);
+  head.appendChild(name);
+  var idTag = document.createElement('span');
+  idTag.className = 'gallery-editor-control-id';
+  idTag.textContent = def.id;
+  head.appendChild(idTag);
+  card.appendChild(head);
+  var exp = galleryEditorExport() || {};
+  if (def.model === 'zones') {
+    var zoneKeys = Array.isArray(exp.zoneKeys) ? exp.zoneKeys : [];
+    for (var i = 0; i < zoneKeys.length; i++) card.appendChild(galleryEditorSliderRow(def, zoneKeys[i]));
+  } else {
+    card.appendChild(galleryEditorSliderRow(def, ''));
+  }
+  return card;
+}
+
+/* ── P3b : pied d'actions (enregistrer / réinitialiser / supprimer) ──────── */
+
+function galleryEditorButton(action, label, title, disabled, onClick) {
+  var btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'gallery-action-btn gallery-editor-action';
+  btn.setAttribute('data-editor-action', action);
+  btn.textContent = label;
+  btn.title = title;
+  btn.setAttribute('aria-label', title);
+  btn.disabled = !!disabled;
+  if (!disabled) btn.addEventListener('click', onClick);
+  return btn;
+}
+
+function galleryRenderEditorFooter() {
+  var ed = galleryState.editor;
+  var host = galleryById('gallery-editor-footer');
+  if (!host) return;
+  while (host.firstChild) host.removeChild(host.firstChild);
+  if (!ed.open) { host.classList.add('hidden'); return; }
+  host.classList.remove('hidden');
+
+  if (ed.saveError) {
+    var err = document.createElement('p');
+    err.className = 'gallery-editor-msg gallery-editor-msg--error';
+    err.setAttribute('role', 'alert');
+    err.textContent = ed.saveError;
+    host.appendChild(err);
+  }
+
+  var busy = ed.saving || ed.deleting;
+  var row = document.createElement('div');
+  row.className = 'gallery-editor-footer-row';
+
+  // Enregistrer : désactivé SANS modification (expliqué), jamais muet.
+  var saveDisabled = busy || !ed.dirty || ed.loading || !!ed.error;
+  var saveTitle = ed.saving ? 'Enregistrement en cours…'
+    : (ed.loading ? "Chargement de l'édition en cours…"
+      : (ed.error ? 'Édition indisponible : impossible d\'enregistrer'
+        : (!ed.dirty ? 'Aucune modification à enregistrer — déplacez un curseur d\'abord'
+          : 'Enregistrer les réglages sur le serveur (l\'original n\'est jamais modifié)')));
+  row.appendChild(galleryEditorButton('save', ed.saving ? 'Enregistrement…' : 'Enregistrer',
+    saveTitle, saveDisabled, function () { galleryEditorSave(); }));
+
+  // Réinitialiser les réglages (LOCAL, non enregistré).
+  var resetTitle = ed.dirty ? 'Remettre tous les curseurs au neutre (non enregistré)'
+    : 'Réinitialiser les réglages (local, non enregistré)';
+  row.appendChild(galleryEditorButton('reset', '↶ Réinitialiser', resetTitle,
+    busy || ed.loading || !!ed.error, function () { galleryEditorResetDraft(); }));
+
+  // Supprimer l'édition enregistrée (DELETE avec confirmation).
+  var delDisabled = busy || ed.loading || !ed.serverHasEdits;
+  var delTitle = ed.deleting ? 'Suppression en cours…'
+    : (!ed.serverHasEdits ? 'Aucune édition enregistrée à supprimer'
+      : "Supprimer l'édition enregistrée (l'original est conservé)");
+  row.appendChild(galleryEditorButton('delete', '✖ Supprimer l\'édition', delTitle,
+    delDisabled, function () { galleryEditorRequestDelete(); }));
+
+  host.appendChild(row);
+}
+
+/* ── Rendu du panneau ─────────────────────────────────────────────────────── */
+
+function galleryRenderEditor() {
+  var ed = galleryState.editor;
+  var item = ed.item;
+  if (!ed.open || !item) return;
+  var fnEl = galleryById('gallery-editor-filename');
+  if (fnEl) fnEl.textContent = item.filename ? String(item.filename) : ('média ' + item.id);
+  var modeEl = galleryById('gallery-editor-mode');
+  if (modeEl) {
+    modeEl.textContent = "Édition : déplacez les curseurs — l'aperçu local est immédiat, "
+      + "rien n'est enregistré avant « Enregistrer ». L'original n'est jamais écrasé.";
+  }
+  galleryRenderEditorState();
+  galleryRenderEditorControls();
+  galleryRenderEditorPreview();
+  galleryRenderEditorFooter();
+  galleryRenderEditorLiveNote();
+}
+
+function galleryRenderEditorState() {
+  var ed = galleryState.editor;
+  var el = galleryById('gallery-editor-state');
+  if (!el) return;
+  var parts = [];
+  if (ed.loading) parts.push("Chargement de l'édition…");
+  else if (ed.error) parts.push('Édition indisponible');
+  else if (!ed.serverHasEdits) parts.push('Aucune édition enregistrée');
+  else parts.push('Édition enregistrée — révision ' + ed.rev);
+  var rs = ed.serverRender && ed.serverRender.status;
+  if (!ed.loading && !ed.error && rs && ed.serverHasEdits) {
+    if (rs === 'ready') parts.push('rendu prêt');
+    else if (rs === 'pending' || rs === 'running') parts.push('rendu en cours');
+    else if (rs === 'error') parts.push('rendu en échec');
+  }
+  if (ed.dirty) parts.push('modifications non enregistrées');
+  el.textContent = parts.join(' • ');
+  el.classList.toggle('gallery-editor-state--error', !!ed.error);
+}
+
+function galleryRenderEditorControls() {
+  var ed = galleryState.editor;
+  var host = galleryById('gallery-editor-controls');
+  if (!host) return;
+  while (host.firstChild) host.removeChild(host.firstChild);
+  if (ed.loading) {
+    host.appendChild(galleryEditorMessage("Chargement de l'édition…"));
+    return;
+  }
+  if (ed.error) {
+    host.appendChild(galleryEditorMessage(ed.error, 'error'));
+    return;
+  }
+  if (!ed.draft) ed.draft = galleryEditorEmptyDraft();
+  // CURSEURS générés depuis CONTROLS_EXPORT : types tonaux (4 bandes chacun) +
+  // types spatiaux (une valeur). Aucune borne n'est recopiée ici.
+  var defs = galleryEditorSliderDefs();
+  if (!defs.length) {
+    host.appendChild(galleryEditorMessage(
+      "Contrôles indisponibles : la brique image-editor n'expose pas CONTROLS_EXPORT.", 'error'));
+    return;
+  }
+  for (var i = 0; i < defs.length; i++) host.appendChild(galleryEditorSliderCard(defs[i]));
+  galleryRenderEditorMasks();
+}
+
+function galleryRenderEditorPreview() {
+  var ed = galleryState.editor;
+  var host = galleryById('gallery-editor-preview');
+  var wrap = galleryById('gallery-editor-live-wrap');
+  var maskWrap = galleryById('gallery-editor-mask-wrap');
+  var p = ed.preview;
+  var item = ed.item;
+  // MODE MASQUE : un masque est actif (et ses pixels locaux existent) → la
+  // surface de dessin (image + canvas) remplace l'aperçu.
+  var showMask = !!(ed.open && ed.activeMaskId && ed.masks[ed.activeMaskId]);
+  if (maskWrap) maskWrap.classList.toggle('hidden', !showMask);
+  // Aperçu LOCAL (brouillon modifié + rendu client prêt) : il REMPLACE l'aperçu
+  // serveur le temps du réglage — aucun appel réseau par mouvement.
+  var showLive = !showMask && !!(ed.open && ed.dirty && ed.source && ed.source.status === 'ready'
+    && ed.live && ed.live.status === 'ready');
+  if (wrap) wrap.classList.toggle('hidden', !showLive);
+  if (host) host.classList.toggle('hidden', showLive || showMask);
+  if (showMask) {
+    galleryEditorMaskOverlay();
+    return;
+  }
+  if (!host) return;
+  while (host.firstChild) host.removeChild(host.firstChild);
+  if (showLive) return;
+  if (ed.loading) { host.appendChild(galleryEditorMessage("Chargement de l'aperçu…")); return; }
+  if (ed.error) { host.appendChild(galleryEditorMessage(ed.error, 'error')); return; }
+  if (p.status === 'ready' || p.status === 'original') {
+    var img = document.createElement('img');
+    img.className = 'gallery-editor-img';
+    img.alt = (item && item.filename) ? String(item.filename) : 'Aperçu';
+    img.draggable = false;
+    img.src = (p.status === 'original') ? galleryDownloadUrl(item) : p.url;
+    host.appendChild(img);
+    if (p.status === 'ready') {
+      var note = document.createElement('p');
+      note.className = 'gallery-editor-preview-note';
+      note.textContent = "Aperçu de l'édition (rendu serveur)";
+      host.appendChild(note);
+    }
+    return;
+  }
+  if (p.status === 'pending') {
+    host.appendChild(galleryEditorMessage(
+      "Rendu de l'édition en cours… (tentative " + p.retries + ' sur '
+      + GALLERY_PREVIEW_MAX_RETRY + ')', 'pending'));
+    return;
+  }
+  if (p.status === 'loading') {
+    host.appendChild(galleryEditorMessage("Rendu de l'édition en cours…", 'pending'));
+    return;
+  }
+  if (p.status === 'timeout') {
+    host.appendChild(galleryEditorMessage(
+      'Le rendu prend plus de temps que prévu (' + GALLERY_PREVIEW_MAX_RETRY
+      + ' tentatives).', 'error'));
+    host.appendChild(galleryEditorRetryButton());
+    return;
+  }
+  if (p.status === 'error') {
+    host.appendChild(galleryEditorMessage(p.error || "Le rendu de l'édition a échoué.", 'error'));
+    host.appendChild(galleryEditorRetryButton());
+    return;
+  }
+  host.appendChild(galleryEditorMessage('Aucun aperçu.'));
+}
+
+/* ── Visionneuse : média IMAGE édité (statut /preview lu réellement) ─────── */
+
+/**
+ * Rend l'image ÉDITÉE dans la visionneuse en lisant le statut de /preview :
+ *   - 200 → image rendue (Blob URL) ;
+ *   - 202 → état « rendu en cours » + RÉESSAI BORNÉ (jamais un spinner éternel,
+ *           au-delà : message + bouton « Réessayer » fonctionnel) ;
+ *   - 503 → message d'erreur renvoyé par le serveur + « Réessayer ».
+ * `onReady` est appelé dès qu'un contenu est affiché (spinner levé).
+ */
+function galleryLightboxRenderEdited(ctx, item) {
+  var container = ctx.container;
+  var shell = document.createElement('div');
+  shell.className = 'gallery-lightbox-edited';
+  var status = document.createElement('p');
+  status.className = 'gallery-lightbox-status';
+  status.setAttribute('role', 'status');
+  status.textContent = "Rendu de l'édition en cours…";
+  var img = document.createElement('img');
+  img.className = 'gallery-lightbox-img';
+  img.draggable = false;
+  img.alt = item.filename || '';
+  img.style.display = 'none';
+  shell.appendChild(status);
+  shell.appendChild(img);
+  container.appendChild(shell);
+
+  var destroyed = false;
+  var timer = null;
+  var token = 0;
+  var retries = 0;
+  var urlFromBlob = false;
+
+  function setStatus(text, isError) {
+    status.textContent = text;
+    status.classList.toggle('gallery-lightbox-status--error', !!isError);
+    status.style.display = '';
+  }
+
+  function retryButton() {
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'gallery-lightbox-retry';
+    btn.textContent = '↻ Réessayer';
+    btn.title = "Relancer la demande d'aperçu";
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (destroyed) return;
+      if (btn.parentNode) btn.parentNode.removeChild(btn);
+      retries = 0;
+      attempt();
+    });
+    return btn;
+  }
+
+  function attempt() {
+    if (destroyed) return;
+    if (timer) { clearTimeout(timer); timer = null; }
+    token += 1;
+    var myToken = token;
+    // Signale la vue PRÊTE dès qu'un contenu est affiché : l'attente n'est
+    // jamais un spinner éternel.
+    ctx.onReady({});
+    setStatus(retries > 0
+      ? ("Rendu de l'édition en cours… (tentative " + retries + ' sur '
+         + GALLERY_PREVIEW_MAX_RETRY + ')')
+      : "Rendu de l'édition en cours…", false);
+    galleryFetchPreview(item).then(function (r) {
+      if (destroyed || myToken !== token) {
+        if (r && r.fromBlob && r.url) galleryPreviewRevokeUrl(r.url);
+        return;
+      }
+      if (r.state === 'ready') {
+        status.style.display = 'none';
+        img.style.display = '';
+        img.onload = function () {
+          if (destroyed) return;
+          ctx.onReady({ width: img.naturalWidth, height: img.naturalHeight });
+        };
+        img.onerror = function () {
+          if (destroyed) return;
+          img.style.display = 'none';
+          setStatus("L'aperçu édité n'a pas pu être affiché.", true);
+        };
+        img.src = r.url;
+        urlFromBlob = !!r.fromBlob;
+        return;
+      }
+      if (r.state === 'pending') {
+        if (retries < GALLERY_PREVIEW_MAX_RETRY) {
+          retries += 1;
+          setStatus("Rendu de l'édition en cours… (tentative " + retries + ' sur '
+            + GALLERY_PREVIEW_MAX_RETRY + ')', false);
+          timer = setTimeout(function () {
+            timer = null;
+            attempt();
+          }, galleryPreviewRetryMs());
+          if (timer && typeof timer.unref === 'function') timer.unref();
+        } else {
+          setStatus('Le rendu prend plus de temps que prévu.', true);
+          shell.appendChild(retryButton());
+        }
+        return;
+      }
+      setStatus(r.error || "Le rendu de l'édition a échoué.", true);
+      shell.appendChild(retryButton());
+    });
+  }
+
+  attempt();
+
+  return {
+    el: img,
+    destroy: function () {
+      destroyed = true;
+      token += 1;
+      if (timer) { clearTimeout(timer); timer = null; }
+      img.onload = null;
+      img.onerror = null;
+      if (urlFromBlob && img.src) galleryPreviewRevokeUrl(img.src);
+      img.removeAttribute('src');
+      if (shell.parentNode) shell.parentNode.removeChild(shell);
+    },
+  };
+}
+
 /* ── Export (tests headless + accès interne) ─────────────────────────────── */
 
 window.AppGallery = {
@@ -5537,6 +8306,59 @@ window.AppGallery = {
   thumbRetryUrl: galleryThumbRetryUrl,
   downloadUrl: galleryDownloadUrl,
   mediaUrl: galleryMediaUrl,
+  // ÉDITION D'IMAGE (P3) : aperçu édité + panneau plein écran (lecture seule
+  // en P3a). Helpers purs, requête /edits et bascule /preview exposés pour les
+  // tests headless.
+  previewUrl: galleryPreviewUrl,
+  imageUrl: galleryImageUrl,
+  fetchPreview: galleryFetchPreview,
+  editCapability: galleryEditCapability,
+  editAvailability: galleryEditAvailability,
+  editControlsSummary: galleryEditControlsSummary,
+  editControlLabel: galleryEditControlLabel,
+  editZoneLabel: galleryEditZoneLabel,
+  primeEditCapabilities: galleryPrimeEditCapabilities,
+  openEditor: galleryOpenEditor,
+  closeEditor: galleryCloseEditor,
+  editorLoadEdits: galleryEditorLoadEdits,
+  renderEditor: galleryRenderEditor,
+  editsRequest: galleryEditsRequest,
+  editorSave: galleryEditorSave,
+  editorRequestDelete: galleryEditorRequestDelete,
+  editorDeleteEdits: galleryEditorDeleteEdits,
+  editorResetDraft: galleryEditorResetDraft,
+  editorPollRender: galleryEditorPollRender,
+  editorApplyLivePreview: galleryEditorApplyLivePreview,
+  editorSetControlValue: galleryEditorSetControlValue,
+  editorDraftValue: galleryEditorDraftValue,
+  editorCloneEdits: galleryEditorCloneEdits,
+  editorEmptyDraft: galleryEditorEmptyDraft,
+  editorSliderDefs: galleryEditorSliderDefs,
+  editorSaveMessage: galleryEditorSaveMessage,
+  editorErrorMessage: galleryEditorErrorMessage,
+  applyItemEditState: galleryApplyItemEditState,
+  // P3c : masques au pinceau (modèle, dessin pur, encodeur PNG mode L, bornes).
+  editorMaskControls: galleryEditorMaskControls,
+  editorLogicalFromDoc: galleryEditorLogicalFromDoc,
+  editorRenderControlsDoc: galleryEditorRenderControlsDoc,
+  editorAddMask: galleryEditorAddMask,
+  editorRemoveMask: galleryEditorRemoveMask,
+  editorSelectMask: galleryEditorSelectMask,
+  editorSetMaskFeather: galleryEditorSetMaskFeather,
+  editorMaskPng: galleryEditorMaskPng,
+  editorMaskLimitError: galleryEditorMaskLimitError,
+  editorMasksPayload: galleryEditorMasksPayload,
+  editorMaskPaintAt: galleryEditorMaskPaintAt,
+  editorMaskPaintStroke: galleryEditorMaskPaintStroke,
+  // P3c : PNG d'un masque SERVEUR relu par le canvas (route dédiée).
+  editorMaskUrl: galleryEditorMaskUrl,
+  editorDecodeMaskPng: galleryEditorDecodeMaskPng,
+  editorLoadServerMask: galleryEditorLoadServerMask,
+  maskPaintDot: galleryMaskPaintDot,
+  maskPaintLine: galleryMaskPaintLine,
+  encodeMaskPng: galleryEncodeMaskPng,
+  pngDataUrl: galleryPngDataUrl,
+  bytesToBase64: galleryBytesToBase64,
   // EXPORT (format de fichier + qualité) : helpers purs + état/persistance.
   exportUrl: galleryExportUrl,
   exportUrlFor: galleryExportUrlFor,
@@ -5680,6 +8502,16 @@ window.AppGallery = {
     VIEW_MODE_CLASS: GALLERY_VIEW_MODE_CLASS,
     THUMB_SIZES: GALLERY_THUMB_SIZES.slice(),
     SEARCH_DEBOUNCE: GALLERY_SEARCH_DEBOUNCE,
+    PREVIEW_RETRY_MS: GALLERY_PREVIEW_RETRY_MS,
+    PREVIEW_MAX_RETRY: GALLERY_PREVIEW_MAX_RETRY,
+    EDITOR_PREVIEW_DEBOUNCE: GALLERY_EDITOR_PREVIEW_DEBOUNCE,
+    EDITOR_PREVIEW_MAX_SIDE: GALLERY_EDITOR_PREVIEW_MAX_SIDE,
+    EDITOR_RENDER_POLL_MS: GALLERY_EDITOR_RENDER_POLL_MS,
+    EDITOR_RENDER_POLL_MAX: GALLERY_EDITOR_RENDER_POLL_MAX,
+    EDITOR_MASK_FEATHER_MAX: GALLERY_EDITOR_MASK_FEATHER_MAX,
+    EDITOR_MASK_SIZE_MIN: GALLERY_EDITOR_MASK_SIZE_MIN,
+    EDITOR_MASK_SIZE_MAX: GALLERY_EDITOR_MASK_SIZE_MAX,
+    EDITOR_MASK_SIZE_DEFAULT: GALLERY_EDITOR_MASK_SIZE_DEFAULT,
     THUMB_RETRY_MS: GALLERY_THUMB_RETRY_MS,
     THUMB_PENDING_MS: GALLERY_THUMB_PENDING_MS,
     POLL_MS: GALLERY_POLL_MS,
