@@ -80,6 +80,9 @@ from routes.keywords import *
 from routes.librarian import *
 from routes.llm_config import *
 from routes.media import *
+# Éditeur d'images EXTERNE (miniPaint vendoré, version pinnée) : sert
+# /minipaint/* avec sa propre CSP + expose ses réglages. Hors frontend/.
+from routes.minipaint import *
 from routes.music3 import *
 from routes.presets import *
 from routes.preview import *

@@ -857,6 +857,10 @@ def _media_json(row, tag_rows=None):
         "status": row["status"],
         "trashed": row["status"] == "trashed",
         "trashed_at": row["trashed_at"] or "",
+        # MÉDIA DÉRIVÉ : id du média SOURCE dont celui-ci est issu (édition par
+        # l'outil externe miniPaint), ``None`` pour un média d'origine. Permet
+        # à l'UI de remonter à l'original sans requête supplémentaire.
+        "source_media_id": _row_get(row, "source_media_id"),
     }
 
 
@@ -2040,6 +2044,13 @@ def _purge_media_row(row):
         conn.execute("DELETE FROM media_tags WHERE media_id = ?", (row["id"],))
         # ÉDITION : même garde-fou (FK ``media_edits.media_id`` sans cascade).
         conn.execute("DELETE FROM media_edits WHERE media_id = ?", (row["id"],))
+        # MÉDIAS DÉRIVÉS (éditions miniPaint) : ils SURVIVENT à la purge de
+        # leur source (aucune FK, colonne simple). On coupe seulement le lien
+        # pour ne jamais laisser une référence pendante vers un id disparu.
+        conn.execute(
+            "UPDATE media_files SET source_media_id = NULL WHERE source_media_id = ?",
+            (row["id"],),
+        )
         conn.execute("DELETE FROM media_files WHERE id = ?", (row["id"],))
         conn.commit()
     finally:
@@ -2085,6 +2096,39 @@ def media_init():
     if not isinstance(prompt, str) or not isinstance(workflow, str):
         return jsonify({'error': 'prompt/workflow doivent être des chaînes'}), 400
 
+    # MÉDIA DÉRIVÉ (édition par l'outil externe miniPaint) : le client annonce
+    # le média SOURCE. L'original n'est JAMAIS écrasé — on crée une NOUVELLE
+    # ligne, rattachée à sa source par ``source_media_id``.
+    # Validation : source existante, accessible (propriétaire ou admin), de
+    # type image, et on n'accepte que kind=image de part et d'autre.
+    source_media_id = data.get('source_media_id')
+    if source_media_id is not None and source_media_id != '':
+        if isinstance(source_media_id, bool) or not isinstance(source_media_id, int):
+            return jsonify({'error': 'source_media_id invalide'}), 400
+        conn = get_db()
+        try:
+            src_row = conn.execute(
+                "SELECT * FROM media_files WHERE id = ?", (source_media_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        guard_err = _media_owner_guard(src_row, user_id)
+        if guard_err:
+            return guard_err
+        if src_row["kind"] != "image":
+            return jsonify({'error': 'source_media_id doit désigner une image'}), 400
+        if kind != "image":
+            return jsonify({'error': 'un média dérivé doit être de kind "image"'}), 400
+        # Héritage du CONTEXTE de la source : prompt et workflow sont recopiés
+        # côté serveur quand le client ne les fournit pas — la généalogie
+        # d'un média édité reste ainsi lisible sans effort du client.
+        if not prompt:
+            prompt = src_row["prompt_text"] or ''
+        if not workflow:
+            workflow = src_row["workflow_json"] or ''
+    else:
+        source_media_id = None
+
     upload_id = secrets.token_urlsafe(16)
     total_chunks = (size + CHUNK_SIZE - 1) // CHUNK_SIZE
 
@@ -2101,18 +2145,20 @@ def media_init():
             INSERT INTO media_files
                 (upload_id, user_id, subfolder, filename, ext, kind, size,
                  status, received_chunks, total_chunks, temp_path, final_path,
-                 prompt_text, workflow_json, has_prompt, has_workflow)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'uploading', 0, ?, ?, '', ?, ?, ?, ?)
+                 prompt_text, workflow_json, has_prompt, has_workflow,
+                 source_media_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'uploading', 0, ?, ?, '', ?, ?, ?, ?, ?)
         """, (upload_id, user_id, subfolder, filename, ext, kind, size,
               total_chunks, temp_path, prompt, workflow,
-              1 if prompt else 0, 1 if workflow else 0))
+              1 if prompt else 0, 1 if workflow else 0, source_media_id))
         media_id = cur.lastrowid
         conn.commit()
     finally:
         conn.close()
 
     logging.info(f"[media] Init upload {upload_id}: {filename}{ext} ({size} bytes, "
-                 f"{total_chunks} chunks, kind={kind}, user={user_id})")
+                 f"{total_chunks} chunks, kind={kind}, user={user_id}"
+                 + (f", source_media_id={source_media_id}" if source_media_id else "") + ")")
 
     return jsonify({
         'upload_id': upload_id,
@@ -3288,6 +3334,17 @@ def media_download(media_id):
     return response
 
 
+def _minipaint_capabilities():
+    """Bloc ``minipaint`` des capacités : délégué au module du vendor.
+
+    Import PARESSEUX : ``routes/minipaint.py`` ne dépend pas de ce module,
+    mais on garde l'ordre d'import d'``app.py`` (media avant minipaint)
+    totalement indifférent.
+    """
+    from routes.minipaint import minipaint_capabilities
+    return minipaint_capabilities()
+
+
 @app.route('/api/media/export/capabilities', methods=['GET'])
 def media_export_capabilities():
     """Capacités d'EXPORT exposées pour que l'UI ne mente jamais.
@@ -3355,6 +3412,10 @@ def media_export_capabilities():
             'max_mask_bytes': image_edits.CONTROL_LIMITS['maxMaskBytes'],
             'max_mask_side': image_edits.CONTROL_LIMITS['maxMaskSide'],
         },
+        # ÉDITION EXTERNE (miniPaint vendoré) : l'UI ne propose le bouton que
+        # sur ces faits — activé dans les réglages, vendor présent, URL de
+        # montage, langue, formats acceptés (cf. routes/minipaint.py).
+        'minipaint': _minipaint_capabilities(),
     })
 
 

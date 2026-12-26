@@ -492,6 +492,48 @@
                 </div>
               </div>
             </div>
+            <hr class="border-slate-200 dark:border-slate-700">
+            <!-- ÉDITION D'IMAGES (OUTIL EXTERNE) : réglages de miniPaint, le
+                 éditeur vendoré servi sur /minipaint/. TOUT est ici (jamais
+                 dans un fichier) : activer, où monter l'outil, sa langue. -->
+            <div>
+              <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-300 mb-2">Édition d'images (outil externe)</h3>
+              <p class="text-xs text-slate-400 mb-2">L'image part dans miniPaint (éditeur libre MIT, servi par ce serveur sur /minipaint/). À l'enregistrement, un NOUVEAU média dérivé est créé : l'original n'est jamais écrasé.</p>
+              <div class="space-y-2">
+                <label class="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300 cursor-pointer">
+                  <input type="checkbox" id="admin-minipaint-enabled" class="rounded accent-indigo-500"> Proposer l'édition externe dans la galerie
+                </label>
+                <div class="flex gap-2 items-center">
+                  <label class="text-xs text-slate-500 w-28 shrink-0">Chemin de montage</label>
+                  <input type="text" id="admin-minipaint-url" value="/minipaint/" placeholder="/minipaint/" class="flex-1 px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
+                </div>
+                <div class="flex gap-2 items-center">
+                  <label class="text-xs text-slate-500 w-28 shrink-0">Langue</label>
+                  <select id="admin-minipaint-lang" class="flex-1 px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
+                    <option value="fr" selected>Français</option>
+                    <option value="en-gb">English (UK)</option>
+                    <option value="de">Deutsch</option>
+                    <option value="es">Español</option>
+                    <option value="it">Italiano</option>
+                    <option value="nl">Nederlands</option>
+                    <option value="pt">Português</option>
+                    <option value="ru">Русский</option>
+                    <option value="ja">日本語</option>
+                    <option value="ko">한국어</option>
+                    <option value="zh">中文</option>
+                    <option value="tr">Türkçe</option>
+                    <option value="lt">Lietuvių</option>
+                    <option value="el">Ελληνικά</option>
+                    <option value="ar">العربية</option>
+                  </select>
+                </div>
+                <div class="flex gap-2 flex-wrap items-center">
+                  <button onclick="saveMinipaintConfig()" class="px-3 py-1.5 text-sm font-medium bg-indigo-600 text-white rounded-md hover:bg-indigo-500 transition">Sauvegarder</button>
+                  <span id="admin-minipaint-status" class="text-xs px-2 py-1 rounded bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-400">...</span>
+                  <span id="admin-minipaint-availability" class="text-xs text-slate-400"></span>
+                </div>
+              </div>
+            </div>
           </div>
 
           <!-- Tab: Embedding -->
@@ -1301,6 +1343,14 @@
                    la brique n'applique que le transform (zoom/pan/fit). -->
               <div id="gallery-editor-viewport" class="gallery-editor-viewport">
                 <img id="gallery-editor-image" class="gallery-editor-image" alt="" draggable="false">
+                <!-- APERÇU LOCAL (P-UI3b) : canvas d'AFFICHAGE superposé à l'image.
+                     Les pixels RGBA du rendu de la brique y sont posés par
+                     putImageData (aucun PNG, aucun blob, aucun décodage).
+                     C'est un FOLLOWER du viewport, posé au letterbox de
+                     l'image comme l'overlay de masque. -->
+                <div id="gallery-editor-live-wrap" class="gallery-editor-live-wrap hidden">
+                  <canvas id="gallery-editor-live-canvas" class="gallery-editor-live-canvas" width="1" height="1"></canvas>
+                </div>
                 <!-- Overlay de MASQUE (P-UI3a) : FOLLOWER du viewport (même boîte
                      de repos et même transform que l'image affichée). Le canvas
                      est posé au letterbox À L'INTÉRIEUR : transparent partout
@@ -1330,6 +1380,45 @@
               <div id="gallery-editor-masks" class="gallery-editor-masks hidden"></div>
               <div id="gallery-editor-footer" class="gallery-editor-footer hidden"></div>
             </aside>
+          </div>
+        </div>
+        <!-- ══ OUTIL EXTERNE : miniPaint (édition d'image) ═════════════════════
+             Overlay PLEIN ONGLET en surimpression de l'onglet Galerie. L'image
+             part dans l'éditeur vendoré (servi sur /minipaint/, HORS frontend/,
+             avec sa propre CSP) ; au retour, un NOUVEAU média dérivé est créé —
+             l'original n'est JAMAIS écrasé. L'iframe est SAME-ORIGIN : c'est
+             une OBLIGATION de miniPaint (son API JS est
+             `iframe.contentWindow.miniPaint`, il n'y a pas de postMessage),
+             d'où `allow-same-origin` dans le sandbox. Le paquet n'est jamais
+             modifié : voir minipaint_vendor/5.0.1/manifest.json. -->
+        <div id="gallery-minipaint" class="gallery-minipaint hidden" role="dialog" aria-modal="true"
+             aria-labelledby="gallery-minipaint-title" aria-hidden="true">
+          <header class="gallery-editor-head">
+            <button type="button" id="gallery-minipaint-close" class="gallery-editor-close"
+                    title="Fermer l'outil (Échap)" aria-label="Fermer l'outil">✕</button>
+            <h3 id="gallery-minipaint-title" class="gallery-editor-title">Édition de l'image (outil externe)</h3>
+            <span id="gallery-minipaint-filename" class="gallery-editor-filename"></span>
+            <div class="flex-1"></div>
+            <span id="gallery-minipaint-state" class="gallery-editor-state" role="status" aria-live="polite"></span>
+          </header>
+          <div class="gallery-minipaint-body">
+            <!-- BANDEAU non bloquant : états (erreur d'ouverture, échec
+                 d'enregistrement) — jamais un spinner éternel. -->
+            <div id="gallery-minipaint-banner" class="gallery-editor-banner hidden"
+                 role="status" aria-live="polite"></div>
+            <!-- SPINNER de chargement (temps du paquet + de l'image). -->
+            <div id="gallery-minipaint-spinner" class="gallery-minipaint-spinner hidden"
+                 role="status" aria-live="polite">
+              <span class="gallery-minipaint-spinner-ring" aria-hidden="true"></span>
+              <span>Chargement de l'éditeur…</span>
+            </div>
+            <!-- `sandbox` : same-origin (API JS obligatoire) + scripts + modales
+                 (alertify) + téléchargements (export local) + formulaires.
+                 PAS de `allow-top-navigation` ni de `allow-popups`. -->
+            <iframe id="gallery-minipaint-frame" class="gallery-minipaint-frame"
+                    title="Éditeur d'images miniPaint"
+                    sandbox="allow-same-origin allow-scripts allow-forms allow-modals allow-downloads"
+                    referrerpolicy="same-origin"></iframe>
           </div>
         </div>
         <!-- MODÈLE de la MODALE D'EXPORT (L1). Le contenu d'un <template> est

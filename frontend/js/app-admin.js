@@ -229,6 +229,7 @@
       if (tab === 'users') { loadAdminUsers(); loadWhitelist(); }
       if (tab === 'embedding') loadOllamaConfig();
       if (tab === 'global') loadSftpConfig();
+      if (tab === 'global') loadMinipaintConfig();
       if (tab === 'backup') loadBackupConfig();
     }
 
@@ -1066,6 +1067,64 @@
       } catch (err) {
         st.textContent = '❌ ' + err.message;
         st.className = 'text-xs px-2 py-1 rounded bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-400';
+      }
+    }
+
+    // === Outil d'édition externe (miniPaint) ===
+
+    // Réglages de l'outil d'édition EXTERNE (miniPaint vendoré, servi sur
+    // /minipaint/). TOUT se règle ici : activé, chemin de montage, langue.
+    async function loadMinipaintConfig() {
+      try {
+        var res = await fetch(API + '/admin/settings/minipaint');
+        if (!res.ok) return;
+        var data = await res.json();
+        var enabled = document.getElementById('admin-minipaint-enabled');
+        var url = document.getElementById('admin-minipaint-url');
+        var lang = document.getElementById('admin-minipaint-lang');
+        if (enabled) enabled.checked = !!data.enabled;
+        if (url) url.value = data.url || '/minipaint/';
+        if (lang) lang.value = data.lang || 'fr';
+        var dispo = document.getElementById('admin-minipaint-availability');
+        if (dispo) {
+          // L'état RÉEL du serveur, dit en clair : sans vendor, cocher la case
+          // ne suffira pas (le bouton restera désactivé et expliqué).
+          dispo.textContent = data.available
+            ? 'Outil installé sur ce serveur.'
+            : "Outil absent de ce serveur : le bouton restera désactivé dans la galerie.";
+        }
+      } catch (err) {
+        console.error('loadMinipaintConfig:', err);
+      }
+    }
+
+    async function saveMinipaintConfig() {
+      var st = document.getElementById('admin-minipaint-status');
+      var enabled = document.getElementById('admin-minipaint-enabled').checked;
+      var url = document.getElementById('admin-minipaint-url').value;
+      var lang = document.getElementById('admin-minipaint-lang').value;
+      try {
+        var res = await fetch(API + '/admin/settings/minipaint', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ enabled: enabled, url: url, lang: lang })
+        });
+        var data = await res.json();
+        if (res.ok) {
+          if (st) {
+            st.textContent = 'Sauvegardé !';
+            st.className = 'text-xs px-2 py-1 rounded bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-400';
+            setTimeout(function() { st.textContent = '...'; st.className = 'text-xs px-2 py-1 rounded bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-400'; }, 2000);
+          }
+          // L'URL normalisée (un « / » final peut avoir été ajouté) et la langue
+          // RETENUES par le serveur remplacent la saisie.
+          loadMinipaintConfig();
+        } else if (st) {
+          st.textContent = '❌ ' + ((data && data.error) || 'Refusé');
+          st.className = 'text-xs px-2 py-1 rounded bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-400';
+        }
+      } catch (err) {
+        showModal('Erreur', err.message, 'error');
       }
     }
 

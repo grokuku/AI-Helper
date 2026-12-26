@@ -127,6 +127,9 @@ const ADDED_IDS = [
   // #gallery-editor-live-wrap, #gallery-editor-live) ont disparu.
   "gallery-editor-viewport", "gallery-editor-image", "gallery-editor-banner",
   "gallery-editor-live-note",
+  // P-UI3b : canvas d'AFFICHAGE de l'aperçu local (follower du viewport, posé
+  // au letterbox de l'image — putImageData direct, plus de PNG/blob).
+  "gallery-editor-live-wrap", "gallery-editor-live-canvas",
   // P-UI3a : overlay de masque FOLLOWER du viewport dans la boîte de l'image
   // (plus de fond #gallery-editor-mask-bg : l'overlay SURMONTE l'aperçu),
   // barre flottante des outils dans le stage, note du masque hors follower.
@@ -134,6 +137,12 @@ const ADDED_IDS = [
   "gallery-editor-mask-bar", "gallery-editor-mask-note",
   "gallery-editor-side", "gallery-editor-mode", "gallery-editor-controls",
   "gallery-editor-masks", "gallery-editor-footer",
+  // OUTIL EXTERNE (miniPaint) : overlay plein onglet qui remplace l'action
+  // « Éditer » (l'ancien bloc #gallery-editor reste dans le DOM, dormant).
+  "gallery-minipaint", "gallery-minipaint-close", "gallery-minipaint-title",
+  "gallery-minipaint-filename", "gallery-minipaint-state",
+  "gallery-minipaint-banner", "gallery-minipaint-spinner",
+  "gallery-minipaint-frame",
 ];
 const KEPT_IDS = BEFORE_IDS.filter((id) => RETIRED_IDS.indexOf(id) === -1);
 const EXPECTED_IDS = KEPT_IDS
@@ -292,6 +301,18 @@ console.log("6. Masque : follower dans la boîte de l'img, barre flottante hors 
   ok(/pointer-events\s*:\s*auto/.test(canvas), "le canvas du masque reçoit les évènements");
   ok(/position\s*:\s*absolute/.test(canvas) && /touch-action\s*:\s*none/.test(canvas),
     "canvas de masque : absolu et touch-action:none (letterbox posé par le JS)");
+  // P-UI3b : le canvas d'AFFICHAGE de l'aperçu est un follower lui aussi,
+  // placé entre l'image et l'overlay de masque (le masque reste AU-DESSUS).
+  const iLive = TAB_HTML.indexOf('id="gallery-editor-live-wrap"');
+  ok(iLive !== -1, "canvas d'affichage de l'aperçu déclaré dans index.html");
+  ok(iImg < iLive && iLive < iWrap,
+    "P-UI3b : le canvas d'aperçu vient après l'image et AVANT l'overlay de masque");
+  const liveWrap = (css.match(/\.gallery-editor-live-wrap\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(/pointer-events\s*:\s*none/.test(liveWrap), "le follower d'aperçu est transparent aux évènements");
+  ok(/position\s*:\s*absolute/.test(liveWrap) && /inset\s*:\s*0/.test(liveWrap),
+    "le follower d'aperçu est absolu sur la boîte de l'image (inset:0)");
+  ok(/\.gallery-editor-image--covered\s*\{[^{}]*visibility\s*:\s*hidden/.test(css),
+    "l'img est couverte par visibility:hidden (la boîte de layout survit au viewport)");
   const bar = (css.match(/\.gallery-editor-mask-bar\s*\{([^{}]*)\}/) || [])[1] || "";
   ok(/top\s*:\s*8px/.test(bar) && /left\s*:\s*50%/.test(bar)
     && /translateX\(-50%\)/.test(bar), "barre flottante : haut-centre du stage");

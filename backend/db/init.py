@@ -821,6 +821,12 @@ def _create_post_migration_tables(conn):
             -- présence d'une ligne ``media_edits`` (0 = aucune édition). Sert
             -- d'indicateur d'UI (``has_edits``) sans jointure.
             has_edits INTEGER NOT NULL DEFAULT 0,
+            -- MÉDIA DÉRIVÉ (édition par l'outil externe miniPaint) : id du
+            -- média SOURCE dont celui-ci est issu. NULL = média d'origine.
+            -- PAS de contrainte FK : la source peut être purgée (la colonne
+            -- est alors remise à NULL par ``_purge_media_row``) sans jamais
+            -- toucher au dérivé. L'original n'est JAMAIS écrasé.
+            source_media_id INTEGER,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users(id)
         )
@@ -1015,6 +1021,10 @@ def _migrate_media_files(conn):
         # Édition attachée au média (dénormalisation de ``media_edits``) : 0
         # pour toutes les lignes existantes (aucune régression).
         ("has_edits", "INTEGER NOT NULL DEFAULT 0"),
+        # Média DÉRIVÉ (édition par l'outil externe miniPaint) : id du média
+        # source. NULL pour toutes les lignes existantes (aucune régression) et
+        # pour tout média d'origine. Aucune FK : voir ``_purge_media_row``.
+        ("source_media_id", "INTEGER"),
     ):
         if col not in cols:
             conn.execute(f"ALTER TABLE media_files ADD COLUMN {col} {ddl}")
@@ -1082,6 +1092,9 @@ def _create_indexes(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_media_files_user_status ON media_files(user_id, status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_media_files_upload ON media_files(upload_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_media_files_user_favorite ON media_files(user_id, favorite)")
+    # Média DÉRIVÉ : (source_media_id) alimente la remise à NULL à la purge de
+    # la source (``UPDATE ... WHERE source_media_id = ?``).
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_media_files_source ON media_files(source_media_id)")
     # Tags média : (user_id, tag) alimente ``GET /api/media/tags`` (agrégation
     # par utilisateur) ; (media_id) alimente la lecture des tags d'un média.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_media_tags_user_tag ON media_tags(user_id, tag)")

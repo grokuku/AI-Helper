@@ -338,6 +338,76 @@ def admin_backup_now():
         return jsonify({'ok': False, 'error': str(e)}), 500
 
 
+# ── Édition d'images : outil externe miniPaint ─────────────────────────
+
+@app.route('/api/admin/settings/minipaint', methods=['GET', 'POST'])
+def admin_minipaint_settings():
+    """Lire / définir les réglages de l'outil d'édition EXTERNE (admin).
+
+    Clés ``app_settings`` :
+      - ``minipaint_enabled`` ('1'/'0') — bouton proposé ou non dans la galerie ;
+      - ``minipaint_url``     (défaut ``/minipaint/``) — où monter l'iframe ;
+      - ``minipaint_lang``    (défaut ``fr``) — langue de l'interface de l'outil.
+
+    Les valeurs sont VALIDÉES (URL = chemin absolu du site, jamais une autre
+    origine : l'API JS de miniPaint n'existe qu'en same-origin ; langue = un
+    dictionnaire réellement présent dans la release). Un refus est un 400
+    explicite : on ne corrige jamais une valeur dangereuse en silence.
+
+    L'outil ne s'active QUE si le vendor est présent : ``enabled`` annoncé à
+    ``true`` sans vendor serait un bouton mort (le GET renvoie donc aussi
+    ``available``, l'état RÉEL du serveur).
+    """
+    guard = _admin_required()
+    if guard:
+        return guard
+
+    from routes.minipaint import (
+        get_minipaint_settings,
+        validate_minipaint_lang,
+        validate_minipaint_url,
+    )
+
+    if request.method == 'POST':
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'error': 'JSON invalide'}), 400
+
+        enabled = 1 if data.get('enabled') else 0
+        url, url_err = validate_minipaint_url(data.get('url', '/minipaint/'))
+        if url_err:
+            return jsonify({'error': url_err}), 400
+        lang, lang_err = validate_minipaint_lang(data.get('lang', 'fr'))
+        if lang_err:
+            return jsonify({'error': lang_err}), 400
+
+        conn = get_db()
+        try:
+            for key, val in (
+                ('minipaint_enabled', str(enabled)),
+                ('minipaint_url', url),
+                ('minipaint_lang', lang),
+            ):
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, val),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return jsonify({'status': 'ok', 'enabled': bool(enabled), 'url': url, 'lang': lang})
+
+    # GET
+    settings = get_minipaint_settings()
+    return jsonify({
+        'enabled': settings['enabled'],
+        'url': settings['url'],
+        'lang': settings['lang'],
+        'available': settings['available'],
+    })
+
+
 # ── Music3 cache refresh config ───────────────────────────────────────
 
 @app.route('/api/admin/settings/music3', methods=['GET', 'POST'])

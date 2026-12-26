@@ -11,10 +11,18 @@
  * Protocole (messages structurés, transfert du tampon de sortie) :
  *   → { type: 'source', full: {w,h,rgba}, reduced: {w,h,rgba}|null }
  *       poussée UNE FOIS par ouverture (le Worker garde la source) ;
- *   → { type: 'render', seq, gen, mode: 'fast'|'final', edits, masks? }
- *       `fast`   : rendu sur la source RÉDUITE (pendant un mouvement) ;
- *       `final`  : rendu sur la source d'aperçu complète (masques compris) ;
- *   → { type: 'reset' } : oublie la source (fermeture du panneau).
+ *   → { type: 'masks', masks: {id: {gray,w,h}} }
+ *       masques poussés UNE FOIS PAR RÉVISION (plus de clone de 786 Ko à
+ *       chaque demande) ; le Worker les garde pour les rendus `final` ;
+ *   → { type: 'render', seq, gen, mode: 'fast'|'final', edits, emptyMasks? }
+ *       `fast`   : rendu sur la source RÉDUITE (pendant un mouvement) ; les
+ *                  masques NON VIDES sont interdits dans ce mode ; `emptyMasks`
+ *                  liste les ids de masques VIDES (tous zéros) — le Worker
+ *                  leur applique UN masque zéro mémoïsé à la taille réduite,
+ *                  ce qui rend le composite IDENTIQUE (segment inchangé) ;
+ *       `final`  : rendu sur la source d'aperçu complète (masques mémorisés,
+ *                  ou `masks` de la demande s'il est fourni) ;
+ *   → { type: 'reset' } : oublie la source ET les masques (fermeture).
  *   ← { type: 'result', seq, gen, mode, w, h, rgba, warnings }
  *   ← { type: 'error',  seq, gen, mode, message }
  *
@@ -37,6 +45,8 @@ import HolafImageEditor from "../vendor/holaf/holaf-image-editor.js";
 export function createHolafImageEditorWorker(scope) {
     let full = null;      // source d'aperçu complète {w,h,rgba}
     let reduced = null;   // même source réduite (aperçu rapide) {w,h,rgba}
+    let storedMasks = {}; // masques poussés une fois par révision {id: {gray,w,h}}
+    let zeroMask = null;  // masque ZÉRO mémoïsé pour les masques vides du mode fast
     let pending = null;   // DERNIÈRE demande de rendu reçue
     let scheduled = false;
     let rendered = 0;     // nb de rendus réellement exécutés (observable)
@@ -59,6 +69,24 @@ export function createHolafImageEditorWorker(scope) {
         return { w, h, rgba: part.rgba };
     }
 
+    /**
+     * Masques d'un rendu `fast` : seuls les masques VIDES sont reconnus, via
+     * UN tableau zéro mémoïsé à la taille de la source réduite (le composite
+     * d'un segment à travers un masque nul rend le segment INCHANGÉ).
+     */
+    function fastMasks(src, ids) {
+        const out = {};
+        const list = Array.isArray(ids) ? ids : [];
+        if (!list.length) return out;
+        if (!zeroMask || zeroMask.w !== src.w || zeroMask.h !== src.h) {
+            zeroMask = { w: src.w, h: src.h, gray: new Uint8Array(src.w * src.h) };
+        }
+        for (const id of list) {
+            if (typeof id === "string" && id) out[id] = zeroMask;
+        }
+        return out;
+    }
+
     function pump() {
         scheduled = false;
         const msg = pending;
@@ -73,9 +101,12 @@ export function createHolafImageEditorWorker(scope) {
             });
         } else {
             try {
-                // `final` porte les masques (taille de l'aperçu) ; `fast` n'en a
-                // jamais (le fil principal ne réduit pas une image masquée).
-                const opts = (mode === "final") ? { masks: msg.masks || {} } : { masks: {} };
+                // `final` : les masques mémorisés (poussés une fois par révision),
+                // ou `msg.masks` s'il est fourni (protocole historique).
+                // `fast` : UNIQUEMENT les masques VIDES, en zéro mémoïsé.
+                const opts = (mode === "final")
+                    ? { masks: (msg.masks && typeof msg.masks === "object") ? msg.masks : (storedMasks || {}) }
+                    : { masks: fastMasks(src, msg.emptyMasks) };
                 const res = HolafImageEditor.render(src.rgba, src.w, src.h, msg.edits, opts);
                 rendered += 1;
                 post({
@@ -102,12 +133,19 @@ export function createHolafImageEditorWorker(scope) {
         if (msg.type === "source") {
             full = takeSource(msg.full);
             reduced = takeSource(msg.reduced);
+            zeroMask = null;   // la taille a pu changer : cache périmé
             pending = null;    // une source neuve périme les demandes en attente
+            return;
+        }
+        if (msg.type === "masks") {
+            storedMasks = (msg.masks && typeof msg.masks === "object") ? msg.masks : {};
             return;
         }
         if (msg.type === "reset") {
             full = null;
             reduced = null;
+            storedMasks = {};
+            zeroMask = null;
             pending = null;
             return;
         }
@@ -126,6 +164,7 @@ export function createHolafImageEditorWorker(scope) {
         handle,
         stats: () => ({ rendered, scheduled, queued: !!pending }),
         size: () => ({ full: full ? { w: full.w, h: full.h } : null, reduced: reduced ? { w: reduced.w, h: reduced.h } : null }),
+        masks: () => Object.keys(storedMasks || {}).length,
     };
 }
 

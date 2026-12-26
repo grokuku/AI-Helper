@@ -762,6 +762,19 @@ var galleryState = {
   // Dernière disponibilité évaluée pour l'action « Éditer » (observable + hint).
   editHintScheduled: false,
   lastEditAvailability: null,
+  // OUTIL EXTERNE (miniPaint) : overlay plein onglet + disponibilité évaluée
+  // pour le bouton « Envoyer vers l'outil » (observable + hint).
+  minipaint: {
+    open: false,
+    item: null,
+    loading: false,
+    saving: false,
+    error: '',
+    // Chemin A (URL `?image=`) déjà tenté ? (jamais deux fois)
+    triedImageParam: false,
+  },
+  toolHintScheduled: false,
+  lastToolAvailability: null,
   // Délai entre deux tentatives d'aperçu (surchargeable en test headless).
   previewRetryMs: GALLERY_PREVIEW_RETRY_MS,
   // Debounce du rendu CLIENT d'aperçu (surchargeable en test headless).
@@ -1247,20 +1260,25 @@ function galleryInit() {
     // champs restent en textContent (comportement inchangé).
     html: true,
     actions: [
-      // ÉDITION D'IMAGE (P3) : ouvre l'éditeur PLEINE LARGEUR. JAMAIS retiré —
-      // désactivé ET EXPLIQUÉ (title + aria-label posés après rendu) quand
-      // l'édition est impossible : média non-image, brique ou capacités
-      // absentes. ACTIF sur une image même SANS édition : c'est le chemin pour
-      // en créer une (l'original n'est jamais écrasé, l'édition est un sidecar).
+      // OUTIL EXTERNE (miniPaint) : envoie l'image vers l'éditeur vendoré
+      // (/minipaint/), dans un overlay plein onglet. Remplace l'action
+      // « Éditer » de l'ancien éditeur `.edt` (dormant, plus aucun point
+      // d'entrée). JAMAIS retiré : désactivé ET EXPLIQUÉ (title + aria-label
+      // posés après rendu) quand l'outil est indisponible — média non-image,
+      // outil désactivé dans les réglages, vendor absent du serveur. ACTIF
+      // sur une image même si elle n'a jamais été éditée. L'ORIGINAL N'EST
+      // JAMAIS ÉCRASÉ : l'enregistrement crée un média DÉRIVÉ.
+      // C'est l'action d'INDEX 0 : le hint la retrouve par POSITION dans le
+      // pied du panneau puis la marque par attribut (jamais par son texte).
       {
-        id: 'edit',
-        label: '✎ Éditer',
+        id: 'minipaint',
+        label: 'Envoyer vers l\'outil',
         isEnabled: function (item) {
-          var av = galleryEditAvailability(item);
-          galleryScheduleEditActionHint(av);
+          var av = galleryToolAvailability(item);
+          galleryScheduleToolActionHint(av);
           return av.enabled;
         },
-        run: function (item) { return galleryOpenEditor(item); },
+        run: function (item) { return galleryOpenTool(item); },
       },
       {
         id: 'download',
@@ -1328,10 +1346,13 @@ function galleryInit() {
   galleryRefreshFacets();
   galleryBindInfoPaneEvents();
   galleryBindEditorControls();
-  // Capacités serveur (dont `edits`) : chargées tôt pour que l'action « Éditer »
-  // soit active dès la première sélection (sinon elle resterait désactivée à
-  // tort). Silencieux en échec : le bouton reste alors désactivé ET expliqué.
+  // Capacités serveur (dont `minipaint` — outil externe — et `edits` pour
+  // l'ancien éditeur dormant) : chargées tôt pour que l'action « Envoyer vers
+  // l'outil » soit active dès la première sélection (sinon elle resterait
+  // désactivée à tort). Silencieux en échec : le bouton reste alors désactivé
+  // ET expliqué.
   galleryPrimeEditCapabilities();
+  galleryPrimeToolCapabilities();
 
   // 8) Premier chargement : on restaure d'abord l'état de travail mémorisé
   // (filtres/tri/vue/dossiers/tags/favori + position de défilement) pour que
@@ -5389,6 +5410,16 @@ function galleryBindKeyHandler() {
   if (galleryKeyHandler) return;
   galleryKeyHandler = function (e) {
     if (!galleryState.started || galleryLocalMode()) return;
+    // OUTIL EXTERNE (miniPaint) ouvert : Échap ferme l'overlay, tout le reste
+    // des raccourcis de la grille est neutralisé (le clavier appartient à
+    // l'iframe — on ne supprime pas un média pendant qu'on édite).
+    if (galleryState.minipaint && galleryState.minipaint.open) {
+      if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        galleryCloseTool();
+      }
+      return;
+    }
     // ÉDITEUR ouvert : Échap ferme le panneau, le reste des raccourcis de la
     // grille/visionneuse est neutralisé (pas de suppression en pleine édition).
     if (galleryState.editor && galleryState.editor.open) {
@@ -5687,6 +5718,10 @@ var GALLERY_EDITOR_PREVIEW_MAX_SIDE = 1024;
 var GALLERY_EDITOR_LIVE_FAST_SIDE = 384;
 var GALLERY_EDITOR_LIVE_FINAL_DEBOUNCE = 180;
 var GALLERY_EDITOR_WORKER_URL = '/js/holaf-image-editor-worker.js';
+// P-UI3b — REPLI SANS Worker : le rendu synchrone coûte 350 ms (4 contrôles) à
+// 1,9 s (16 passes) sur 1024×1024 sur le fil principal. Le délai d'arrêt est
+// donc ALLONGÉ quand le Worker a échoué (jamais un calcul par mouvement).
+var GALLERY_EDITOR_FALLBACK_DEBOUNCE = 180;
 
 // Suivi BORNÉ du rendu hors requête après un enregistrement (GET /edits).
 var GALLERY_EDITOR_RENDER_POLL_MS = 1500;
@@ -5744,7 +5779,67 @@ function galleryEditCapability() {
 }
 
 /**
- * L'action « Éditer » est-elle possible pour CE média ? Rend `{enabled, reason}`.
+ * Capacités de l'OUTIL EXTERNE (miniPaint) annoncées par le serveur
+ * (`GET /api/media/export/capabilities` → bloc `minipaint`).
+ *
+ * `{enabled, url, lang, available, formats}` ou `null` si le serveur n'annonce
+ * rien (serveur plus ancien, réponse en erreur).
+ */
+function galleryToolCapability() {
+  var caps = galleryState.exportCapabilities;
+  return (caps && caps.minipaint && typeof caps.minipaint === 'object') ? caps.minipaint : null;
+}
+
+/**
+ * L'action « Envoyer vers l'outil » est-elle possible pour CE média ?
+ * Rend `{enabled, reason}` — un bouton grisé n'est JAMAIS muet.
+ *
+ * Quatre refus RÉELS, tous expliqués :
+ *   1. aucun média sélectionné ;
+ *   2. média non-image (libellé via galleryKindLabel) ;
+ *   3. capacités serveur absentes (le serveur ne sait pas servir l'outil) ;
+ *   4. outil désactivé dans les réglages admin (`enabled === false`) ou vendor
+ *      absent du serveur (`available === false`) → mutant U1/U9 : sans ces
+ *      deux gardes, le bouton resterait actif et ouvrirait une iframe morte.
+ */
+function galleryToolAvailability(item) {
+  if (!item) return { enabled: false, reason: 'Aucun média sélectionné.' };
+  if (item.kind !== 'image') {
+    return {
+      enabled: false,
+      reason: "Outil indisponible : seule une image peut être éditée (média de type "
+        + galleryKindLabel(item.kind).toLowerCase() + ').',
+    };
+  }
+  var caps = galleryToolCapability();
+  if (!caps) {
+    return {
+      enabled: false,
+      reason: "Outil indisponible : ce serveur n'annonce pas les capacités de l'éditeur externe.",
+    };
+  }
+  if (caps.available === false) {
+    return {
+      enabled: false,
+      reason: "Outil indisponible : l'éditeur externe (miniPaint) n'est pas installé sur ce serveur.",
+    };
+  }
+  if (caps.enabled === false) {
+    return {
+      enabled: false,
+      reason: "Outil désactivé dans les réglages (Admin → Édition d'images).",
+    };
+  }
+  return {
+    enabled: true,
+    reason: "Ouvrir l'image dans l'outil d'édition externe (miniPaint) — l'original n'est jamais écrasé",
+  };
+}
+
+/**
+ * L'action « Éditer » de l'ancien éditeur `.edt` (DORMANT). Conservée parce
+ * que `galleryOpenEditor` reste appelable (les médias `has_edits=1` gardent
+ * leur aperçu /preview) ; plus aucun bouton ne la déclenche.
  *
  * Décision produit documentée : sur une IMAGE, l'action est ACTIVE même sans
  * édition existante — c'est le seul chemin pour en CRÉER une (l'original n'est
@@ -5775,45 +5870,79 @@ function galleryEditAvailability(item) {
 }
 
 /**
- * Pose (après rendu de la brique) l'explication d'un bouton « Éditer »
- * DÉSACTIVÉ : un bouton grisé n'est jamais muet — `title` + `aria-label`
- * disent POURQUOI. La brique HolafInfoPane ne porte pas de slot de hint :
- * on annote le bouton du pied de panneau par un microtâche post-rendu.
+ * Index de l'action « Envoyer vers l'outil » dans les actions du panneau
+ * d'infos (c'est la PREMIÈRE : cf. `actions: [...]` de `HolafInfoPane.create`).
+ * La brique HolafInfoPane n'expose pas d'attribut d'id d'action sur ses
+ * boutons : on repère donc le bouton par sa POSITION dans le pied du panneau,
+ * puis on le MARQUE (`data-gallery-tool-action`) pour que tout le reste le
+ * cible par attribut — plus jamais par son texte (qui peut changer).
  */
-function galleryScheduleEditActionHint(av) {
-  galleryState.lastEditAvailability = av;
-  if (galleryState.editHintScheduled) return;
-  galleryState.editHintScheduled = true;
+var GALLERY_TOOL_ACTION_INDEX = 0;
+var GALLERY_TOOL_ACTION_LABEL = "Envoyer vers l'outil";
+
+/**
+ * Pose (après rendu de la brique) l'explication d'un bouton « Envoyer vers
+ * l'outil » DÉSACTIVÉ : un bouton grisé n'est jamais muet — `title` +
+ * `aria-label` disent POURQUOI. Microtâche post-rendu (la brique n'a pas de
+ * slot de hint).
+ */
+function galleryScheduleToolActionHint(av) {
+  galleryState.lastToolAvailability = av;
+  if (galleryState.toolHintScheduled) return;
+  galleryState.toolHintScheduled = true;
   var run = function () {
-    galleryState.editHintScheduled = false;
-    galleryApplyEditActionHint();
+    galleryState.toolHintScheduled = false;
+    galleryApplyToolActionHint();
   };
   if (typeof queueMicrotask === 'function') queueMicrotask(run);
   else Promise.resolve().then(run);
 }
 
-function galleryApplyEditActionHint() {
+function galleryApplyToolActionHint() {
   var btns;
   try {
     btns = document.querySelectorAll(
       '#gallery-info .holaf-infopane-actions--footer .holaf-infopane-button');
   } catch (e) { return; }
-  if (!btns) return;
-  var av = galleryState.lastEditAvailability;
-  for (var i = 0; i < btns.length; i++) {
-    var b = btns[i];
-    if (!b || !/Éditer/.test(b.textContent || '')) continue;
-    var reason = (av && av.reason) ? av.reason : '';
-    b.setAttribute('data-gallery-edit-action', '1');
-    b.title = reason;
-    b.setAttribute('aria-label', reason ? ('Éditer — ' + reason) : 'Éditer');
-  }
+  if (!btns || !btns.length) return;
+  var b = btns[GALLERY_TOOL_ACTION_INDEX] || null;
+  if (!b) return;
+  var av = galleryState.lastToolAvailability;
+  var reason = (av && av.reason) ? av.reason : '';
+  b.setAttribute('data-gallery-tool-action', '1');
+  b.setAttribute('data-gallery-tool-enabled', (av && av.enabled) ? '1' : '0');
+  b.title = reason;
+  b.setAttribute(
+    'aria-label',
+    reason ? (GALLERY_TOOL_ACTION_LABEL + ' — ' + reason) : GALLERY_TOOL_ACTION_LABEL
+  );
 }
 
 /**
  * Charge les capacités (une seule requête par session, mise en cache) pour que
- * l'action « Éditer » ne reste pas désactivée faute de connaître `edits`.
+ * l'action « Envoyer vers l'outil » ne reste pas désactivée faute de connaître
+ * le bloc `minipaint`.
  * Re-rend le panneau courant UNIQUEMENT si la disponibilité change.
+ */
+function galleryPrimeToolCapabilities() {
+  var state = function () {
+    var av = null;
+    try { av = galleryToolAvailability(galleryState.minipaint.item || null); } catch (e) { av = null; }
+    var caps = galleryToolCapability();
+    return !!(av && av.enabled) + ':' + !!caps;
+  };
+  var before = state();
+  var done = function () {
+    if (before !== state()) galleryRefreshToolActionForCurrent();
+    return galleryState.exportCapabilities;
+  };
+  return galleryLoadExportCapabilities(false).then(done, function () { done(); return null; });
+}
+
+/**
+ * Charge les capacités (une seule requête par session, mise en cache) pour que
+ * l'action « Éditer » (dormante) ne reste pas désactivée faute de connaître
+ * `edits`. Re-rend le panneau courant UNIQUEMENT si la disponibilité change.
  */
 function galleryPrimeEditCapabilities() {
   var before = !!galleryEditCapability();
@@ -5826,12 +5955,23 @@ function galleryPrimeEditCapabilities() {
 }
 
 /** Re-rend le panneau d'infos de l'item courant (repose l'explication du bouton). */
+function galleryRefreshToolActionForCurrent() {
+  var pane = galleryState.infoPane;
+  if (!pane) return;
+  var cur = null;
+  try { cur = (typeof pane.current === 'function') ? pane.current() : null; } catch (e) { cur = null; }
+  if (!cur) { galleryApplyToolActionHint(); return; }
+  if (typeof pane.refresh === 'function') pane.refresh();
+  else if (typeof pane.show === 'function') pane.show(cur);
+}
+
+/** Re-rend le panneau d'infos de l'item courant (repose l'explication du bouton). */
 function galleryRefreshEditActionForCurrent() {
   var pane = galleryState.infoPane;
   if (!pane) return;
   var cur = null;
   try { cur = (typeof pane.current === 'function') ? pane.current() : null; } catch (e) { cur = null; }
-  if (!cur) { galleryApplyEditActionHint(); return; }
+  if (!cur) { galleryApplyToolActionHint(); return; }
   if (typeof pane.refresh === 'function') pane.refresh();
   else if (typeof pane.show === 'function') pane.show(cur);
 }
@@ -5994,12 +6134,17 @@ function galleryEditorImageEl() { return galleryById('gallery-editor-image'); }
 
 /**
  * Garde-fou du pan (option `canDrag` de HolafViewport, lue À CHAQUE
- * évènement) : le pan ne démarre JAMAIS depuis le bandeau, la barre flottante
+ * événement) : le pan ne démarre JAMAIS depuis le bandeau, la barre flottante
  * des outils de masque, ni depuis le CANVAS du masque actif — sinon un
  * pointerdown sur le canvas lancerait le pan au lieu de peindre. Le reste de
  * l'image (et les bandes letterbox du follower, transparentes) reste
  * glissable. La molette n'est jamais concernée (elle ne passe pas par
- * `canDrag`) et le bouton du milieu comme Espace restent au pan.
+ * `canDrag`).
+ *
+ * P-UI3b (H5) : avec un masque actif, le canvas recouvre TOUTE l'image → le
+ * pan au bouton gauche y était impossible. Il le redevient en MAINTENANT
+ * ESPACE (geste standard « main ») : le dessin garde le bouton gauche, Espace
+ * rend le glisser au viewport (le canvas n'amorce alors pas de trait).
  */
 function galleryEditorCanDrag(e) {
   var t = e && e.target;
@@ -6014,15 +6159,23 @@ function galleryEditorCanDrag(e) {
   var drawing = !!(ed && ed.activeMaskId && ed.masks && ed.masks[ed.activeMaskId]);
   if (drawing) {
     try {
-      if (t.closest('#gallery-editor-mask-canvas')) return false;
+      if (t.closest('#gallery-editor-mask-canvas')) return !!(ed && ed.spacePan);
     } catch (err2) { return true; }
   }
   return true;
 }
 
-function galleryEditorOnViewportDown() {
+/**
+ * `is-dragging` (curseur « grabbing ») n'est posé QUE si le pan va RÉELLEMENT
+ * démarrer : bouton gauche ET `canDrag` favorable (H6 : plus de curseur de
+ * glisser quand on clique sur le canvas du masque pour dessiner).
+ */
+function galleryEditorOnViewportDown(e) {
   var el = galleryEditorViewportEl();
-  if (el) el.classList.add('is-dragging');
+  if (!el) return;
+  if (e && e.button !== undefined && e.button !== 0) return;
+  if (e && e.target && !galleryEditorCanDrag(e)) return;
+  el.classList.add('is-dragging');
 }
 
 function galleryEditorOnViewportUp() {
@@ -6033,9 +6186,15 @@ function galleryEditorOnViewportUp() {
 /**
  * Crée (une seule fois par ouverture) le viewport HolafViewport de l'éditeur.
  * Le CONTENU est l'UNIQUE <img> affichée : le zoom/pan s'applique donc
- * automatiquement à l'aperçu d'édition (WYSIWYG). La brique n'exige aucun id
- * DOM ; elle exige un conteneur positionné et un content object-fit:contain.
- * Le refit au resize est fait par son ResizeObserver.
+ * automatiquement à l'aperçu d'édition (WYSIWYG). L'aperçu LOCAL est un canvas
+ * FOLLOWER superposé (P-UI3b), comme l'overlay de masque.
+ *
+ * H5/H6 : `dragTarget` est le CONTENEUR (pas le content) pour que TOUT clic
+ * dans le viewport (img, canvas de masque, bandes du follower) arrive à
+ * `onMouseDown` de la brique et passe par `canDrag` — seul juge du droit au
+ * pan. H6 : si le module différé `holaf-viewport.js` n'est pas encore évalué
+ * (window.HolafViewport absent), on RÉESSAIE (borné) au lieu de rester sans
+ * viewport pour toute la session.
  */
 function galleryEditorEnsureViewport() {
   var ed = galleryState.editor;
@@ -6044,9 +6203,12 @@ function galleryEditorEnsureViewport() {
   var img = galleryEditorImageEl();
   if (!container || !img) return null;
   var api = (typeof window !== 'undefined') ? window.HolafViewport : null;
-  if (!api || typeof api.create !== 'function') return null;
-  // Écouteur de load sur l'image affichée : dimensions naturelles (hors aperçu
-  // local) + libération de l'ancienne URL blob APRÈS le load.
+  if (!api || typeof api.create !== 'function') {
+    galleryEditorScheduleViewportRetry();
+    return null;
+  }
+  // Écouteur de load sur l'image affichée : dimensions de la SOURCE (jamais
+  // celles d'un rendu) — H4b.
   if (!img.__galleryEditorImgBound) {
     img.__galleryEditorImgBound = true;
     img.addEventListener('load', galleryEditorOnImageLoad);
@@ -6055,6 +6217,7 @@ function galleryEditorEnsureViewport() {
   try {
     ed.viewport = api.create(container, {
       content: img,
+      dragTarget: container,
       minZoom: 'fit',
       maxZoom: 30,
       wheel: true,
@@ -6064,28 +6227,61 @@ function galleryEditorEnsureViewport() {
       panClamp: true,
       zoomFactor: 1.1,
       canDrag: galleryEditorCanDrag,
-      // P-UI3a : à chaque changement de transform, on repose UNIQUEMENT la
-      // boîte du canvas de masque dans le repère LOCAL du follower (aucun
-      // rendu d'aperçu, aucune lecture de pixels : simple écriture de style).
+      // P-UI3a/3b : à chaque changement de transform, on repose UNIQUEMENT les
+      // boîtes des canvases (masque + aperçu local) dans le repère LOCAL de
+      // leur follower (aucun rendu d'aperçu, aucune lecture de pixels).
       onChange: function (vpInstance) { galleryEditorMaskRelayout(vpInstance); },
     });
   } catch (e) { ed.viewport = null; }
   if (ed.viewport) {
     container.addEventListener('mousedown', galleryEditorOnViewportDown);
-    container.addEventListener('mouseup', galleryEditorOnViewportUp);
     container.addEventListener('mouseleave', galleryEditorOnViewportUp);
+    // Le relâchement d'un glisser peut arriver HORS du conteneur (la brique
+    // écoute mousemove/mouseup sur window) → même écoute sur window.
+    if (typeof window !== 'undefined' && window.addEventListener) {
+      window.addEventListener('mouseup', galleryEditorOnViewportUp);
+    }
     container.classList.remove('is-dragging');
   }
   return ed.viewport;
 }
 
+/**
+ * H6 : le module `holaf-viewport.js` est un module DIFFÉRÉ. S'il n'est pas
+ * encore évalué à l'ouverture, on retente (borné à ~2 s) — et dès que le
+ * viewport existe, on lui applique les dimensions de la SOURCE.
+ */
+function galleryEditorScheduleViewportRetry() {
+  var ed = galleryState.editor;
+  if (!ed || ed.viewportRetry) return;
+  if ((ed.viewportRetries || 0) >= 40) return;
+  ed.viewportRetries = (ed.viewportRetries || 0) + 1;
+  var timer = setTimeout(function () {
+    ed.viewportRetry = null;
+    if (!ed.open || ed.viewport) return;
+    if (!galleryEditorEnsureViewport()) return;   // réessaie tant que borné
+    var display = galleryEditorLiveDisplaySize();
+    if (display && display.w > 0 && display.h > 0) {
+      galleryEditorSetViewportImageSize(display.w, display.h);
+    } else if (ed.item && ed.item.width > 0 && ed.item.height > 0) {
+      galleryEditorSetViewportImageSize(ed.item.width, ed.item.height);
+    }
+    galleryRenderEditorPreview();
+  }, 50);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  ed.viewportRetry = timer;
+}
+
 function galleryEditorDestroyViewport() {
   var ed = galleryState.editor;
   var container = galleryEditorViewportEl();
+  if (ed && ed.viewportRetry) { clearTimeout(ed.viewportRetry); ed.viewportRetry = null; }
   if (container) {
     container.removeEventListener('mousedown', galleryEditorOnViewportDown);
-    container.removeEventListener('mouseup', galleryEditorOnViewportUp);
     container.removeEventListener('mouseleave', galleryEditorOnViewportUp);
+    if (typeof window !== 'undefined' && window.removeEventListener) {
+      window.removeEventListener('mouseup', galleryEditorOnViewportUp);
+    }
     container.classList.remove('is-dragging');
   }
   if (ed && ed.viewport) {
@@ -6096,41 +6292,21 @@ function galleryEditorDestroyViewport() {
   }
 }
 
-/** Réserve la révocation d'une URL blob (libérée APRÈS le load de la suivante). */
-function galleryEditorScheduleRevoke(url) {
-  if (!url || String(url).indexOf('blob:') !== 0) return;
-  var ed = galleryState.editor;
-  if (!ed) { galleryPreviewRevokeUrl(url); return; }
-  if (!Array.isArray(ed.liveRevoke)) ed.liveRevoke = [];
-  if (ed.liveRevoke.indexOf(url) === -1) ed.liveRevoke.push(url);
-}
-
-function galleryEditorFlushRevoke() {
-  var ed = galleryState.editor;
-  if (!ed || !Array.isArray(ed.liveRevoke)) return;
-  var list = ed.liveRevoke;
-  ed.liveRevoke = [];
-  for (var i = 0; i < list.length; i++) galleryPreviewRevokeUrl(list[i]);
-}
-
-function galleryEditorRevokeLiveUrls() {
-  var ed = galleryState.editor;
-  if (!ed) return;
-  if (Array.isArray(ed.liveRevoke)) {
-    for (var i = 0; i < ed.liveRevoke.length; i++) galleryPreviewRevokeUrl(ed.liveRevoke[i]);
-  }
-  ed.liveRevoke = [];
-  if (ed.liveUrl) galleryPreviewRevokeUrl(ed.liveUrl);
-  ed.liveUrl = '';
-}
-
-/** Load de l'image affichée : dimensions naturelles (hors aperçu local) + revoke. */
+/**
+ * Load de l'image affichée (source serveur : original ou /preview).
+ * H4b : les dimensions IMAGE du viewport viennent TOUJOURS de la source
+ * d'aperçu (`galleryEditorLiveDisplaySize`, recadrage compris) — jamais des
+ * dimensions naturelles de l'URL chargée (qui sont celles du rendu serveur ou
+ * de l'original, pas de l'espace de travail).
+ */
 function galleryEditorOnImageLoad() {
   var ed = galleryState.editor;
-  if (!ed || !ed.open) return;
-  // L'ancienne URL blob de l'aperçu local est révoquée MAINTENANT (après load).
-  galleryEditorFlushRevoke();
-  if (ed.dirty) return; // aperçu local : dimensions du RENDU déjà posées
+  if (!ed || !ed.open || ed.dirty) return;
+  var display = galleryEditorLiveDisplaySize();
+  if (display && display.w > 0 && display.h > 0) {
+    galleryEditorSetViewportImageSize(display.w, display.h);
+    return;
+  }
   var img = galleryEditorImageEl();
   var w = img ? (img.naturalWidth || 0) : 0;
   var h = img ? (img.naturalHeight || 0) : 0;
@@ -6138,9 +6314,7 @@ function galleryEditorOnImageLoad() {
 }
 
 function galleryEditorOnImageError() {
-  var ed = galleryState.editor;
-  if (!ed || !ed.open) return;
-  galleryEditorFlushRevoke();
+  /* l'échec de chargement est déjà reflété par le bandeau d'aperçu */
 }
 
 /**
@@ -6167,16 +6341,11 @@ function galleryEditorSetViewportImageSize(w, h) {
   return true;
 }
 
-/** Pose l'URL de l'image AFFICHÉE (source serveur) et libère l'ancien blob. */
+/** Pose l'URL de l'image AFFICHÉE (source serveur : original ou /preview). */
 function galleryEditorSetImageSrc(url) {
-  var ed = galleryState.editor;
   var img = galleryEditorImageEl();
   if (!img || !url) return false;
   if (img.getAttribute('src') === url) return true;
-  if (ed && ed.liveUrl && ed.liveUrl !== url) {
-    galleryEditorScheduleRevoke(ed.liveUrl);
-    ed.liveUrl = '';
-  }
   img.src = url;
   return true;
 }
@@ -6210,7 +6379,6 @@ function galleryEditorHandleViewportKey(e) {
 function galleryEditorResetState() {
   var ed = galleryState.editor;
   galleryEditorDestroyViewport();
-  galleryEditorRevokeLiveUrls();
   galleryEditorCancelPreviewRetry();
   galleryEditorRevokePreviewUrl();
   galleryEditorCancelLive();
@@ -6221,6 +6389,8 @@ function galleryEditorResetState() {
   ed.workerSeq = 0;
   ed.workerAnswerSeq = 0;
   ed.workerSourceRev = 0;
+  ed.workerMaskRev = 0;
+  ed.maskRev = 0;
   ed.sourceRev = 0;
   ed.liveGen = 0;
   ed.liveDiscarded = 0;
@@ -6257,13 +6427,15 @@ function galleryEditorResetState() {
   ed.pollTimer = null;
   ed.renderRetries = 0;
   ed.preview = { status: 'idle', retries: 0, attempt: 0, timer: null, url: '', urlFromBlob: false, error: '' };
-  // P-UI1 : viewport (zoom/pan) + URL blob de l'aperçu local.
-  ed.liveUrl = '';
-  ed.liveRevoke = [];
-  ed.liveBlobToken = 0;
+  // P-UI1 : viewport (zoom/pan). P-UI3b : plus AUCUNE URL blob d'aperçu local
+  // (l'aperçu est peint dans un canvas follower — ni PNG, ni blob).
   ed.viewport = null;
   ed.viewportSize = null;
   ed.viewportFitted = false;
+  ed.viewportRetry = null;
+  ed.viewportRetries = 0;
+  ed.spacePan = false;
+  ed.chromeFrame = null;
   // P-UI2 : rail en ACCORDÉON. `active` = types de réglages AFFICHÉS (ordonnés),
   // distincts de `draft.controls` (seuls les réglages NON NEUTRES et les masques
   // y entrent, cf. galleryEditorSetControlValue) ; `openRow` = la SEULE ligne
@@ -6277,7 +6449,48 @@ function galleryEditorResetState() {
   // galleryEditorDestroyViewport) et barre flottante remise à zéro.
   var maskWrap = galleryById('gallery-editor-mask-wrap');
   if (maskWrap) maskWrap.classList.add('hidden');
+  // P-UI3b : l'aperçu local est masqué et l'image affichée redevient visible.
+  var liveWrap = galleryById('gallery-editor-live-wrap');
+  if (liveWrap) liveWrap.classList.add('hidden');
+  var imgEl = galleryEditorImageEl();
+  if (imgEl && imgEl.classList) imgEl.classList.remove('gallery-editor-image--covered');
   galleryRenderMaskBar();
+}
+
+/**
+ * H5 : touche ESPACE = « main » (pan) dans le viewport. Maintenue pendant un
+ * glisser sur le canvas du masque, elle rend le geste au viewport
+ * (`galleryEditorCanDrag`) et le dessin ne démarre pas. Branchée UNE fois.
+ */
+function galleryBindEditorPanKeys() {
+  if (typeof window === 'undefined' || !window.addEventListener) return;
+  if (window.__galleryEditorPanKeysBound) return;
+  window.__galleryEditorPanKeysBound = true;
+  var targetOk = function (e) {
+    if (galleryIsInputFocused(e)) return false;
+    var t = e && e.target;
+    var tag = (t && t.tagName) ? String(t.tagName).toLowerCase() : '';
+    return tag !== 'button';
+  };
+  var setPan = function (down) {
+    var ed = galleryState.editor;
+    if (!ed) return;
+    ed.spacePan = !!down;
+    var vpEl = galleryEditorViewportEl();
+    if (vpEl && vpEl.classList) vpEl.classList.toggle('is-pan-key', !!down);
+  };
+  window.addEventListener('keydown', function (e) {
+    if (!e || e.key !== ' ') return;
+    var ed = galleryState.editor;
+    if (!ed || !ed.open) return;
+    if (!targetOk(e)) return;
+    setPan(true);
+  });
+  window.addEventListener('keyup', function (e) {
+    if (!e || e.key !== ' ') return;
+    setPan(false);
+  });
+  window.addEventListener('blur', function () { setPan(false); });
 }
 
 /** Branche les boutons fixes du panneau (une seule fois). */
@@ -6287,6 +6500,7 @@ function galleryBindEditorControls() {
     closeBtn.__galleryEditorBound = true;
     closeBtn.addEventListener('click', function () { galleryCloseEditor(); });
   }
+  galleryBindEditorPanKeys();
 }
 
 function galleryEditorMessage(text, kind) {
@@ -6342,6 +6556,465 @@ function galleryCloseEditor(force) {
     el.setAttribute('aria-hidden', 'true');
   }
   return true;
+}
+
+/* ── OUTIL EXTERNE (miniPaint) : édition d'une image, média DÉRIVÉ ────────
+ *
+ * L'image n'est plus éditée sur place : elle part dans miniPaint (vendoré,
+ * servi sur /minipaint/), dans une iframe SAME-ORIGIN (obligatoire : son API
+ * JS est `frame.contentWindow.miniPaint`, il n'y a pas de postMessage en
+ * 5.0.1). Au retour, `on_save` livre `{blob, name}` et ce fichier est
+ * TÉLÉVERSÉ COMME UN NOUVEAU MÉDIA (`source_media_id` = l'original) :
+ * L'ORIGINAL N'EST JAMAIS ÉCRASÉ.
+ */
+
+/** Taille maximale acceptée côté client (miroir du plafond serveur : 2 GiB). */
+var GALLERY_MINIPAINT_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+
+/** Types MIME acceptés → extension (miroir de `_EXT_BY_KIND['image']`). */
+var GALLERY_MINIPAINT_EXT_BY_TYPE = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+};
+
+function galleryMinipaintEl() { return galleryById('gallery-minipaint'); }
+
+function galleryMinipaintFrameEl() { return galleryById('gallery-minipaint-frame'); }
+
+/** Chemin de montage de l'outil (capacités serveur, défaut « /minipaint/ »). */
+function galleryMinipaintBaseUrl() {
+  var caps = galleryToolCapability();
+  var url = (caps && caps.url) ? String(caps.url) : '/minipaint/';
+  if (url.charAt(url.length - 1) !== '/') url += '/';
+  return url;
+}
+
+/** Langue d'ouverture de l'outil (capacités serveur, défaut « fr »). */
+function galleryMinipaintLang() {
+  var caps = galleryToolCapability();
+  return (caps && caps.lang) ? String(caps.lang) : 'fr';
+}
+
+function galleryMinipaintBannerSet(parts) {
+  var banner = galleryById('gallery-minipaint-banner');
+  if (!banner) return;
+  while (banner.firstChild) banner.removeChild(banner.firstChild);
+  if (!parts || !parts.length) { banner.classList.add('hidden'); return; }
+  banner.classList.remove('hidden');
+  for (var i = 0; i < parts.length; i++) banner.appendChild(parts[i]);
+}
+
+function galleryMinipaintSetSpinner(on) {
+  var sp = galleryById('gallery-minipaint-spinner');
+  if (sp) sp.classList.toggle('hidden', !on);
+}
+
+function galleryMinipaintSetState(text) {
+  var el = galleryById('gallery-minipaint-state');
+  if (el) el.textContent = String(text === null || text === undefined ? '' : text);
+}
+
+/**
+ * Accède à l'API JS de l'outil dans l'iframe. `null` si l'iframe n'est pas
+ * (encore) same-origin ou si le paquet n'a pas fini de s'initialiser.
+ */
+function galleryMinipaintApi() {
+  var frame = galleryMinipaintFrameEl();
+  if (!frame) return null;
+  try {
+    var w = frame.contentWindow;
+    if (!w) return null;
+    var api = w.miniPaint;
+    return (api && typeof api === 'object') ? api : null;
+  } catch (e) {
+    // cross-origin (ne doit jamais arriver : le vendor est servi par CE
+    // serveur) → aucun accès possible, on le dit plus haut.
+    return null;
+  }
+}
+
+/** Bouton ✕ de l'overlay : branché UNE seule fois. */
+function galleryBindMinipaintControls() {
+  var btn = galleryById('gallery-minipaint-close');
+  if (btn && !btn.__galleryMinipaintBound) {
+    btn.__galleryMinipaintBound = true;
+    btn.addEventListener('click', function () { galleryCloseTool(); });
+  }
+  var frame = galleryMinipaintFrameEl();
+  if (frame && !frame.__galleryMinipaintBound) {
+    frame.__galleryMinipaintBound = true;
+    frame.addEventListener('load', function () { galleryMinipaintOnFrameLoad(); });
+  }
+}
+
+/**
+ * Ouvre l'outil externe sur CE média (overlay plein onglet).
+ *
+ * Refuse poliment quand `galleryToolAvailability` dit non (jamais de bouton
+ * mort ni d'iframe vide) : le message est le MÊME que celui du bouton.
+ *
+ * Chargement : l'iframe est d'abord montée SANS image (`?lang=`), puis :
+ *
+ *   * CHEMIN B (par défaut — l'API JS existe) : le média est téléchargé ici
+ *     (`GET /api/media/<id>/download`, même origine, COOKIE DE SESSION
+ *     COMPRIS) puis passé à `miniPaint.open(file, {name})`. C'est le chemin
+ *     le plus sûr : aucun paramètre d'URL à encoder, aucune URL de fichier
+ *     exposée ;
+ *   * CHEMIN A (repli, si l'API JS manque) : `?image=<url>` — miniPaint 5.0.1
+ *     ne décode PAS le paramètre (`location.search` brut), l'URL doit donc
+ *     être passée TELLE QUELLE. On ne l'accepte que si `encodeURIComponent`
+ *     est l'identité sur cette URL (aucun caractère réservé) — sinon on refuse
+ *     plutôt que de concaténer une URL cassée.
+ *
+ * ⚠️ On n'utilise JAMAIS `/api/media/<id>/export` comme source : cette route
+ * est un TÉLÉCHARGEMENT (`as_attachment=True`), elle reconvertit l'image et
+ * peut répondre 202/503.
+ */
+function galleryOpenTool(item) {
+  if (!item) { galleryToast("Sélectionnez une image à envoyer vers l'outil.", 'info'); return false; }
+  var av = galleryToolAvailability(item);
+  if (!av.enabled) { galleryToast(av.reason, 'info'); return false; }
+  var el = galleryMinipaintEl();
+  var frame = galleryMinipaintFrameEl();
+  if (!el || !frame) {
+    galleryToast("Outil externe introuvable (index.html : #gallery-minipaint).", 'error');
+    return false;
+  }
+  var mp = galleryState.minipaint;
+  mp.open = true;
+  mp.item = item;
+  mp.loading = true;
+  mp.saving = false;
+  mp.error = '';
+  mp.triedImageParam = false;
+  var fn = galleryById('gallery-minipaint-filename');
+  if (fn) fn.textContent = item.filename || '';
+  el.classList.remove('hidden');
+  el.setAttribute('aria-hidden', 'false');
+  galleryBindMinipaintControls();
+  galleryMinipaintBannerSet(null);
+  galleryMinipaintSetSpinner(true);
+  galleryMinipaintSetState('Chargement…');
+  frame.src = galleryMinipaintBaseUrl() + '?lang=' + encodeURIComponent(galleryMinipaintLang());
+  return true;
+}
+
+/** Ferme l'overlay (libère l'iframe : le document chargé est détruit). */
+function galleryCloseTool(force) {
+  var mp = galleryState.minipaint;
+  if (!mp || !mp.open) return false;
+  if (!force && mp.saving && typeof window.confirm === 'function') {
+    if (!window.confirm("Fermer l'outil ? L'enregistrement en cours sera abandonné.")) return false;
+  }
+  var frame = galleryMinipaintFrameEl();
+  if (frame) {
+    // Débranche l'API de l'iframe (référence morte) puis vide-la : le
+    // document miniPaint et son historique sont libérés.
+    try { var w = frame.contentWindow; if (w) w.miniPaint = null; } catch (e) { /* ignoré */ }
+    try { frame.src = 'about:blank'; } catch (e2) { /* ignoré */ }
+  }
+  mp.open = false;
+  mp.item = null;
+  mp.loading = false;
+  mp.saving = false;
+  mp.error = '';
+  mp.triedImageParam = false;
+  galleryMinipaintSetSpinner(false);
+  galleryMinipaintBannerSet(null);
+  galleryMinipaintSetState('');
+  var fn = galleryById('gallery-minipaint-filename');
+  if (fn) fn.textContent = '';
+  var el = galleryMinipaintEl();
+  if (el) {
+    el.classList.add('hidden');
+    el.setAttribute('aria-hidden', 'true');
+  }
+  return true;
+}
+
+/**
+ * `load` de l'iframe : installe le HOOK DE RETOUR puis pousse l'image.
+ *
+ * Le hook `on_save` est posé AVANT l'ouverture du document : sans lui, le
+ * "File > Save" de l'outil écrirait sur le disque local au lieu de revenir
+ * ici.
+ */
+function galleryMinipaintOnFrameLoad() {
+  var mp = galleryState.minipaint;
+  if (!mp || !mp.open || !mp.item) return;
+  var frame = galleryMinipaintFrameEl();
+  if (frame && frame.src === 'about:blank') return; // fermeture en cours
+  var api = galleryMinipaintApi();
+  if (api && typeof api.open === 'function') {
+    galleryMinipaintInstallSaveHook(api);
+    galleryMinipaintPushImage(api, mp.item);
+    return;
+  }
+  // CHEMIN A : pas d'API JS exploitable → paramètre `?image=` (URL brute).
+  if (!mp.triedImageParam) {
+    mp.triedImageParam = true;
+    var url = galleryDownloadUrl(mp.item);
+    // miniPaint 5.0.1 lit `location.search` SANS décoder : le paramètre doit
+    // donc être passé brut. On accepte l'URL TANT QU'elle ne porte aucun
+    // caractère qui casserait la chaîne de requête (séparateurs, fragment,
+    // espace, guillemets…) — sinon on refuse plutôt que de concaténer une
+    // URL tronquée.
+    if (/[&#=?%\s"'<>\\]/.test(url)) {
+      galleryMinipaintFail(
+        "L'API de l'éditeur externe est indisponible et l'URL du média ne peut "
+        + 'pas être transmise telle quelle.'
+      );
+      return;
+    }
+    galleryMinipaintSetState('Chargement de l\'image…');
+    var base = galleryMinipaintBaseUrl();
+    frame.src = base + '?lang=' + encodeURIComponent(galleryMinipaintLang()) + '&image=' + url;
+    return;
+  }
+  galleryMinipaintFail("L'éditeur externe n'a pas répondu (API miniPaint introuvable).");
+}
+
+/** Erreur visible de l'overlay (bandeau + etat + spinner off). */
+function galleryMinipaintFail(message) {
+  var mp = galleryState.minipaint;
+  if (mp) { mp.loading = false; mp.error = String(message || ''); }
+  galleryMinipaintSetSpinner(false);
+  galleryMinipaintSetState('Erreur');
+  galleryMinipaintBannerSet([galleryEditorMessage(message, 'error')]);
+}
+
+/** Branche le RETOUR de l'outil : `on_save({blob, name})` (contrat 5.0.1). */
+function galleryMinipaintInstallSaveHook(api) {
+  try {
+    api.on_save = function (file) {
+      // La valeur rendue est une PROMESSE : rejetée → l'outil affiche
+      // l'erreur et le document reste « non enregistré » (c'est exactement
+      // le contrat de l'exemple officiel open-edit-save.html).
+      return galleryMinipaintOnSave(file);
+    };
+  } catch (e) {
+    galleryMinipaintFail("Impossible d'installer le retour de l'éditeur externe.");
+  }
+}
+
+/** Télécharge le média source (même origine : cookie de session compris). */
+function galleryMinipaintFetchSource(item) {
+  return fetch(galleryDownloadUrl(item), { credentials: 'same-origin' }).then(function (res) {
+    if (!res.ok) throw new Error('Téléchargement du média impossible (HTTP ' + res.status + ').');
+    return res.blob();
+  }).then(function (blob) {
+    var name = (item && item.filename) ? String(item.filename) : 'image.png';
+    try {
+      if (typeof window.File === 'function') {
+        return new window.File([blob], name, { type: blob.type || 'image/png' });
+      }
+    } catch (e) { /* repli : un Blob suffit à miniPaint.open */ }
+    return blob;
+  });
+}
+
+/** CHEMIN B : pousse l'image dans l'outil via son API JS. */
+function galleryMinipaintPushImage(api, item) {
+  var id = item.id;
+  galleryMinipaintFetchSource(item).then(function (source) {
+    var mp = galleryState.minipaint;
+    if (!mp || !mp.open || !mp.item || String(mp.item.id) !== String(id)) return null;
+    galleryMinipaintInstallSaveHook(api);
+    return Promise.resolve(api.open(source, { name: String(item.filename || 'image.png') })).then(function () {
+      var cur = galleryState.minipaint;
+      if (!cur || !cur.open || !cur.item || String(cur.item.id) !== String(id)) return;
+      cur.loading = false;
+      galleryMinipaintSetSpinner(false);
+      galleryMinipaintBannerSet(null);
+      galleryMinipaintSetState('Prêt');
+    });
+  }).catch(function (err) {
+    var cur = galleryState.minipaint;
+    if (!cur || !cur.open || !cur.item || String(cur.item.id) !== String(id)) return;
+    galleryMinipaintFail((err && err.message) ? err.message : "Ouverture de l'image impossible.");
+  });
+}
+
+/** Extension acceptée pour un type MIME (sinon `null` → refus expliqué). */
+function galleryMinipaintExtForType(type) {
+  var t = String(type || '').toLowerCase();
+  if (t === 'image/jpg') t = 'image/jpeg';
+  return GALLERY_MINIPAINT_EXT_BY_TYPE[t] || null;
+}
+
+/** Nom du média dérivé (sans extension : le serveur ajoute la sienne). */
+function galleryMinipaintDerivedName(item) {
+  var base = String((item && item.filename) || 'image');
+  var ext = String((item && item.ext) || '');
+  if (ext && base.slice(-ext.length).toLowerCase() === ext.toLowerCase()) {
+    base = base.slice(0, -ext.length);
+  }
+  return (base || 'image') + '-edite';
+}
+
+/**
+ * Valide le blob rendu par l'outil. LÈVE (message clair) plutôt que de
+ * laisser passer un fichier que le serveur refusera APRÈS l'attente.
+ */
+function galleryMinipaintValidate(file) {
+  var blob = (file && file.blob) ? file.blob : null;
+  if (!blob) throw new Error("L'éditeur n'a renvoyé aucune image.");
+  if (!(blob.size > 0)) throw new Error('Image vide : rien à enregistrer.');
+  if (blob.size > GALLERY_MINIPAINT_MAX_BYTES) {
+    throw new Error('Image trop volumineuse (maximum 2 Go).');
+  }
+  var ext = galleryMinipaintExtForType(blob.type);
+  if (!ext) {
+    throw new Error(
+      'Format non pris en charge (« ' + (blob.type || 'inconnu')
+      + " ») : exporte l'image en PNG, JPG ou WEBP."
+    );
+  }
+  return { blob: blob, ext: ext, name: (file && file.name) ? String(file.name) : '' };
+}
+
+/** POST JSON du flow d'upload (même origine, cookie compris). */
+function galleryMinipaintPostJson(url, body) {
+  return fetch(url, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  }).then(function (res) {
+    return galleryJson(res).then(function (data) {
+      if (!res.ok || !data || data.error) {
+        throw new Error((data && data.error) || ('HTTP ' + res.status));
+      }
+      return data;
+    });
+  });
+}
+
+/**
+ * Crée le média DÉRIVÉ en réutilisant le flow d'upload existant :
+ * `init` → `chunk`(s) → `complete`.
+ *
+ *  * Le média SOURCE n'est jamais touché (aucun PUT, aucun remplacement de
+ *    fichier) : on annonce `source_media_id` et le serveur crée une NOUVELLE
+ *    ligne `media_files` (mutant U3 : écraser la source rougit les tests
+ *    backend ET front) ;
+ *  * `prompt` / `workflow` ne sont pas renvoyés : le serveur les HÉRITE de la
+ *    source quand `source_media_id` est fourni ;
+ *  * la vignette n'est pas demandée : la clé de cache est indexée par l'id du
+ *    nouveau média → génération paresseuse au premier GET.
+ */
+function galleryMinipaintUploadDerived(file, item) {
+  var v;
+  try { v = galleryMinipaintValidate(file); }
+  catch (e) { return Promise.reject(e); }
+  if (!item || item.id === undefined || item.id === null) {
+    return Promise.reject(new Error('Aucun média source.'));
+  }
+  var base = galleryApiBase();
+  var initBody = {
+    kind: 'image',
+    ext: v.ext,
+    filename: galleryMinipaintDerivedName(item),
+    subfolder: item.subfolder || '',
+    size: v.blob.size,
+    source_media_id: item.id,
+  };
+  return galleryMinipaintPostJson(base + '/media/init', initBody).then(function (init) {
+    var chunkSize = (init.chunk_size > 0) ? init.chunk_size : v.blob.size;
+    var total = (init.total_chunks > 0) ? init.total_chunks : 1;
+    var chain = Promise.resolve();
+    for (var i = 0; i < total; i++) {
+      (function (index) {
+        chain = chain.then(function () {
+          var start = index * chunkSize;
+          var part = v.blob.slice(start, Math.min(v.blob.size, start + chunkSize));
+          var fd = new FormData();
+          fd.append('upload_id', init.upload_id);
+          fd.append('chunk_index', String(index));
+          fd.append('data', part, init.upload_id + '.part');
+          return fetch(base + '/media/chunk', {
+            method: 'POST', credentials: 'same-origin', body: fd,
+          }).then(function (res) {
+            return galleryJson(res).then(function (d) {
+              if (!res.ok || (d && d.error)) {
+                throw new Error((d && d.error) || ('HTTP ' + res.status));
+              }
+              return d;
+            });
+          });
+        });
+      })(i);
+    }
+    return chain.then(function () {
+      return galleryMinipaintPostJson(base + '/media/complete', { upload_id: init.upload_id });
+    });
+  });
+}
+
+/** Le média est-il dans la page courante de la collection ? */
+function galleryCollectionHasId(id) {
+  var col = galleryState.collection;
+  if (!col) return false;
+  var total = (typeof col.total === 'number') ? col.total : 0;
+  for (var i = 0; i < total; i++) {
+    var it = (typeof col.at === 'function') ? col.at(i) : null;
+    if (it && String(it.id) === String(id)) return true;
+  }
+  return false;
+}
+
+/** Sélectionne un média par id (après rechargement de la grille). */
+function gallerySelectMediaById(id) {
+  var grid = galleryState.grid;
+  if (!grid || !grid.selection) return false;
+  if (!galleryCollectionHasId(id)) return false;
+  try {
+    grid.selection.set([id]);
+    return true;
+  } catch (e) { return false; }
+}
+
+/**
+ * RETOUR de l'outil : `on_save({blob, name})`.
+ *
+ * Succès → fermeture de l'overlay, rechargement de la grille, sélection du
+ * NOUVEAU média. Échec → la promesse est REJETÉE : miniPaint affiche
+ * l'erreur et le document reste « non enregistré » (mutant U5 : avaler
+ * l'erreur ferait croire à un enregistrement réussi).
+ */
+function galleryMinipaintOnSave(file) {
+  var mp = galleryState.minipaint;
+  var item = mp ? mp.item : null;
+  if (mp) mp.saving = true;
+  galleryMinipaintSetState('Enregistrement…');
+  galleryMinipaintSetSpinner(true);
+  var upload;
+  try {
+    upload = galleryMinipaintUploadDerived(file, item);
+  } catch (e) {
+    upload = Promise.reject(e);
+  }
+  return upload.then(function (created) {
+    var cur = galleryState.minipaint;
+    if (cur) cur.saving = false;
+    galleryMinipaintSetSpinner(false);
+    galleryCloseTool(true);
+    galleryToast('Image enregistrée comme nouveau média.', 'success');
+    return Promise.resolve(galleryReload()).then(function () {
+      var id = (created && created.id !== undefined) ? created.id : null;
+      if (id !== null) gallerySelectMediaById(id);
+      return created;
+    });
+  }, function (err) {
+    var cur = galleryState.minipaint;
+    if (cur) cur.saving = false;
+    var msg = (err && err.message) ? err.message : String(err || 'Échec inconnu');
+    galleryMinipaintSetSpinner(false);
+    galleryMinipaintSetState('Non enregistré');
+    galleryMinipaintBannerSet([galleryEditorMessage(msg, 'error')]);
+    throw new Error(msg);
+  });
 }
 
 /** GET /api/media/<id>/edits → document NORMALISÉ + état du rendu. */
@@ -7105,9 +7778,12 @@ function galleryEditorLiveReducedSource() {
 
 /**
  * Vrai si un aperçu RÉDUIT est possible : source plus grande que le côté
- * réduit ET aucun masque local (un masque est à la taille de l'aperçu — il ne
- * peut pas être appliqué à une résolution réduite : on reste alors en pleine
- * résolution, toujours hors thread principal).
+ * réduit ET pas de masque NON VIDE.
+ *
+ * P-UI3b (H2/T2) : un masque VIDE (tous zéros) ne bloque plus la réduction —
+ * un simple clic « Nouveau masque » ne dégrade plus l'aperçu en pleine
+ * résolution. Un masque est « vide » d'après le drapeau `nonEmpty` tenu par le
+ * dessin (aucun parcours de 786 432 octets à chaque mouvement).
  */
 function galleryEditorLiveCanReduce() {
   var ed = galleryState.editor;
@@ -7118,7 +7794,8 @@ function galleryEditorLiveCanReduce() {
   var keys = Object.keys(masks);
   for (var i = 0; i < keys.length; i++) {
     var m = masks[keys[i]];
-    if (m && m.gray && m.w > 0 && m.h > 0) return false;
+    if (!m || !m.gray || !(m.w > 0) || !(m.h > 0)) continue;
+    if (!galleryEditorMaskIsEmpty(m)) return false;   // masque NON VIDE : pleine résolution
   }
   return !!galleryEditorLiveReducedSource();
 }
@@ -7184,19 +7861,39 @@ function galleryEditorReleaseWorker(broken) {
 }
 
 /**
- * Repli SYNCHRONE immédiat après un échec du Worker (`worker.onerror`, ou
- * message `error` d'un rendu) : le Worker est abandonné définitivement, les
- * minuteries d'aperçu en cours sont vidées et l'aperçu est rendu UNE SEULE
- * fois sur le fil principal — le repli débouncé de `galleryEditorScheduleLive`
- * ne vient donc jamais par-dessus (double rendu supprimé).
- * @returns {object|null} résultat de la brique, ou null si rien n'a été rendu
+ * Repli après un échec du Worker (`worker.onerror`, ou message `error` d'un
+ * rendu) : le Worker est abandonné définitivement et les minuteries d'aperçu
+ * en cours sont vidées. P-UI3b (H3) : le repli est PLANIFIÉ à la prochaine
+ * frame (jamais un calcul synchrone dans le gestionnaire d'évènement du
+ * Worker) — un seul rendu, et la note dit honnêtement que le repli est lent.
+ * @returns {null}
  */
 function galleryEditorWorkerFallback() {
   var ed = galleryState.editor;
   galleryEditorReleaseWorker(true);
   if (!ed || !ed.open) return null;
   galleryEditorCancelLive();
-  return galleryEditorApplyLivePreview();
+  var gen = ed.liveGen;
+  galleryEditorNextFrame(function () {
+    var st = galleryState.editor;
+    if (!st || !st.open || st.liveGen !== gen) return;
+    if (st.live && st.live.status === 'ready' && st.live.gen === gen) return;
+    galleryEditorApplyLivePreview();
+  });
+  galleryRenderEditorLiveNote();
+  return null;
+}
+
+/** Prochaine frame (rAF si disponible) — sinon un timer court. */
+function galleryEditorNextFrame(fn) {
+  try {
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      return window.requestAnimationFrame(fn);
+    }
+  } catch (e) { /* repli timer */ }
+  var timer = setTimeout(fn, 16);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  return timer;
 }
 
 /** Pousse la source d'aperçu (pleine + réduite) dans le Worker — une fois. */
@@ -7247,6 +7944,34 @@ function galleryEditorLiveMasks() {
 }
 
 /**
+ * Pousse les MASQUES dans le Worker — UNE FOIS PAR RÉVISION (P-UI3b/H2/T4).
+ * Avant : chaque demande finale re-clonait until 786 Ko de gris. Ici, le
+ * Worker garde les masques et `render` ne porte plus que le document.
+ */
+function galleryEditorPushMasks(worker) {
+  var ed = galleryState.editor;
+  if (ed.workerMaskRev === ed.maskRev) return true;
+  var masks = galleryEditorLiveMasks();
+  try { worker.postMessage({ type: 'masks', masks: masks }); } catch (e) { return false; }
+  ed.workerMaskRev = ed.maskRev;
+  return true;
+}
+
+/** Ids des masques locaux VIDES (tous zéros) : le rendu RÉDUIT les reçoit en
+ * masques zéro de la taille réduite (le Worker en tient un seul en cache). */
+function galleryEditorEmptyMaskIds() {
+  var ed = galleryState.editor;
+  var out = [];
+  var masks = ed.masks || {};
+  var keys = Object.keys(masks);
+  for (var i = 0; i < keys.length; i++) {
+    var m = masks[keys[i]];
+    if (m && m.gray && m.w > 0 && m.h > 0 && galleryEditorMaskIsEmpty(m)) out.push(keys[i]);
+  }
+  return out;
+}
+
+/**
  * Demande un rendu d'aperçu au Worker.
  * @param {string} mode 'fast' (résolution réduite, pendant le mouvement) ou
  *                      'final' (résolution d'aperçu, après l'arrêt)
@@ -7260,6 +7985,7 @@ function galleryEditorRequestLive(mode) {
   if (!worker) return false;
   if (!galleryEditorPushSource(worker)) { galleryEditorReleaseWorker(true); return false; }
   var isFinal = (mode === 'final');
+  if (isFinal && !galleryEditorPushMasks(worker)) { galleryEditorReleaseWorker(true); return false; }
   var msg = {
     type: 'render',
     seq: ++ed.workerSeq,
@@ -7267,7 +7993,9 @@ function galleryEditorRequestLive(mode) {
     mode: isFinal ? 'final' : 'fast',
     edits: galleryEditorLiveDoc(),
   };
-  if (isFinal) msg.masks = galleryEditorLiveMasks();
+  // P-UI3b : les masques ne voyagent PLUS dans la demande (ils sont poussés
+  // une fois par révision) ; le rendu RÉDUIT ne reçoit que les masques VIDES.
+  if (!isFinal) msg.emptyMasks = galleryEditorEmptyMaskIds();
   try { worker.postMessage(msg); } catch (e) {
     galleryEditorReleaseWorker(true);
     return false;
@@ -7357,12 +8085,15 @@ function galleryEditorApplyLiveResult(result, meta) {
 /**
  * Planifie l'aperçu LOCAL après un mouvement (curseur, pinceau, feather,
  * masque) :
+ *   - brouillon PROPRE (ouverture) → rendu PLEINE résolution TOUT DE SUITE
+ *     (H4a : jamais l'aperçu réduit flou comme premier affichage) ;
  *   - Worker utilisable et source RÉDUCTIBLE → rendu RÉDUIT immédiat (le
- *     Worker coalesce : seule la dernière demande tourne) puis rendu PLEINE
- *     résolution après l'arrêt du mouvement ; les curseurs ne sont JAMAIS
- *     bloqués par un calcul sur le fil principal ;
- *   - sinon (source déjà petite, masque local, ou Workers indisponibles) →
- *     un seul rendu après le débounce historique.
+ *     Worker coalesce) puis rendu PLEINE résolution après l'arrêt du mouvement ;
+ *   - Worker utilisable mais source non réductible (petite source ou masque
+ *     NON VIDE) → demande FINALE DÉBOUNCÉE (H2/T3 : plus une demande par
+ *     mouvement) ;
+ *   - sinon (sans Worker) → UN rendu synchrone après un débounce ALLONGÉ
+ *     quand le Worker a échoué (H3 : jamais un calcul par input).
  */
 function galleryEditorScheduleLive() {
   var ed = galleryState.editor;
@@ -7373,33 +8104,52 @@ function galleryEditorScheduleLive() {
   var src = ed.source;
   var ready = !!(src && src.status === 'ready' && src.rgba);
   if (ready && galleryEditorWorkerUsable()) {
-    if (galleryEditorLiveCanReduce()) {
+    if (!ed.dirty) {
+      // H4a : ouverture d'une image sans modification → premier rendu FINAL.
+      if (galleryEditorRequestLive('final')) return;
+    } else if (galleryEditorLiveCanReduce()) {
       // Réduit TOUT DE SUITE (le Worker coalesce : la dernière demande gagne),
       // puis PLEINE résolution après l'arrêt du mouvement.
       if (galleryEditorRequestLive('fast')) {
-        var timerFinal = setTimeout(function () {
-          ed.liveFinalTimer = null;
-          if (!galleryState.editor.open || ed.liveGen !== gen) return;
-          if (!galleryEditorRequestLive('final')) galleryEditorApplyLivePreview();
-        }, galleryEditorFinalDebounceMs());
-        if (timerFinal && typeof timerFinal.unref === 'function') timerFinal.unref();
-        ed.liveFinalTimer = timerFinal;
+        galleryEditorScheduleFinalLive(gen);
         return;
       }
-    } else if (galleryEditorRequestLive('final')) {
-      // Petite source ou masque local : pleine résolution, toujours hors fil.
+    } else {
+      // Masque non vide / petite source : pleine résolution, DÉBOUNCÉE.
+      galleryEditorScheduleFinalLive(gen);
       return;
     }
     // Worker qui vient de lâcher → repli synchrone ci-dessous.
   }
-  // REPLI SYNCHRONE (sans Worker) : un seul rendu après le débounce historique.
+  // REPLI SYNCHRONE (sans Worker) : un seul rendu après le débounce.
   var timer = setTimeout(function () {
     ed.liveTimer = null;
     if (!galleryState.editor.open || ed.liveGen !== gen) return;
     galleryEditorApplyLivePreview();
-  }, galleryEditorDebounceMs());
+  }, galleryEditorFallbackDebounceMs());
   if (timer && typeof timer.unref === 'function') timer.unref();
   ed.liveTimer = timer;
+}
+
+/** Demande FINALE différée (arrêt du mouvement) — repli synchrone si le
+ * Worker lâche entre-temps. */
+function galleryEditorScheduleFinalLive(gen) {
+  var ed = galleryState.editor;
+  var timer = setTimeout(function () {
+    ed.liveFinalTimer = null;
+    if (!galleryState.editor.open || ed.liveGen !== gen) return;
+    if (!galleryEditorRequestLive('final')) galleryEditorApplyLivePreview();
+  }, galleryEditorFinalDebounceMs());
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  ed.liveFinalTimer = timer;
+}
+
+/** Débounce du repli synchrone : ALLONGÉ quand le Worker a échoué (H3). */
+function galleryEditorFallbackDebounceMs() {
+  var base = galleryEditorDebounceMs();
+  var ed = galleryState.editor;
+  if (ed && ed.workerBroken) return Math.max(base, GALLERY_EDITOR_FALLBACK_DEBOUNCE);
+  return base;
 }
 
 /**
@@ -7445,17 +8195,6 @@ function galleryEditorApplyLivePreview() {
   return galleryEditorApplyLiveResult(result, { final: true, gen: ed.liveGen });
 }
 
-var galleryEditorScratchEl = null;
-
-/** Petit canvas hors écran réutilisé : reçoit les RGBA du rendu, SANS agrandissement. */
-function galleryEditorScratchCanvas() {
-  if (galleryEditorScratchEl) return galleryEditorScratchEl;
-  var doc = (typeof window !== 'undefined' && window.document) ? window.document : null;
-  if (!doc || typeof doc.createElement !== 'function') return null;
-  try { galleryEditorScratchEl = doc.createElement('canvas'); } catch (e) { galleryEditorScratchEl = null; }
-  return galleryEditorScratchEl;
-}
-
 /**
  * Dimensions d'AFFICHAGE de l'aperçu = celles du rendu PLEINE résolution du
  * brouillon courant (recadrage compris) : la taille affichée ne saute donc
@@ -7475,36 +8214,22 @@ function galleryEditorLiveDisplaySize() {
   return { w: src.w, h: src.h };
 }
 
-/** Blob PNG des pixels RGBA (encodeur PUR, 0 LSB, aucune recompression). */
-function galleryEditorRgbaPngBlob(rgba, w, h) {
-  var bytes = galleryEncodeRgbaPng(rgba, w, h);
-  if (!bytes) return null;
-  try { return new Blob([bytes], { type: 'image/png' }); } catch (e) { return null; }
-}
-
-/** Pose le blob du rendu local comme source de l'UNIQUE image affichée. */
-function galleryEditorApplyLiveSrc(blob) {
-  var ed = galleryState.editor;
-  var img = galleryEditorImageEl();
-  if (!ed || !ed.open || !img || !blob) return false;
-  var url = galleryPreviewObjectUrl(blob);
-  if (!url) return false;
-  var prev = ed.liveUrl || '';
-  if (prev && prev !== url) galleryEditorScheduleRevoke(prev);
-  ed.liveUrl = url;
-  img.src = url;
-  return true;
-}
+/** Canvas d'AFFICHAGE de l'aperçu local (follower du viewport). */
+function galleryEditorLiveCanvasEl() { return galleryById('gallery-editor-live-canvas'); }
 
 /**
- * AFFICHE l'aperçu local (WYSIWYG) sur l'image RÉELLEMENT AFFICHÉE
- * (#gallery-editor-image) : les RGBA du rendu sont écrits dans le canvas hors
- * écran À LEURS DIMENSIONS (result.w×result.h, AUCUN agrandissement : 0 LSB),
- * encodés en PNG puis posés en Blob URL (l'ancienne URL est révoquée APRÈS le
- * load de la nouvelle). Les dimensions IMAGE du viewport (`setImageSize`) sont
- * posées AVANT le swap de src et SEULEMENT si elles changent : entre deux
- * rendus de même taille le transform (zoom/pan) survit au changement de src.
- * Aucun lien entre dimensions du rendu et cadrage affiché.
+ * AFFICHE l'aperçu local (WYSIWYG) dans le CANVAS du viewport — P-UI3b (H1).
+ *
+ * Avant : les RGBA étaient encodés en PNG NON COMPRESSÉ en JS pur (3,1 Mo
+ * pour 1024×768, ~43 ms), posés en Blob + objectURL, puis DÉCODÉS par le
+ * navigateur à chaque image d'aperçu — plus un putImageData sur un canvas
+ * hors écran jamais relu.
+ * Maintenant : `putImageData` DIRECT dans le canvas affiché (0 encodage, 0 blob,
+ * 0 décodage, 0 LSB), à la résolution du rendu (aucun agrandissement) ; le
+ * viewport applique le transform au follower qui le contient.
+ * Les dimensions IMAGE du viewport restent celles de la SOURCE (recadrage
+ * compris) et ne changent qu'à l'ouverture d'un crop/source : le zoom/pan
+ * survit aux rendus.
  * @returns {boolean}
  */
 function galleryEditorShowLive(result) {
@@ -7513,31 +8238,49 @@ function galleryEditorShowLive(result) {
   var w = Math.floor(Number(result.w));
   var h = Math.floor(Number(result.h));
   if (!(w > 0) || !(h > 0) || !result.rgba) return false;
+  var n = w * h * 4;
+  if (result.rgba.length < n) return false;
   galleryEditorEnsureViewport();
-  // Dimensions du RENDU (espace image) — posées AVANT le swap de src.
+  // Dimensions du RENDU (espace image) — posées AVANT le blit.
   var display = galleryEditorLiveDisplaySize();
   var outW = (display && display.w > 0) ? display.w : w;
   var outH = (display && display.h > 0) ? display.h : h;
   galleryEditorSetViewportImageSize(outW, outH);
-  // 1) RGBA → canvas hors écran à la résolution du rendu (jamais agrandis).
-  var canvas = galleryEditorScratchCanvas();
+  var canvas = galleryEditorLiveCanvasEl();
+  if (!canvas) return false;
   var ctx = null;
-  try { ctx = canvas ? (canvas.getContext && canvas.getContext('2d')) : null; } catch (e) { ctx = null; }
-  if (canvas && ctx) {
-    try {
+  try { ctx = canvas.getContext && canvas.getContext('2d'); } catch (e) { ctx = null; }
+  if (!ctx) return false;
+  try {
+    if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
-      var data = ctx.createImageData(w, h);
-      data.data.set(result.rgba);
-      ctx.putImageData(data, 0, 0);
-    } catch (e2) { ctx = null; }
-  }
-  // 2) Blob PNG : encodeur PUR systématique (0 LSB, déterministe, mêmes octets
-  //    navigateur/Node). On n'utilise PAS canvas.toBlob : il recompresse le PNG
-  //    (flux non déterministe) et peut arrondir l'alpha prémultiplié — les
-  //    octets ne seraient plus ceux de la brique.
-  var blob = galleryEditorRgbaPngBlob(result.rgba, w, h);
-  return galleryEditorApplyLiveSrc(blob);
+      canvas.__galleryLiveImage = null;
+    }
+    // ImageData réutilisé tant que la taille ne change pas (zéro allocation
+    // par image d'aperçu) — `set` copie les octets tels quels (0 LSB).
+    var img = canvas.__galleryLiveImage;
+    if (!img || img.width !== w || img.height !== h) {
+      img = ctx.createImageData(w, h);
+      canvas.__galleryLiveImage = img;
+    }
+    img.data.set(result.rgba.length === n ? result.rgba : result.rgba.subarray(0, n));
+    ctx.putImageData(img, 0, 0);
+  } catch (e2) { return false; }
+  // Boîte du canvas au letterbox de l'image (repère local du follower).
+  galleryEditorMaskRelayout();
+  return true;
+}
+
+/**
+ * Vrai si l'aperçu tourne SANS Worker (repli synchrone lent sur le fil
+ * principal). H3 : l'utilisateur doit le SAVOIR — jamais une lenteur muette.
+ */
+function galleryEditorWorkerUnavailable() {
+  var ed = galleryState.editor;
+  if (!ed) return false;
+  if (ed.workerBroken) return true;
+  return !galleryEditorWorkerFactory();
 }
 
 function galleryRenderEditorLiveNote() {
@@ -7552,15 +8295,17 @@ function galleryRenderEditorLiveNote() {
     note.textContent = 'Aperçu local indisponible : ' + (ed.source.error || 'source illisible');
   } else if (ed.dirty) {
     note.className = 'gallery-editor-live-note';
+    // H3 : repli sans Worker SIGNALÉ (texte honnête, aucun bouton mort).
+    var slow = galleryEditorWorkerUnavailable() ? ' — aperçu sans Worker (repli lent)' : '';
     if (ed.live && ed.live.w) {
       // P3e : l'aperçu de MOUVEMENT est rendu à résolution RÉDUITE (jamais
       // présenté comme la résolution finale) — le libellé le dit.
       note.textContent = (ed.live.final === false)
         ? 'Aperçu local réduit pendant le mouvement (non enregistré) — '
-          + ed.live.w + '×' + ed.live.h
-        : 'Aperçu local (non enregistré) — ' + ed.live.w + '×' + ed.live.h;
+          + ed.live.w + '×' + ed.live.h + slow
+        : 'Aperçu local (non enregistré) — ' + ed.live.w + '×' + ed.live.h + slow;
     } else {
-      note.textContent = 'Aperçu local (non enregistré) — calcul en cours…';
+      note.textContent = 'Aperçu local (non enregistré) — calcul en cours…' + slow;
     }
   } else {
     note.className = 'gallery-editor-live-note';
@@ -8121,49 +8866,6 @@ function galleryEncodeMaskPng(gray, w, h) {
   return png;
 }
 
-/**
- * Encode des pixels RGBA (`w×h`, 4 octets/pixel) en PNG **RGBA** (type couleur
- * 6, 8 bits, filtre 0, zlib stocké). Pur, déterministe, sans dépendance :
- * mêmes octets navigateur/Node. Sert à l'aperçu LOCAL de l'éditeur (0 LSB :
- * aucun agrandissement, aucune recompression).
- * @returns {Uint8Array|string} les octets PNG (ou '' si dimensions invalides)
- */
-function galleryEncodeRgbaPng(rgba, w, h) {
-  w = Math.floor(Number(w));
-  h = Math.floor(Number(h));
-  if (!(w > 0) || !(h > 0) || !rgba || rgba.length < w * h * 4) return '';
-  var stride = w * 4;
-  var raw = new Uint8Array((stride + 1) * h);
-  for (var y = 0; y < h; y++) {
-    raw[y * (stride + 1)] = 0; // filtre None
-    raw.set(rgba.subarray(y * stride, y * stride + stride), y * (stride + 1) + 1);
-  }
-  var idat = galleryZlibStored(raw);
-  var ihdr = new Uint8Array(13);
-  var dv = new DataView(ihdr.buffer, ihdr.byteOffset, ihdr.byteLength);
-  dv.setUint32(0, w);
-  dv.setUint32(4, h);
-  ihdr[8] = 8;  // bit depth
-  ihdr[9] = 6;  // color type 6 = RGBA
-  ihdr[10] = 0; // compression
-  ihdr[11] = 0; // filtre
-  ihdr[12] = 0; // entrelacement
-  var chunks = [
-    new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
-    galleryPngChunk('IHDR', ihdr),
-    galleryPngChunk('IDAT', idat),
-    galleryPngChunk('IEND', new Uint8Array(0)),
-  ];
-  var total = 0;
-  for (var i = 0; i < chunks.length; i++) total += chunks[i].length;
-  var png = new Uint8Array(total);
-  var off = 0;
-  for (var c = 0; c < chunks.length; c++) {
-    png.set(chunks[c], off);
-    off += chunks[c].length;
-  }
-  return png;
-}
 
 var GALLERY_B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -8313,8 +9015,15 @@ function galleryEditorAddMask() {
     w: ed.source.w,
     h: ed.source.h,
     png: null,
+    // P-UI3b : état incrémental du masque — « non vide » (drapeau), nombre de
+    // pixels non nuls, révision de peinture, rectangle sale du dernier trait.
+    nonEmpty: false,
+    nonZero: 0,
+    paintRev: 0,
+    dirtyRect: null,
   };
   ed.activeMaskId = id;
+  ed.maskRev = (ed.maskRev || 0) + 1;
   ed.dirty = true;
   ed.maskLimitError = '';
   ed.saveError = '';
@@ -8342,6 +9051,7 @@ function galleryEditorRemoveMask(id) {
     return !(c && String(c.id) === String(id) && String(c.type) === String((galleryEditorExport() || {}).maskType || 'mask'));
   });
   if (ed.masks[id]) delete ed.masks[id];
+  ed.maskRev = (ed.maskRev || 0) + 1;
   if (String(ed.activeMaskId) === String(id)) {
     var left = galleryEditorMaskControls(ed.draft);
     ed.activeMaskId = left.length ? String(left[0].id) : null;
@@ -8483,7 +9193,15 @@ function galleryEditorLoadServerMask(id) {
     }
     delete ed.maskLoadPending[maskId];
     if (!ed.open || ed.item !== item) return false;
-    ed.masks[maskId] = { gray: mask.gray, w: mask.w, h: mask.h, png: null };
+    // Drapeau « non vide » calculé UNE fois au chargement (jamais par mouvement).
+    var maskNonZero = 0;
+    for (var mi = 0; mi < mask.gray.length; mi++) if (mask.gray[mi]) maskNonZero += 1;
+    ed.masks[maskId] = {
+      gray: mask.gray, w: mask.w, h: mask.h, png: null,
+      nonEmpty: maskNonZero > 0, nonZero: maskNonZero,
+      paintRev: 0, dirtyRect: null,
+    };
+    ed.maskRev = (ed.maskRev || 0) + 1;
     ed.maskLoadError[maskId] = '';
     ed.activeMaskId = maskId;
     ed.maskLimitError = '';
@@ -8533,9 +9251,32 @@ function galleryEditorSetMaskFeather(id, feather) {
 
 /* ── Dessin (pinceau / gomme) : pur, testable, sans canvas ──────────────── */
 
+/**
+ * Le masque est-il VIDE (aucun pixel non nul) ? P-UI3b (H2/T2) : le drapeau
+ * `nonEmpty` est tenu par le dessin (création/peinture/chargement) — AUCUN
+ * parcours des 786 432 octets à chaque mouvement. Un masque construit hors des
+ * chemins de l'éditeur (tests) est scanné UNE fois puis mémoïsé.
+ */
+function galleryEditorMaskIsEmpty(mask) {
+  if (!mask || !mask.gray) return true;
+  if (typeof mask.nonEmpty === 'boolean') return !mask.nonEmpty;
+  var gray = mask.gray;
+  var nz = 0;
+  for (var i = 0; i < gray.length; i++) if (gray[i]) { nz += 1; break; }
+  mask.nonEmpty = nz > 0;
+  return !mask.nonEmpty;
+}
+
 function galleryMaskPaintDot(mask, cx, cy, radius, erase) {
   if (!mask || !mask.gray) return 0;
   var w = mask.w, h = mask.h, gray = mask.gray;
+  // Compteur de pixels non nuls : entretenu par le dessin (scan UNIQUE pour un
+  // masque qui n'en a pas encore).
+  if (typeof mask.nonZero !== 'number') {
+    var nz0 = 0;
+    for (var s = 0; s < gray.length; s++) if (gray[s]) nz0 += 1;
+    mask.nonZero = nz0;
+  }
   var r = Math.max(0.5, Number(radius) || 0.5);
   var r2 = r * r;
   var x0 = Math.max(0, Math.floor(cx - r));
@@ -8544,12 +9285,36 @@ function galleryMaskPaintDot(mask, cx, cy, radius, erase) {
   var y1 = Math.min(h - 1, Math.ceil(cy + r));
   var value = erase ? 0 : 255;
   var painted = 0;
+  var minX = w, maxX = -1, minY = h, maxY = -1;
   for (var y = y0; y <= y1; y++) {
     for (var x = x0; x <= x1; x++) {
       var dx = x - cx, dy = y - cy;
       if (dx * dx + dy * dy > r2) continue;
-      if (gray[y * w + x] !== value) { gray[y * w + x] = value; painted += 1; }
+      var idx = y * w + x;
+      if (gray[idx] === value) continue;
+      if (gray[idx] === 0) mask.nonZero += 1;
+      else if (value === 0) mask.nonZero -= 1;
+      gray[idx] = value;
+      painted += 1;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
     }
+  }
+  if (painted > 0) {
+    mask.nonEmpty = mask.nonZero > 0;
+    // Rectangle SALE du trait : l'overlay ne repeindra QUE cette zone.
+    var d = mask.dirtyRect;
+    if (!d) {
+      mask.dirtyRect = { x0: minX, y0: minY, x1: maxX, y1: maxY };
+    } else {
+      if (minX < d.x0) d.x0 = minX;
+      if (minY < d.y0) d.y0 = minY;
+      if (maxX > d.x1) d.x1 = maxX;
+      if (maxY > d.y1) d.y1 = maxY;
+    }
+    mask.paintRev = (mask.paintRev || 0) + 1;
   }
   return painted;
 }
@@ -8597,22 +9362,47 @@ function galleryEditorMaskPaintStroke(x0, y0, x1, y1) {
 
 function galleryEditorAfterMaskPaint(id, painted) {
   var ed = galleryState.editor;
+  var mask = id ? ed.masks[id] : null;
   galleryEditorMaskInvalidate(id);
   if (painted > 0) {
     ed.dirty = true;
     ed.maskLimitError = '';
     ed.saveError = '';
+    ed.maskRev = (ed.maskRev || 0) + 1;
+    // H2/T5 : overlay INCRÉMENTAL — seul le rectangle sale du trait est
+    // recomposé (pas createImageData(1024×768) + boucle sur 786 432 pixels).
+    var rect = mask && mask.dirtyRect;
+    if (mask) mask.dirtyRect = null;
+    if (rect) galleryEditorMaskOverlayPaint(id, rect);
+    else galleryEditorMaskOverlay();
   }
   galleryEditorMaskDirtyHook();
-  galleryEditorMaskOverlay();
   galleryEditorScheduleLive();
+}
+
+/**
+ * H2/H6 : l'état + le pied du panneau sont reconstruits AU PLUS UNE FOIS PAR
+ * FRAME (marqués sales) — plus à chaque pointermove du pinceau.
+ */
+function galleryEditorScheduleChrome() {
+  var ed = galleryState.editor;
+  if (!ed || ed.chromeFrame) return;
+  var token = {};
+  ed.chromeFrame = token;
+  galleryEditorNextFrame(function () {
+    if (ed.chromeFrame !== token) return;
+    ed.chromeFrame = null;
+    if (!ed.open) return;
+    galleryRenderEditorState();
+    galleryRenderEditorFooter();
+  });
 }
 
 function galleryEditorMaskDirtyHook() {
   // Pas de reconstruction du panneau des masques ici : appelé à CHAQUE trait,
-  // il ne change pas (seuls l'état et le pied d'actions suivent le dirty).
-  galleryRenderEditorState();
-  galleryRenderEditorFooter();
+  // il ne change pas (seuls l'état et le pied d'actions suivent le dirty, une
+  // fois par frame au plus).
+  galleryEditorScheduleChrome();
 }
 
 /**
@@ -8650,20 +9440,27 @@ function galleryEditorMaskLayout(vpRef) {
 }
 
 /**
- * Repose le canvas du masque au lettbox de l'image (aucune lecture de pixels,
- * aucun rendu : simple écriture de styles). Appelé à chaque changement de
- * transform du viewport (zoom, pan, refit) et à chaque surimpression.
+ * Repose les canvases FOLLOWER (masque + aperçu local) au letterbox de l'image
+ * (aucune lecture de pixels, aucun rendu : simple écriture de styles). Appelé
+ * à chaque changement de transform du viewport (zoom, pan, refit) et à chaque
+ * surimpression.
  * @returns {boolean} true si la boîte a été posée
  */
 function galleryEditorMaskRelayout(vpRef) {
   var canvas = galleryById('gallery-editor-mask-canvas');
-  if (!canvas) return false;
+  var live = galleryEditorLiveCanvasEl();
+  if (!canvas && !live) return false;
   var L = galleryEditorMaskLayout(vpRef);
   if (!L) return false;
-  canvas.style.left = L.x + 'px';
-  canvas.style.top = L.y + 'px';
-  canvas.style.width = L.width + 'px';
-  canvas.style.height = L.height + 'px';
+  var els = [canvas, live];
+  for (var i = 0; i < els.length; i++) {
+    var el = els[i];
+    if (!el || !el.style) continue;
+    el.style.left = L.x + 'px';
+    el.style.top = L.y + 'px';
+    el.style.width = L.width + 'px';
+    el.style.height = L.height + 'px';
+  }
   return true;
 }
 
@@ -8707,7 +9504,13 @@ function galleryEditorMaskDetach() {
  * Recopie le masque actif dans le canvas de surimpression (rouge translucide)
  * et le pose AU LETTERBOX de l'image affichée. L'overlay SURMONTE l'aperçu :
  * l'image reste affichée dessous (plus de surface exclusive).
- * @returns {boolean} true si la surimpression a été peinte
+ *
+ * P-UI3b (H2/T5) : la repeinte COMPLÈTE n'a lieu que si le canvas vient d'être
+ * dimensionné, si le masque actif a changé, ou si sa révision de peinture a
+ * bougé sans rectangle sale (peinture hors trait). Un appel de plus dans le
+ * même cycle (galleryRenderEditorPreview après galleryEditorAfterMaskPaint)
+ * n'écrit AUCUN pixel.
+ * @returns {boolean} true si la surimpression est à jour
  */
 function galleryEditorMaskOverlay(vpRef) {
   var ed = galleryState.editor;
@@ -8719,24 +9522,102 @@ function galleryEditorMaskOverlay(vpRef) {
   if (wrap) wrap.classList.toggle('hidden', !show);
   galleryEditorMaskSyncFollower();
   if (!canvas) return false;
-  if (!show) { canvas.width = 1; canvas.height = 1; return false; }
+  if (!show) {
+    canvas.width = 1; canvas.height = 1;
+    canvas.__galleryMaskId = null;
+    canvas.__galleryMaskRev = -1;
+    return false;
+  }
   galleryEditorMaskRelayout(vpRef);
-  canvas.width = mask.w;
-  canvas.height = mask.h;
+  var resized = galleryEditorMaskOverlayPrepare(canvas, mask);
+  var rev = mask.paintRev || 0;
+  if (!resized && canvas.__galleryMaskId === String(id) && canvas.__galleryMaskRev === rev) {
+    return true;   // déjà à jour : aucune lecture de pixels
+  }
+  var ctx = null;
+  try { ctx = canvas.getContext && canvas.getContext('2d'); } catch (e) { ctx = null; }
+  if (!ctx) return false;
+  if (galleryEditorMaskIsEmpty(mask)) {
+    // Masque VIDE : le canvas (redimensionné ou déjà propre) est transparent.
+    if (!resized && ctx.clearRect) {
+      try { ctx.clearRect(0, 0, mask.w, mask.h); } catch (e0) { /* ignore */ }
+    }
+    canvas.__galleryMaskId = String(id);
+    canvas.__galleryMaskRev = rev;
+    return true;
+  }
+  try {
+    galleryEditorMaskOverlayFill(ctx, mask, 0, 0, mask.w, mask.h);
+    canvas.__galleryMaskId = String(id);
+    canvas.__galleryMaskRev = rev;
+    return true;
+  } catch (e) { return false; }
+}
+
+/** Dimensionne le canvas du masque (invalide le cache de peinture s'il change). */
+function galleryEditorMaskOverlayPrepare(canvas, mask) {
+  if (canvas.width !== mask.w || canvas.height !== mask.h) {
+    canvas.width = mask.w;
+    canvas.height = mask.h;
+    canvas.__galleryMaskId = null;
+    canvas.__galleryMaskRev = -1;
+    return true;
+  }
+  return false;
+}
+
+/** Peint le rectangle [x0,y0,w,h] du masque en rouge translucide (overlay). */
+function galleryEditorMaskOverlayFill(ctx, mask, x0, y0, w, h) {
+  var img = ctx.createImageData(w, h);
+  var out = img.data;
+  var gray = mask.gray;
+  var stride = mask.w;
+  for (var y = 0; y < h; y++) {
+    var src = (y0 + y) * stride + x0;
+    var dst = y * w * 4;
+    for (var x = 0; x < w; x++) {
+      var v = gray[src + x] || 0;
+      out[dst] = 235;
+      out[dst + 1] = 40;
+      out[dst + 2] = 40;
+      out[dst + 3] = Math.round(v * 0.55);
+      dst += 4;
+    }
+  }
+  ctx.putImageData(img, x0, y0);
+  return true;
+}
+
+/**
+ * Peint INCRÉMENTALEMENT le rectangle sale `rect` du masque dans l'overlay.
+ * @returns {boolean}
+ */
+function galleryEditorMaskOverlayPaint(id, rect) {
+  var ed = galleryState.editor;
+  var canvas = galleryById('gallery-editor-mask-canvas');
+  var mask = id ? ed.masks[id] : null;
+  if (!ed || !ed.open || !canvas || !mask || !rect) return false;
+  if (String(ed.activeMaskId) !== String(id)) return false;
+  var resized = galleryEditorMaskOverlayPrepare(canvas, mask);
+  if (resized || canvas.__galleryMaskId !== String(id)) {
+    return galleryEditorMaskOverlay();   // canvas neuf / autre masque : une fois
+  }
+  var x0 = Math.max(0, Math.floor(rect.x0));
+  var y0 = Math.max(0, Math.floor(rect.y0));
+  var x1 = Math.min(mask.w - 1, Math.ceil(rect.x1));
+  var y1 = Math.min(mask.h - 1, Math.ceil(rect.y1));
+  if (!(x1 >= x0) || !(y1 >= y0)) {
+    canvas.__galleryMaskRev = mask.paintRev || 0;
+    return true;
+  }
   var ctx = null;
   try { ctx = canvas.getContext && canvas.getContext('2d'); } catch (e) { ctx = null; }
   if (!ctx) return false;
   try {
-    var img = ctx.createImageData(mask.w, mask.h);
-    for (var i = 0; i < mask.gray.length; i++) {
-      img.data[i * 4] = 235;
-      img.data[i * 4 + 1] = 40;
-      img.data[i * 4 + 2] = 40;
-      img.data[i * 4 + 3] = Math.round(mask.gray[i] * 0.55);
-    }
-    ctx.putImageData(img, 0, 0);
-    return true;
+    galleryEditorMaskOverlayFill(ctx, mask, x0, y0, x1 - x0 + 1, y1 - y0 + 1);
   } catch (e) { return false; }
+  canvas.__galleryMaskRev = mask.paintRev || 0;
+  return true;
 }
 
 /** Coordonnées MASK d'un évènement souris sur le canvas (null si hors cadre). */
@@ -8759,6 +9640,9 @@ function galleryBindMaskCanvas() {
     canvas.__galleryMaskBound = true;
     var ed = galleryState.editor;
     var down = function (ev) {
+      // H5 : Espace maintenu → le glisser est un PAN de l'image (le viewport le
+      // reçoit par `canDrag`), le pinceau ne peint pas.
+      if (ed.spacePan) return;
       var p = galleryEditorMaskCoords(canvas, ev);
       if (!p) return;
       var id = ed.activeMaskId;
@@ -8892,6 +9776,15 @@ function galleryRenderMaskBar() {
   tools.appendChild(sizeLabel);
   tools.appendChild(sizeInput);
   tools.appendChild(sizeOut);
+  // H5 : comment DÉPLACER l'image quand le canvas du masque couvre tout
+  // (SINON le pan au bouton gauche était impossible en mode masque).
+  var panHint = document.createElement('span');
+  panHint.className = 'gallery-editor-mask-hint';
+  panHint.setAttribute('data-mask-pan-hint', '1');
+  panHint.textContent = 'Espace + glisser : déplacer l\'image';
+  panHint.title = 'Maintenez Espace puis glissez pour déplacer l\'image '
+    + '(la molette zoome toujours)';
+  tools.appendChild(panHint);
   bar.appendChild(tools);
 }
 
@@ -9610,10 +10503,14 @@ function galleryRenderEditorControls() {
   // P-UI2 : le rail n'affiche QUE les types de `ed.active` (accordéon), dans
   // leur ordre — aucune borne recopiée : les curseurs viennent toujours de
   // CONTROLS_EXPORT (via galleryEditorSliderRow).
+  // P-UI3b (H4c) : image sans édition → le rail est VIDE, et il le dit
+  // clairement (invite encadrée, pas un gris muet) : réglage global OU masque.
   if (!ed.active.length) {
     host.appendChild(galleryEditorMessage(
-      "Aucun réglage affiché : « ＋ Ajouter un réglage » pour commencer. "
-      + 'Les curseurs apparaissent ici, un seul déplié à la fois.'));
+      "Aucun réglage affiché : « ＋ Ajouter un réglage » pour commencer "
+      + '(les curseurs apparaissent ici, un seul déplié à la fois). '
+      + 'Pour ne retoucher qu\'une zone, dépliez « MASQUES » et peignez un masque au pinceau.',
+      'hint'));
   }
   for (var i = 0; i < ed.active.length; i++) {
     var def = galleryEditorDef(ed.active[i]);
@@ -9664,13 +10561,18 @@ function galleryRenderEditorPreview() {
   // Attaché (addFollower) quand un masque est dessinable, détaché sinon.
   if (showMask) galleryEditorMaskOverlay();
   else galleryEditorMaskSyncFollower();
-  if (!img) return;
-  // Aperçu LOCAL (brouillon modifié + rendu client prêt) : l'UNIQUE image
-  // affichée porte le blob du rendu local (posé par galleryEditorShowLive).
+  // Aperçu LOCAL (P-UI3b/H1) : un canvas FOLLOWER superposé porte les pixels
+  // du rendu (`putImageData` direct — ni PNG, ni blob, ni décodage). L'<img>
+  // reste le contenu géométrique du viewport et redevient visible dès que
+  // l'aperçu local n'est plus affiché.
   var showLive = !!(ed.open && ed.dirty && ed.source && ed.source.status === 'ready'
-    && ed.live && ed.live.status === 'ready' && ed.liveUrl);
+    && ed.live && ed.live.status === 'ready');
+  var liveWrap = galleryById('gallery-editor-live-wrap');
+  if (liveWrap) liveWrap.classList.toggle('hidden', !showLive);
+  if (img && img.classList) img.classList.toggle('gallery-editor-image--covered', showLive);
+  if (!img) return;
   if (showLive) {
-    if (img.getAttribute('src') !== ed.liveUrl) img.src = ed.liveUrl;
+    galleryEditorMaskRelayout();
     galleryEditorBannerSet(null);
     return;
   }
@@ -9882,6 +10784,23 @@ window.AppGallery = {
   editControlLabel: galleryEditControlLabel,
   editZoneLabel: galleryEditZoneLabel,
   primeEditCapabilities: galleryPrimeEditCapabilities,
+  // OUTIL EXTERNE (miniPaint) : disponibilité du bouton, ouverture de
+  // l'overlay, retour `on_save` et upload du média DÉRIVÉ — tout est exposé
+  // pour les tests headless (jsdom).
+  toolCapability: galleryToolCapability,
+  toolAvailability: galleryToolAvailability,
+  primeToolCapabilities: galleryPrimeToolCapabilities,
+  minipaintBaseUrl: galleryMinipaintBaseUrl,
+  minipaintApi: galleryMinipaintApi,
+  openTool: galleryOpenTool,
+  closeTool: galleryCloseTool,
+  minipaintOnFrameLoad: galleryMinipaintOnFrameLoad,
+  minipaintOnSave: galleryMinipaintOnSave,
+  minipaintUploadDerived: galleryMinipaintUploadDerived,
+  minipaintValidate: galleryMinipaintValidate,
+  minipaintExtForType: galleryMinipaintExtForType,
+  minipaintDerivedName: galleryMinipaintDerivedName,
+  minipaintMaxBytes: GALLERY_MINIPAINT_MAX_BYTES,
   openEditor: galleryOpenEditor,
   closeEditor: galleryCloseEditor,
   editorLoadEdits: galleryEditorLoadEdits,
@@ -9939,6 +10858,8 @@ window.AppGallery = {
   editorMaskLayout: galleryEditorMaskLayout,
   editorMaskRelayout: galleryEditorMaskRelayout,
   editorMaskOverlay: galleryEditorMaskOverlay,
+  editorMaskOverlayPaint: galleryEditorMaskOverlayPaint,
+  editorMaskIsEmpty: galleryEditorMaskIsEmpty,
   editorMaskSyncFollower: galleryEditorMaskSyncFollower,
   editorRenderMaskBar: galleryRenderMaskBar,
   editorCanDrag: galleryEditorCanDrag,
@@ -9949,7 +10870,6 @@ window.AppGallery = {
   maskPaintDot: galleryMaskPaintDot,
   maskPaintLine: galleryMaskPaintLine,
   encodeMaskPng: galleryEncodeMaskPng,
-  encodeRgbaPng: galleryEncodeRgbaPng,
   pngDataUrl: galleryPngDataUrl,
   bytesToBase64: galleryBytesToBase64,
   // EXPORT (format de fichier + qualité) : helpers purs + état/persistance.

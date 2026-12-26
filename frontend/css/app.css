@@ -946,6 +946,27 @@
       -webkit-user-drag: none;
       user-select: none;
     }
+    /* P-UI3b : l'aperçu LOCAL est un canvas d'AFFICHAGE superposé (follower du
+       viewport, posé au letterbox par le JS). L'<img> reste le contenu
+       géométrique du viewport mais devient invisible quand le canvas le
+       couvre (visibility, PAS display : la boîte de layout doit survivre). */
+    .gallery-editor-image--covered { visibility: hidden; }
+    .gallery-editor-live-wrap {
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+    }
+    .gallery-editor-live-wrap.hidden { display: none; }
+    .gallery-editor-live-canvas {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      pointer-events: none;
+    }
     /* BANDEAU non bloquant : messages d'état serveur + « Réessayer ». */
     .gallery-editor-banner {
       position: absolute;
@@ -1075,6 +1096,13 @@
       white-space: nowrap;
       font-weight: 600;
     }
+    /* H5 : aide au pan en mode masque (Espace + glisser) + curseur « main ». */
+    .gallery-editor-mask-hint {
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .gallery-editor-viewport.is-pan-key { cursor: grab; }
+    .gallery-editor-viewport.is-pan-key.is-dragging { cursor: grabbing; }
     /* Note du masque : bas-gauche du stage, au-dessus de la note d'aperçu. */
     .gallery-editor-mask-note {
       position: absolute;
@@ -1340,7 +1368,80 @@
     .gallery-editor-msg { margin: 0; font-size: 12px; line-height: 1.4; color: var(--text-secondary); }
     .gallery-editor-msg--error { color: #e11d48; }
     .gallery-editor-msg--pending { color: var(--accent); }
+    /* Invite de départ (aucun réglage affiché) : lisible, encadrée, jamais
+       confondue avec un simple texte grisé. */
+    .gallery-editor-msg--hint {
+      padding: 8px 10px;
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+      color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.03);
+    }
     .gallery-editor-retry { align-self: flex-start; }
+
+    /* ===== Galerie : OUTIL EXTERNE (miniPaint) =============================
+       Overlay PLEIN ONGLET en surimpression de l'onglet Galerie (même
+       géométrie que l'éditeur `.edt`, désormais dormant) : l'iframe occupe
+       TOUT l'espace utile, sans colonne ni marge. L'outil lui-même vit dans
+       l'iframe (vendoré, servi sur /minipaint/) : l'hôte ne style QUE le
+       cadre, le bandeau d'état et le spinner de chargement. */
+    .gallery-minipaint {
+      position: absolute;
+      inset: 0;
+      z-index: 40;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-body);
+      color: var(--text-primary);
+    }
+    .gallery-minipaint.hidden { display: none; }
+    .gallery-minipaint-body {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .gallery-minipaint-frame {
+      flex: 1;
+      width: 100%;
+      min-height: 0;
+      border: 0;
+      display: block;
+      background: #2b2d31;
+    }
+    /* Spinner de chargement : centré, au-dessus de l'iframe à venir. */
+    .gallery-minipaint-spinner {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 16px;
+      border: 1px solid var(--border);
+      border-radius: 9999px;
+      background: rgba(0, 0, 0, 0.62);
+      color: var(--text-primary);
+      font-size: 12px;
+      z-index: 2;
+    }
+    .gallery-minipaint-spinner.hidden { display: none; }
+    .gallery-minipaint-spinner-ring {
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--border);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: gallery-minipaint-spin 0.8s linear infinite;
+    }
+    @keyframes gallery-minipaint-spin {
+      to { transform: rotate(360deg); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .gallery-minipaint-spinner-ring { animation-duration: 2.4s; }
+    }
 
     /* ===== Galerie : MODALE D'EXPORT (contenu hébergé par holaf-modal) =====
        Le contenu hérite du thème de la modale (--hm-*) — mêmes variables que la

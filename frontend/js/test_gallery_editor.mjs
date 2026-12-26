@@ -152,6 +152,9 @@ const dom = new JSDOM(`<!doctype html><html><body>
         <div class="gallery-editor-stage">
           <div id="gallery-editor-viewport" class="gallery-editor-viewport">
             <img id="gallery-editor-image" class="gallery-editor-image" alt="" draggable="false">
+            <div id="gallery-editor-live-wrap" class="gallery-editor-live-wrap hidden">
+              <canvas id="gallery-editor-live-canvas" class="gallery-editor-live-canvas" width="1" height="1"></canvas>
+            </div>
             <div id="gallery-editor-mask-wrap" class="gallery-editor-mask-wrap hidden">
               <canvas id="gallery-editor-mask-canvas" class="gallery-editor-mask-canvas" width="1" height="1"></canvas>
             </div>
@@ -168,6 +171,28 @@ const dom = new JSDOM(`<!doctype html><html><body>
           <div id="gallery-editor-masks" class="gallery-editor-masks hidden"></div>
           <div id="gallery-editor-footer" class="gallery-editor-footer hidden"></div>
         </aside>
+      </div>
+    </div>
+    <!-- OUTIL EXTERNE (miniPaint) : overlay plein onglet + iframe same-origin. -->
+    <div id="gallery-minipaint" class="gallery-minipaint hidden" role="dialog" aria-modal="true"
+         aria-labelledby="gallery-minipaint-title" aria-hidden="true">
+      <header class="gallery-editor-head">
+        <button type="button" id="gallery-minipaint-close" class="gallery-editor-close">✕</button>
+        <h3 id="gallery-minipaint-title" class="gallery-editor-title">Édition de l'image (outil externe)</h3>
+        <span id="gallery-minipaint-filename" class="gallery-editor-filename"></span>
+        <span id="gallery-minipaint-state" class="gallery-editor-state"></span>
+      </header>
+      <div class="gallery-minipaint-body">
+        <div id="gallery-minipaint-banner" class="gallery-editor-banner hidden"
+             role="status" aria-live="polite"></div>
+        <div id="gallery-minipaint-spinner" class="gallery-minipaint-spinner hidden"
+             role="status" aria-live="polite">
+          <span class="gallery-minipaint-spinner-ring" aria-hidden="true"></span>
+          <span>Chargement de l'éditeur…</span>
+        </div>
+        <iframe id="gallery-minipaint-frame" class="gallery-minipaint-frame"
+                title="Éditeur d'images miniPaint"
+                sandbox="allow-same-origin allow-scripts allow-forms allow-modals allow-downloads"></iframe>
       </div>
     </div>
   </div>
@@ -213,6 +238,15 @@ const CAPS = {
     max_masks: 8,
     max_mask_bytes: 2097152,
     max_mask_side: 4096,
+  },
+  // OUTIL EXTERNE (miniPaint) : bloc annoncé par le serveur. C'est lui qui
+  // décide du bouton « Envoyer vers l'outil » du panneau d'infos.
+  minipaint: {
+    enabled: true,
+    url: "/minipaint/",
+    lang: "fr",
+    available: true,
+    formats: ["png", "jpg", "webp"],
   },
 };
 
@@ -278,7 +312,9 @@ globalThis.fetch = async (url, opts) => {
 
   if (url.indexOf("/api/media/export/capabilities") !== -1) {
     if (!capsEnabled) {
-      const { edits, ...rest } = CAPS;
+      // Serveur sans blocs d'édition : ni `edits` (ancien éditeur), ni
+      // `minipaint` (outil externe).
+      const { edits, minipaint, ...rest } = CAPS;
       return makeRes(200, rest);
     }
     return makeRes(200, CAPS);
@@ -401,7 +437,13 @@ const settle = async (times = 16) => { for (let i = 0; i < times; i++) await new
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const footerButtons = () => Array.from(
   window.document.querySelectorAll("#gallery-info .holaf-infopane-actions--footer .holaf-infopane-button"));
+// U8 : l'ancien bouton « Éditer » ne doit PLUS exister. Ce sélecteur reste
+// pour le VÉRIFIER (eq(editButton(), null)) — plus aucun test ne s'en sert
+// comme point d'entrée.
 const editButton = () => footerButtons().filter((b) => /Éditer/.test(b.textContent))[0] || null;
+// Le bouton de l'outil EXTERNE est repéré par ATTRIBUT (jamais par son texte).
+const toolButton = () => window.document.querySelector(
+  "#gallery-info .holaf-infopane-actions--footer [data-gallery-tool-action='1']");
 const byId = (id) => window.document.getElementById(id);
 
 // jsdom n'implémente pas URL.createObjectURL : on l'instrumente pour vérifier
@@ -439,63 +481,83 @@ console.log("0. Câblage statique (index.html + app-gallery.js)");
     "le renderer de la visionneuse lit le statut de /preview pour une image éditée");
 }
 
-/* ══ 1. Action « Éditer » : présente et ACTIVE sur une image ══════════════ */
-console.log("1. « Éditer » : active sur une image (même sans édition) + expliquée");
+/* ══ 1. Action « Envoyer vers l'outil » : présente et ACTIVE sur une image ═
+
+   Depuis le remplacement du `.edt` par l'outil EXTERNE (miniPaint), le
+   panneau d'infos n'a plus d'action « Éditer » : la première action est
+   « Envoyer vers l'outil ». Le reste du fichier continue d'exercer l'ANCIEN
+   éditeur, DORMANT, via `AppGallery.openEditor(...)` (les médias
+   `has_edits=1` gardent leur aperçu /preview). */
+console.log("1. « Envoyer vers l'outil » : active sur une image, plus d'« Éditer »");
 AppGallery.start();
 await settle(24);
 {
   await selectItem(1);
-  const btn = editButton();
-  ok(!!btn, "bouton « Éditer » présent dans le panneau d'infos");
-  eq(btn.disabled, false, "ACTIF sur une image SANS édition (chemin pour en créer une)");
-  ok(/créer une édition/i.test(btn.title), "title explique l'état (« créer une édition ») (title=" + btn.title + ")");
-  eq(btn.getAttribute("data-gallery-edit-action"), "1", "le bouton est repérable (data-gallery-edit-action)");
-  const av = AppGallery.editAvailability(items[0]);
-  eq(av.enabled, true, "disponibilité : image + capacités edits → actif");
-  eq(!!AppGallery.editCapability(), true, "capacités d'édition chargées depuis /export/capabilities");
+  const btn = toolButton();
+  ok(!!btn, "bouton « Envoyer vers l'outil » présent dans le panneau d'infos");
+  eq(btn.disabled, false, "ACTIF sur une image (l'original n'est jamais écrasé)");
+  ok(/jamais écrasé/i.test(btn.title), "title explique l'état (title=" + btn.title + ")");
+  eq(btn.getAttribute("data-gallery-tool-action"), "1",
+    "le bouton est repérable par ATTRIBUT (data-gallery-tool-action), jamais par son texte");
+  eq(btn.getAttribute("data-gallery-tool-enabled"), "1", "état exposé (data-gallery-tool-enabled)");
+  const av = AppGallery.toolAvailability(items[0]);
+  eq(av.enabled, true, "disponibilité : image + capacités minipaint → actif");
+  eq(!!AppGallery.toolCapability(), true, "capacités de l'outil chargées depuis /export/capabilities");
+  // U8 : l'ancien bouton « Éditer » a DISPARU du panneau.
+  eq(editButton(), null, "U8 : plus AUCUN bouton « Éditer » dans le panneau");
+  eq(footerButtons().filter((b) => /Éditer/.test(b.textContent)).length, 0,
+    "U8 : aucun bouton dont le texte contient « Éditer »");
 }
 
-/* ══ 2. Vidéo : bouton PRÉSENT mais désactivé ET expliqué (mutant N1) ══════ */
-console.log("2. Vidéo : « Éditer » désactivé, expliqué, sans effet (N1)");
+/* ══ 2. Vidéo : bouton PRÉSENT mais désactivé ET expliqué (mutant N1/U2) ══ */
+console.log("2. Vidéo : bouton désactivé, expliqué, sans effet (N1/U2)");
 {
   await selectItem(3);
-  const btn = editButton();
-  ok(!!btn, "bouton « Éditer » TOUJOURS présent sur une vidéo (jamais supprimé)");
-  eq(btn.disabled, true, "N1 : désactivé sur une vidéo");
+  const btn = toolButton();
+  ok(!!btn, "bouton TOUJOURS présent sur une vidéo (jamais supprimé)");
+  eq(btn.disabled, true, "N1/U2 : désactivé sur une vidéo");
   ok(/image/i.test(btn.title) && /vidéo/i.test(btn.title),
     "title explique POURQUOI (seule une image s'édite) : " + btn.title);
-  ok(/Éditer — /.test(btn.getAttribute("aria-label") || ""),
+  ok(/Envoyer vers l'outil — /.test(btn.getAttribute("aria-label") || ""),
     "aria-label porte aussi l'explication");
   const before = calls.filter((c) => /\/edits$/.test(c.url)).length;
   btn.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
   await settle();
   eq(calls.filter((c) => /\/edits$/.test(c.url)).length, before,
     "N1 : aucun appel /edits au clic sur un bouton désactivé");
-  eq(AppGallery.editAvailability(items[2]).enabled, false, "disponibilité : vidéo → refusée");
+  eq(AppGallery.toolAvailability(items[2]).enabled, false, "disponibilité : vidéo → refusée");
+  eq(AppGallery.openTool(items[2]), false, "openTool refuse une vidéo (garde de sécurité)");
+  eq(state.minipaint.open, false, "l'overlay de l'outil ne s'ouvre pas pour une vidéo");
+  // L'ancien éditeur dormant reste injoignable pour une vidéo.
+  eq(AppGallery.editAvailability(items[2]).enabled, false, "disponibilité (edt dormant) : vidéo → refusée");
   eq(AppGallery.openEditor(items[2]), false, "openEditor refuse une vidéo (garde de sécurité)");
   eq(state.editor.open, false, "l'éditeur ne s'ouvre pas pour une vidéo");
 }
 
-/* ══ 3. Capacités `edits` absentes : désactivé ET expliqué ════════════════ */
-console.log("3. Capacités edits absentes : désactivé et expliqué");
+/* ══ 3. Capacités absentes : désactivé ET expliqué (U9) ══════════════════ */
+console.log("3. Capacités absentes : bouton désactivé et expliqué (U9)");
 {
   capsEnabled = false;
   const saved = state.exportCapabilities;
   state.exportCapabilities = null;
   await AppGallery.primeEditCapabilities();
+  await AppGallery.primeToolCapabilities();
   eq(AppGallery.editCapability(), null, "prérequis : capacités sans bloc `edits`");
+  eq(AppGallery.toolCapability(), null, "prérequis : capacités sans bloc `minipaint`");
   await selectItem(1);
-  const btn = editButton();
+  const btn = toolButton();
   ok(!!btn, "bouton présent même sans capacités");
-  eq(btn.disabled, true, "désactivé quand le serveur n'annonce pas `edits`");
-  ok(/capacités/i.test(btn.title) && /édition/i.test(btn.title),
-    "title explique POURQUOI (capacités d'édition absentes) : " + btn.title);
-  eq(AppGallery.editAvailability(items[0]).enabled, false, "disponibilité : capacités absentes → refusée");
+  eq(btn.disabled, true, "U9 : désactivé quand le serveur n'annonce pas l'outil externe");
+  ok(/capacités/i.test(btn.title),
+    "title explique POURQUOI (capacités de l'outil absentes) : " + btn.title);
+  eq(AppGallery.toolAvailability(items[0]).enabled, false,
+    "disponibilité : capacités absentes → refusée");
+  eq(AppGallery.editAvailability(items[0]).enabled, false, "disponibilité edt : capacités absentes → refusée");
   // Restaure les capacités complètes (serveur à jour) pour la suite.
   capsEnabled = true;
   state.exportCapabilities = saved;
   await selectItem(1);
-  eq(editButton().disabled, false, "capacités revenues → bouton de nouveau actif");
+  eq(toolButton().disabled, false, "capacités revenues → bouton de nouveau actif");
 }
 
 /* ══ 4. Aperçu : /preview dès que has_edits, /download sinon (mutant N2) ═══ */
@@ -1617,6 +1679,8 @@ console.log("20. P3e : Worker de rendu, dernière demande gagnante, résolution 
     state.editor.worker = null;
     state.editor.workerBroken = false;
     state.editor.workerSourceRev = 0;
+    state.editor.workerMaskRev = -1;   // P-UI3b : force la poussée des masques
+    state.editor.maskRev = (state.editor.maskRev || 0) + 1;
     state.editor.workerSeq = 0;
     state.editor.workerAnswerSeq = 0;
     state.editor.liveGen = 0;
@@ -1726,18 +1790,19 @@ console.log("20. P3e : Worker de rendu, dernière demande gagnante, résolution 
   ok(/32×32/.test(noteFast),
     "P9 : la note donne les dimensions RÉELLES du rendu réduit affiché (" + noteFast + ")");
   ok(/non enregistré/i.test(noteFast), "la note rappelle que rien n'est enregistré");
-  // P-UI1 : PLUS d'agrandissement — l'unique image affichée porte le blob du
-  // rendu RÉDUIT à SES dimensions (32×32) ; le viewport garde les dimensions
-  // du rendu PLEIN (64×64) pour que le cadrage ne saute pas.
-  const imgFast = byId("gallery-editor-image");
-  ok(/^blob:test\//.test(imgFast.getAttribute("src") || ""),
-    "P2 : l'aperçu réduit est affiché sur l'UNIQUE image (WYSIWYG)");
-  const idxFast = Number(/^blob:test\/(\d+)$/.exec(imgFast.getAttribute("src"))[1]) - 1;
-  const pngFast = maskHelper.decodeRgba(new Uint8Array(await objectUrls[idxFast].arrayBuffer()));
-  eq(pngFast.w, 32, "P2 : blob à la résolution du rendu réduit (32), JAMAIS agrandi");
-  eq(pngFast.h, 32, "hauteur du blob réduit = 32");
-  eq(Buffer.compare(Buffer.from(pngFast.rgba), Buffer.from(results[0].rgba)), 0,
-    "0 LSB : pixels du blob réduit = sortie exacte de la brique");
+  // P-UI1 : le RENDU RÉDUIT est affiché dans le CANVAS du viewport (P-UI3b :
+  // putImageData direct, plus de PNG/blob à décoder) ; le viewport garde les
+  // dimensions du rendu PLEIN (64×64) pour que le cadrage ne saute pas.
+  const liveCanvas = byId("gallery-editor-live-canvas");
+  ok(!!liveCanvas, "P-UI3b : canvas d'affichage de l'aperçu présent dans le viewport");
+  ok(!byId("gallery-editor-live-wrap").classList.contains("hidden"),
+    "P2 : l'aperçu réduit est AFFICHÉ (follower d'aperçu visible)");
+  const putFast = liveCanvas.__lastPut;
+  ok(!!putFast, "P-UI3b (H1) : l'aperçu est posé par putImageData dans le canvas d'affichage");
+  eq(putFast.width, 32, "P2 : canvas d'affichage à la résolution du rendu réduit (32), JAMAIS agrandi");
+  eq(putFast.height, 32, "hauteur du canvas réduit = 32");
+  eq(Buffer.compare(Buffer.from(putFast.data), Buffer.from(results[0].rgba)), 0,
+    "0 LSB : pixels du canvas d'affichage = sortie exacte de la brique");
   eq(state.editor.viewportSize && state.editor.viewportSize.w, SRC_W,
     "P2 : dimensions IMAGE du viewport = rendu PLEIN (64), pas la résolution réduite");
 
@@ -1747,7 +1812,10 @@ console.log("20. P3e : Worker de rendu, dernière demande gagnante, résolution 
   eq(finalMsgs.length, 1, "P2 : UNE demande finale après l'arrêt du mouvement");
   eq(finalMsgs[0].gen, 3, "la demande finale porte la dernière génération");
   eq(finalMsgs[0].edits.controls[0].zones.all, 1.5, "la demande finale porte le dernier réglage");
-  ok(!!finalMsgs[0].masks, "la demande finale porte les masques (objet, même vide)");
+  ok(finalMsgs[0].masks === undefined,
+    "P-UI3b (T4) : les masques ne voyagent plus dans la demande de rendu");
+  eq(fake.sent.filter((m) => m.type === "masks").length, 1,
+    "P-UI3b (T4) : masques poussés UNE fois par révision dans le Worker");
   for (const m of fake.sent.slice(fake.sent.indexOf(finalMsgs[0]))) realWorker.handle(m);
   await sleep(40);
   const finalRes = posted.filter((m) => m.type === "result" && m.mode === "final").pop();
@@ -1766,20 +1834,16 @@ console.log("20. P3e : Worker de rendu, dernière demande gagnante, résolution 
   const expected = realEditor.render(srcRgba, SRC_W, SRC_H, AppGallery.editorLiveDoc(), { masks: {} });
   eq(Array.from(state.editor.liveRgba).join(","), Array.from(expected.rgba).join(","),
     "0 LSB : l'aperçu final est identique à la sortie de la brique");
-  // P-UI1 : le PNG AFFICHÉ (blob de l'unique image) est la sortie exacte.
-  const imgFinal = byId("gallery-editor-image");
-  ok(/^blob:test\//.test(imgFinal.getAttribute("src") || ""),
-    "l'aperçu final est affiché sur l'UNIQUE image (src = blob)");
-  const idxFinal = Number(/^blob:test\/(\d+)$/.exec(imgFinal.getAttribute("src"))[1]) - 1;
-  const pngFinalBytes = new Uint8Array(await objectUrls[idxFinal].arrayBuffer());
-  const pngFinal = maskHelper.decodeRgba(pngFinalBytes);
-  eq(pngFinal.w, SRC_W, "blob final à la résolution d'aperçu (64)");
-  eq(pngFinal.h, SRC_H, "hauteur finale = 64");
-  eq(Buffer.compare(Buffer.from(pngFinal.rgba), Buffer.from(expected.rgba)), 0,
-    "0 LSB : pixels du PNG affiché == sortie de la brique (octet pour octet)");
-  eq(Buffer.compare(Buffer.from(pngFinalBytes),
-    Buffer.from(AppGallery.encodeRgbaPng(expected.rgba, SRC_W, SRC_H))), 0,
-    "0 LSB : octets du PNG décodé == galleryEncodeRgbaPng(brique.render(...))");
+  // P-UI1/P-UI3b : l'aperçu final est écrit dans le canvas d'affichage
+  // (putImageData), 0 LSB avec la sortie de la brique — aucun PNG, aucun blob.
+  const putFinal = liveCanvas.__lastPut;
+  ok(!!putFinal, "l'aperçu final est posé par putImageData dans le canvas d'affichage");
+  eq(putFinal.width, SRC_W, "canvas d'affichage final à la résolution d'aperçu (64)");
+  eq(putFinal.height, SRC_H, "hauteur finale = 64");
+  eq(Buffer.compare(Buffer.from(putFinal.data), Buffer.from(expected.rgba)), 0,
+    "0 LSB : pixels du canvas affiché == sortie de la brique (octet pour octet)");
+  ok(byId("gallery-editor-image").classList.contains("gallery-editor-image--covered"),
+    "P-UI3b : l'<img> est couverte (visibility) pendant l'aperçu local");
   eq(expected.rgba[4] !== srcRgba[4], true,
     "prérequis : le rendu MODIFIE réellement la source (pixel 1 : "
     + srcRgba[4] + " → " + expected.rgba[4] + ")");
@@ -1789,11 +1853,19 @@ console.log("20. P3e : Worker de rendu, dernière demande gagnante, résolution 
   eq(Array.from(state.editor.liveRgba).join(","), Array.from(expected.rgba).join(","),
     "les pixels de l'aperçu final sont conservés");
 
-  // ── Masque local → pas de réduction (aperçu pleine résolution) ───────────
+  // ── Masque local → pas de réduction SEULEMENT s'il a des pixels (T2) ────
   eq(AppGallery.editorLiveCanReduce(), true, "source 64×64 sans masque : réduction possible");
-  state.editor.masks = { m_1: { gray: new Uint8Array(SRC_W * SRC_H), w: SRC_W, h: SRC_H, png: null } };
+  const emptyMask = { gray: new Uint8Array(SRC_W * SRC_H), w: SRC_W, h: SRC_H, png: null,
+    nonEmpty: false, nonZero: 0 };
+  state.editor.masks = { m_1: emptyMask };
+  eq(AppGallery.editorLiveCanReduce(), true,
+    "T2 : un masque VIDE (tous zéros) ne bloque PAS l'aperçu réduit");
+  emptyMask.nonEmpty = true;
+  state.editor.masks = {};
+  state.editor.masks = { m_1: { gray: new Uint8Array(SRC_W * SRC_H).fill(255), w: SRC_W, h: SRC_H, png: null,
+    nonEmpty: true, nonZero: SRC_W * SRC_H } };
   eq(AppGallery.editorLiveCanReduce(), false,
-    "un masque local (taille de l'aperçu) interdit l'aperçu réduit");
+    "un masque NON VIDE (taille de l'aperçu) interdit l'aperçu réduit");
   state.editor.masks = {};
 
   // ── Réduction entière (pure) ─────────────────────────────────────────────
@@ -1847,7 +1919,15 @@ console.log("20. P3e : Worker de rendu, dernière demande gagnante, résolution 
     "P7 : un échec de rendu du Worker l'abandonne (workerBroken)");
   eq(state.editor.worker, null, "P7 : le Worker fautif est lâché");
   eq(dying.terminated, 1, "P7 : le Worker fautif est terminé");
-  eq(syncRenders, 1, "P7 : le repli synchrone rend l'aperçu IMMÉDIATEMENT (une fois)");
+  // H3 : le repli n'est PAS calculé dans le gestionnaire d'évènement du Worker
+  // (planifié à la prochaine frame) — et il est SIGNALÉ dans la note (T6).
+  eq(syncRenders, 0, "H3 : le repli n'est pas exécuté dans le gestionnaire du Worker (différé)");
+  ok(/sans Worker/i.test(byId("gallery-editor-live-note").textContent)
+    && /repli lent/i.test(byId("gallery-editor-live-note").textContent),
+    "T6/H3 : la note d'aperçu annonce le repli sans Worker : "
+    + byId("gallery-editor-live-note").textContent);
+  await sleep(60); await settle(6);
+  eq(syncRenders, 1, "P7 : le repli synchrone rend l'aperçu (une fois, à la frame suivante)");
   eq(state.editor.live.status, "ready", "P7 : l'aperçu n'est pas laissé en erreur");
   eq(state.editor.live.final, true, "P7 : le repli produit la résolution d'aperçu complète");
   eq(state.editor.live.w, SRC_W, "P7 : dimensions de la source d'aperçu");
@@ -1986,28 +2066,34 @@ console.log("21. P-UI1 : viewport zoom/pan + preview WYSIWYG (Q1-Q8)");
     return byId("gallery-editor-controls").querySelector(
       'input[data-edit-type="brightness"][data-edit-zone="all"]');
   };
-  const blobOf = (url) => {
-    const hit = /^blob:test\/(\d+)$/.exec(url || "");
-    return hit ? objectUrls[Number(hit[1]) - 1] : null;
-  };
-
-  // ── (a) Un mouvement de curseur → src = blob (preview WYSIWYG) ──────────
+  // ── (a) Un mouvement de curseur → putImageData dans le canvas d'affichage ─
+  const liveCanvas21 = byId("gallery-editor-live-canvas");
+  const objsBefore21 = objectUrls.length;
+  const imgSrcBefore21 = imgEl.getAttribute("src") || "";
   const s1 = slider21();
   s1.value = "150";
   s1.dispatchEvent(new window.Event("input", { bubbles: true }));
   await sleep(40); await settle(10);
   eq(state.editor.live.status, "ready", "rendu local prêt après le mouvement");
   eq(state.editor.liveRenders, 1, "un seul rendu pour un mouvement");
-  const U1 = imgEl.getAttribute("src") || "";
-  ok(/^blob:test\//.test(U1), "l'UNIQUE image affichée porte le blob du rendu local (src) ; got " + U1);
-  ok(!!blobOf(U1), "l'URL blob correspond à un Blob réellement créé");
   const doc1 = AppGallery.editorLiveDoc();
   const exp1 = window.HolafImageEditor.render(srcRgba, SRC_W, SRC_H, doc1, { masks: {} });
-  const bytes1 = new Uint8Array(await blobOf(U1).arrayBuffer());
-  eq(Buffer.compare(Buffer.from(bytes1), Buffer.from(AppGallery.encodeRgbaPng(exp1.rgba, exp1.w, exp1.h))), 0,
-    "Q6 : octets du PNG affiché == galleryEncodeRgbaPng(brique.render(...)) (0 LSB, octet pour octet)");
-  eq(Buffer.compare(Buffer.from(maskHelper.decodeRgba(bytes1).rgba), Buffer.from(exp1.rgba)), 0,
-    "Q6 : pixels du PNG affiché == sortie de la brique (0 LSB)");
+  // P-UI3b (H1/T1) : l'aperçu est posé par putImageData dans le canvas affiché
+  // — AUCUN encodage PNG, AUCUN Blob, AUCUN objectURL, AUCUN décodage.
+  const put1 = liveCanvas21.__lastPut;
+  ok(!!put1, "T1 : l'aperçu local est posé par putImageData dans le canvas d'affichage");
+  eq(put1.width, SRC_W, "canvas d'affichage à la largeur du rendu");
+  eq(put1.height, SRC_H, "hauteur du canvas d'affichage");
+  eq(Buffer.compare(Buffer.from(put1.data), Buffer.from(exp1.rgba)), 0,
+    "Q6/T9 : pixels du canvas affiché == sortie de la brique (0 LSB)");
+  eq(objectUrls.length, objsBefore21,
+    "T1/H1 : AUCUN Blob / objectURL créé pour l'aperçu local");
+  ok(!byId("gallery-editor-live-wrap").classList.contains("hidden"),
+    "le follower d'aperçu est visible");
+  ok(imgEl.classList.contains("gallery-editor-image--covered"),
+    "l'<img> est couverte (visibility) pendant l'aperçu local");
+  eq(imgEl.getAttribute("src") || "", imgSrcBefore21,
+    "l'aperçu local ne touche PLUS au src de l'image affichée (H1)");
 
   // ── (b) 10 molette + 5 glisser font varier le transform SANS rendu (Q1/Q3) ─
   eq(typeof state.editor.source, "object", "source prête");
@@ -2049,22 +2135,22 @@ console.log("21. P-UI1 : viewport zoom/pan + preview WYSIWYG (Q1-Q8)");
   AppGallery.editorWorkerMessage({ type: "result", seq: 200, gen: genZoom, mode: "final",
     w: SRC_W, h: SRC_H, rgba: exp2.rgba, warnings: [] });
   await settle(4);
-  const U2 = imgEl.getAttribute("src") || "";
-  ok(U2 !== U1 && /^blob:test\//.test(U2), "le nouveau rendu remplace la source de l'image affichée");
+  const put2 = liveCanvas21.__lastPut;
+  ok(Buffer.compare(Buffer.from(put2.data), Buffer.from(exp2.rgba)) === 0,
+    "T1 : le nouveau rendu remplace les pixels du canvas affiché");
   eq(state.editor.liveRenders, 2, "le rendu arrivé pendant le zoom est appliqué");
   const T3b = vp.getTransform();
   ok(T3b.scale === T3.scale && T3b.tx === T3.tx && T3b.ty === T3.ty,
     "Q2/Q7 : le rendu arrive AU TRANSFORM COURANT (zoom/pan non remis à zéro)");
   eq(vpCalls.resize.length, resizeBefore, "Q7 : rendu de même taille → AUCUN appel setImageSize");
 
-  // ── (d) Le blob précédent est révoqué APRÈS le load (Q5) ─────────────────
-  ok((state.editor.liveRevoke || []).indexOf(U1) !== -1,
-    "l'ancienne URL blob est mise en attente de libération (pas de fuite)");
+  // ── (d) Aucun blob d'aperçu à révoquer : rien n'est créé (H1/Q5) ────────
+  eq(objectUrls.length, objsBefore21,
+    "Q5/H1 : les rendus locaux ne créent AUCUN objectURL (plus rien à révoquer)");
   const revokedBefore = revokedUrls.length;
   imgEl.dispatchEvent(new window.Event("load"));
-  ok(revokedUrls.slice(revokedBefore).indexOf(U1) !== -1,
-    "Q5 : revokeObjectURL appelé pour l'ancienne URL blob après le load");
-  eq((state.editor.liveRevoke || []).length, 0, "file de révocation vidée après le load");
+  eq(revokedUrls.length, revokedBefore,
+    "Q5/H1 : un load de l'image n'a plus d'URL blob d'aperçu à libérer");
 
   // ── (e) Note honnête fast vs final (Q4) ─────────────────────────────────
   state.editor.liveGen += 1;
@@ -2097,10 +2183,11 @@ console.log("21. P-UI1 : viewport zoom/pan + preview WYSIWYG (Q1-Q8)");
   eq(lastResize && lastResize.h, 64, "Q7 : setImageSize appelé avec la hauteur du RENDU recadré (64)");
   ok(state.editor.viewportSize && state.editor.viewportSize.w === 32 && state.editor.viewportSize.h === 64,
     "Q7 : dimensions IMAGE du viewport mises à jour après le crop");
-  const Uc = imgEl.getAttribute("src") || "";
-  eq(Buffer.compare(Buffer.from(new Uint8Array(await blobOf(Uc).arrayBuffer())),
-    Buffer.from(AppGallery.encodeRgbaPng(expCrop.rgba, expCrop.w, expCrop.h))), 0,
-    "le blob recadré est la sortie exacte (0 LSB)");
+  const putCrop = liveCanvas21.__lastPut;
+  eq(putCrop.width, 32, "T1 : canvas d'affichage à la largeur du rendu recadré (32)");
+  eq(putCrop.height, 64, "T1 : canvas d'affichage à la hauteur du rendu recadré (64)");
+  eq(Buffer.compare(Buffer.from(putCrop.data), Buffer.from(expCrop.rgba)), 0,
+    "le rendu recadré est la sortie exacte (0 LSB) dans le canvas affiché");
 
   // ── (g) Raccourcis + − 0 (viewport) et Échap toujours fonctionnel ───────
   const key = (k, target) => (target || window.document).dispatchEvent(
@@ -2763,4 +2850,444 @@ console.log("23. P-UI3a : overlay follower du viewport, letterbox, barre flottan
   window.HolafViewport = realVp23;   // retire l'espion du viewport
 }
 
-console.log("\n\u2705 test_gallery_editor (P3c + P3e + P-UI1 + P-UI2 + P-UI3a) : " + n + " assertions PASSENT");
+/* ══ 24. P-UI3b : réactivité et ergonomie de l'éditeur ═══════════════════
+ * Contrôles négatifs par mutation (harnais hors dépôt) :
+ *   T1  l'aperçu repasse par un encodage PNG/Blob (canvas d'affichage non
+ *       mis à jour par putImageData)                              → § 24 ROUGE ;
+ *   T2  un masque VIDE repasse en pleine résolution                 → § 24 ROUGE ;
+ *   T3  la branche « finale » n'est plus débouncée                  → § 24 ROUGE ;
+ *   T4  les masques sont re-clonés à chaque demande                 → § 24 ROUGE ;
+ *   T5  l'overlay reconstruit tout l'ImageData au pointermove       → § 24 ROUGE ;
+ *   T6  le repli Worker ne se signale pas                         → § 20/24 ROUGE ;
+ *   T7  le zoom est remis à 1 à la première édition (setImageSize
+ *       depuis les dimensions naturelles du blob d'aperçu)          → § 24 ROUGE ;
+ *   T8  le pan est impossible avec un masque actif                 → § 24 ROUGE ;
+ *   T9  1 LSB d'écart entre l'aperçu affiché et la brique          → § 24 ROUGE.
+ */
+console.log("24. P-UI3b : aperçu sans PNG/blob, masque vide, débounce, repli signalé, pan au masque");
+{
+  const W = 256, H = 192;
+  state.editorPreviewDebounceMs = 5;
+  state.editorLiveFinalDebounceMs = 20;
+  state.editorLiveFastSide = 128;
+
+  const vpEl = byId("gallery-editor-viewport");
+  const imgEl = byId("gallery-editor-image");
+  const vpRect = { left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600, x: 0, y: 0, toJSON() {} };
+  vpEl.getBoundingClientRect = () => vpRect;
+  Object.defineProperty(vpEl, "clientWidth", { configurable: true, get: () => 800 });
+  Object.defineProperty(vpEl, "clientHeight", { configurable: true, get: () => 600 });
+  Object.defineProperty(imgEl, "offsetWidth", { configurable: true, get: () => 800 });
+  Object.defineProperty(imgEl, "offsetHeight", { configurable: true, get: () => 600 });
+  Object.defineProperty(imgEl, "offsetLeft", { configurable: true, get: () => 0 });
+  Object.defineProperty(imgEl, "offsetTop", { configurable: true, get: () => 0 });
+
+  // ── Espion des canvases : tailles de createImageData + putImageData ──────
+  const realGetContext24 = window.HTMLCanvasElement.prototype.getContext;
+  const ctxSizes = [];
+  let putCount = 0;
+  window.HTMLCanvasElement.prototype.getContext = function (kind) {
+    const ctx = realGetContext24.call(this, kind);
+    if (!ctx || ctx.__spy24) return ctx;
+    ctx.__spy24 = true;
+    const canvas = this;
+    const origCreate = ctx.createImageData.bind(ctx);
+    ctx.createImageData = function (w, h) {
+      ctxSizes.push({ id: canvas.id || "(hors-écran)", w, h, px: w * h });
+      return origCreate(w, h);
+    };
+    ctx.putImageData = function (img) {
+      putCount += 1;
+      canvas.__lastPut = img;
+    };
+    return ctx;
+  };
+
+  function makeFakeWorker() {
+    const w = {
+      sent: [], terminated: 0, onmessage: null, onerror: null,
+      postMessage(msg) { w.sent.push(msg); },
+      terminate() { w.terminated += 1; },
+    };
+    return w;
+  }
+
+  const srcRgba = new Uint8ClampedArray(W * H * 4);
+  for (let i = 0; i < W * H; i++) {
+    srcRgba[i * 4] = (i * 3 + 5) & 255;
+    srcRgba[i * 4 + 1] = (i * 7 + 11) & 255;
+    srcRgba[i * 4 + 2] = (i * 11 + 17) & 255;
+    srcRgba[i * 4 + 3] = 255;
+  }
+  const resetSession = (factory) => {
+    state.editor.source = { status: "ready", w: W, h: H, scale: 1, error: "", reduced: null, rgba: srcRgba };
+    state.editor.sourceRev = (state.editor.sourceRev || 0) + 1;
+    state.editor.worker = null;
+    state.editor.workerBroken = false;
+    state.editor.workerSourceRev = 0;
+    state.editor.workerMaskRev = -1;
+    state.editor.maskRev = (state.editor.maskRev || 0) + 1;
+    state.editor.workerSeq = 0;
+    state.editor.liveGen = 0;
+    state.editor.liveDiscarded = 0;
+    state.editor.masks = {};
+    state.editor.activeMaskId = null;
+    state.editor.draft = AppGallery.editorEmptyDraft();
+    state.editor.dirty = false;
+    state.editor.live = { status: "idle", w: 0, h: 0, error: "", warnings: [], final: false, gen: 0 };
+    state.editor.liveRgba = null;
+    state.editor.liveRenders = 0;
+    state.editor.maskTool = { size: 4, erase: false };
+    state.editorWorkerFactory = factory ? function () { return factory; } : null;
+  };
+
+  AppGallery.openEditor(state.collection.at(0));
+  await settle(20);
+  if (state.editor.preview && state.editor.preview.timer) {
+    clearTimeout(state.editor.preview.timer);
+    state.editor.preview.timer = null;
+  }
+
+  // ── (a) H1/T1/T9 : putImageData direct, zéro PNG, zéro blob, 0 LSB ──────
+  eq(typeof AppGallery.encodeRgbaPng, "undefined",
+    "T1 : l'encodeur PNG RGBA pur a été retiré (plus utilisé)");
+  {
+    resetSession(makeFakeWorker());
+    state.editor.dirty = true;
+    const expected = window.HolafImageEditor.render(srcRgba, W, H, AppGallery.editorLiveDoc(), { masks: {} });
+    const objsBefore = objectUrls.length;
+    ctxSizes.length = 0;
+    putCount = 0;
+    AppGallery.editorWorkerMessage({ type: "result", seq: 1, gen: state.editor.liveGen,
+      mode: "final", w: W, h: H, rgba: expected.rgba, warnings: [] });
+    const live = byId("gallery-editor-live-canvas");
+    ok(!!live.__lastPut, "T1 : le canvas d'affichage est mis à jour par putImageData");
+    eq(live.__lastPut.width, W, "canvas d'affichage à la largeur du rendu");
+    eq(live.__lastPut.height, H, "hauteur du canvas d'affichage");
+    eq(Buffer.compare(Buffer.from(live.__lastPut.data), Buffer.from(expected.rgba)), 0,
+      "T9 : pixels du canvas affiché == sortie de la brique (0 LSB, octet pour octet)");
+    eq(objectUrls.length, objsBefore,
+      "T1 : AUCUN objectURL / Blob créé pour l'aperçu local");
+    eq(ctxSizes.filter((c) => c.id === "(hors-écran)").length, 0,
+      "T1 : plus de canvas hors écran (le putImageData mort a disparu)");
+    ok(ctxSizes.some((c) => c.id === "gallery-editor-live-canvas"),
+      "le seul canvas peint est le canvas d'affichage");
+    ok(!byId("gallery-editor-live-wrap").classList.contains("hidden"),
+      "le follower d'aperçu est visible");
+    ok(imgEl.classList.contains("gallery-editor-image--covered"),
+      "l'<img> est couverte pendant l'aperçu local");
+    // 1 LSB de différence → l'égalité précédente échoue (mutant T9) : on
+    // vérifie que la comparaison est bien faite sur TOUS les octets.
+    eq(live.__lastPut.data.length, expected.rgba.length, "tampon d'affichage complet");
+  }
+
+  // ── (b) H4a : ouverture (dirty=false) → premier rendu FINAL, jamais réduit ─
+  {
+    const fake = makeFakeWorker();
+    resetSession(fake);
+    state.editor.dirty = false;
+    AppGallery.editorScheduleLive();
+    const renders = fake.sent.filter((m) => m.type === "render");
+    eq(renders.length, 1, "ouverture : UNE demande de rendu");
+    eq(renders[0].mode, "final",
+      "H4a : à l'ouverture (brouillon propre) le premier rendu est FINAL (jamais 384 flou)");
+  }
+
+  // ── (c) H2/T2 : un masque VIDE ne bloque pas l'aperçu réduit ────────────
+  {
+    const fake = makeFakeWorker();
+    resetSession(fake);
+    state.editor.masksOpen = true;
+    AppGallery.renderEditor();
+    await settle(6);
+    AppGallery.editorAddMask();
+    await settle(8);
+    const mid = state.editor.activeMaskId;
+    ok(!!mid, "un masque local est créé");
+    eq(AppGallery.editorLiveCanReduce(), true,
+      "T2 : masque VIDE (tous zéros) → la réduction reste possible");
+    const fastMsgs = fake.sent.filter((m) => m.type === "render" && m.mode === "fast");
+    ok(fastMsgs.length >= 1, "un rendu RÉDUIT part pour le masque vide (aucune pleine résolution)");
+    ok(Array.isArray(fastMsgs[0].emptyMasks) && fastMsgs[0].emptyMasks.indexOf(mid) !== -1,
+      "le masque VIDE est transmis en emptyMasks au rendu réduit : "
+      + JSON.stringify(fastMsgs[0].emptyMasks));
+    eq(fake.sent.filter((m) => m.type === "render" && m.mode === "final").length, 0,
+      "T2 : clic « Nouveau masque » → AUCUN rendu pleine résolution");
+    if (state.editor.liveFinalTimer) { clearTimeout(state.editor.liveFinalTimer); state.editor.liveFinalTimer = null; }
+
+    // Le premier pixel peint rend le masque NON VIDE → pleine résolution.
+    AppGallery.editorMaskPaintAt(10, 10, false);
+    eq(AppGallery.editorLiveCanReduce(), false,
+      "un masque avec un pixel non nul interdit l'aperçu réduit");
+    await settle(4);
+    eq(fake.sent.filter((m) => m.type === "render" && m.mode === "final").length, 0,
+      "T3 : la demande finale n'est PAS postée immédiatement (débounce)");
+    await sleep(80); await settle(8);
+    eq(fake.sent.filter((m) => m.type === "render" && m.mode === "final").length, 1,
+      "T3 : UNE seule demande finale après le débounce");
+    if (state.editor.liveFinalTimer) { clearTimeout(state.editor.liveFinalTimer); state.editor.liveFinalTimer = null; }
+  }
+
+  // ── (d) H2/T4 : masques poussés UNE fois par révision (jamais par demande) ─
+  {
+    const fake = makeFakeWorker();
+    resetSession(fake);
+    AppGallery.editorAddMask();
+    await settle(4);
+    if (state.editor.liveFinalTimer) { clearTimeout(state.editor.liveFinalTimer); state.editor.liveFinalTimer = null; }
+    state.editor.masks = {};
+    state.editor.masks.m_1 = {
+      gray: new Uint8Array(W * H), w: W, h: H, png: null,
+      nonEmpty: true, nonZero: 1, paintRev: 1, dirtyRect: null,
+    };
+    state.editor.masks.m_1.gray[5] = 255;
+    state.editor.maskRev = (state.editor.maskRev || 0) + 1;
+    fake.sent.length = 0;
+    // Trois demandes finales de suite SANS changement de masque.
+    for (let i = 0; i < 3; i++) {
+      state.editor.dirty = true;
+      state.editor.liveGen = (state.editor.liveGen || 0) + 1;
+      eq(AppGallery.editorRequestLive("final"), true, "demande finale postée (" + (i + 1) + "/3)");
+    }
+    const pushes = fake.sent.filter((m) => m.type === "masks");
+    eq(pushes.length, 1, "T4 : les masques sont poussés UNE SEULE fois par révision");
+    eq(pushes[0].masks.m_1.gray.length, W * H, "le masque poussé porte ses pixels");
+    const renders = fake.sent.filter((m) => m.type === "render");
+    ok(renders.length >= 3, "trois demandes de rendu final");
+    for (const m of renders) {
+      ok(m.masks === undefined,
+        "T4 : AUCUNE demande de rendu ne re-clone les masques (" + renders.length + " demandes)");
+    }
+    // Une peinture change la révision → nouvelle poussée (une seule).
+    AppGallery.editorMaskPaintAt(20, 20, false);
+    if (state.editor.liveFinalTimer) { clearTimeout(state.editor.liveFinalTimer); state.editor.liveFinalTimer = null; }
+    state.editor.activeMaskId = "m_1";
+    AppGallery.editorScheduleLive();
+    if (state.editor.liveFinalTimer) { clearTimeout(state.editor.liveFinalTimer); state.editor.liveFinalTimer = null; }
+    AppGallery.editorRequestLive("final");
+    eq(fake.sent.filter((m) => m.type === "masks").length, 2,
+      "T4 : une nouvelle révision de masque → une nouvelle poussée (pas plus)");
+  }
+
+  // ── (e) H2/T5 : overlay INCRÉMENTAL (jamais tout l'ImageData au pointermove) ─
+  {
+    const fake = makeFakeWorker();
+    resetSession(fake);
+    state.editor.masks.m_1 = {
+      gray: new Uint8Array(W * H), w: W, h: H, png: null,
+      nonEmpty: false, nonZero: 0, paintRev: 0, dirtyRect: null,
+    };
+    state.editor.draft.controls.push({ id: "m_1", type: "mask", value: 0 });
+    state.editor.activeMaskId = "m_1";
+    state.editor.maskRev = (state.editor.maskRev || 0) + 1;
+    AppGallery.renderEditor();
+    await settle(6);
+    const maskCanvas = byId("gallery-editor-mask-canvas");
+    maskCanvas.getBoundingClientRect = () => ({
+      left: 0, top: 0, width: W, height: H, right: W, bottom: H, x: 0, y: 0, toJSON() {},
+    });
+    const Ev24 = window.PointerEvent || window.MouseEvent;
+    const downT24 = window.PointerEvent ? "pointerdown" : "mousedown";
+    const moveT24 = window.PointerEvent ? "pointermove" : "mousemove";
+    const upT24 = window.PointerEvent ? "pointerup" : "mouseup";
+    // Un premier trait « sale » pour dimensionner le canvas (peinture complète
+    // UNE fois), puis on mesure les mouvements suivants.
+    maskCanvas.dispatchEvent(new Ev24(downT24, { bubbles: true, clientX: 40, clientY: 40 }));
+    await settle(2);
+    ctxSizes.length = 0;
+    for (let i = 1; i <= 6; i++) {
+      maskCanvas.dispatchEvent(new Ev24(moveT24, { bubbles: true, clientX: 40 + i * 3, clientY: 40 + i * 2 }));
+    }
+    maskCanvas.dispatchEvent(new Ev24(upT24, { bubbles: true, clientX: 60, clientY: 55 }));
+    await settle(4);
+    const maskPaints = ctxSizes.filter((c) => c.id === "gallery-editor-mask-canvas");
+    ok(maskPaints.length >= 1, "l'overlay du masque est peint");
+    ok(maskPaints.every((c) => c.px < W * H),
+      "T5 : aucune repeinte de TOUT l'ImageData au pointermove (max "
+      + Math.max.apply(null, maskPaints.map((c) => c.px)) + " px pour " + (W * H) + ")");
+    eq(maskPaints.length, 6,
+      "T5 : UNE repeinte incrémentale par mouvement (" + maskPaints.length + " pour 6 mouvements)");
+    const totalPx = maskPaints.reduce((a, c) => a + c.px, 0);
+    ok(totalPx < W * H,
+      "T5 : total peint par les 6 mouvements (" + totalPx + " px) < une seule image complète");
+    if (state.editor.liveFinalTimer) { clearTimeout(state.editor.liveFinalTimer); state.editor.liveFinalTimer = null; }
+  }
+
+  // ── (f) H3 : repli sans Worker SIGNALÉ + débounce allongé ───────────────
+  {
+    resetSession(null);
+    state.editor.workerBroken = true;
+    state.editorPreviewDebounceMs = 5;
+    state.editor.dirty = true;
+    // Le rendu synchrone est compté via l'espion du rendu de la brique.
+    const realEditor24 = window.HolafImageEditor;
+    let syncRenders = 0;
+    window.HolafImageEditor = Object.freeze(Object.assign({}, realEditor24, {
+      render: function () { syncRenders += 1; return realEditor24.render.apply(null, arguments); },
+    }));
+    AppGallery.editorScheduleLive();
+    AppGallery.editorScheduleLive();
+    AppGallery.editorScheduleLive();
+    await sleep(25);
+    eq(syncRenders, 0,
+      "H3 : en repli, le débounce est ALLONGÉ (aucun rendu synchrone après 25 ms)");
+    await sleep(260); await settle(6);
+    eq(syncRenders, 1, "H3 : UN SEUL rendu synchrone après le débounce allongé");
+    ok(/sans Worker/i.test(byId("gallery-editor-live-note").textContent),
+      "T6 : la note d'aperçu annonce « sans Worker » : "
+      + byId("gallery-editor-live-note").textContent);
+    ok(/repli lent/i.test(byId("gallery-editor-live-note").textContent),
+      "T6 : la note qualifie le repli de LENT (jamais une lenteur muette)");
+    window.HolafImageEditor = realEditor24;
+    state.editorPreviewDebounceMs = 5;
+    state.editorLiveFinalDebounceMs = 20;
+  }
+
+  // ── (g) H4b/T7 : les dimensions du viewport viennent de la SOURCE ───────
+  {
+    resetSession(makeFakeWorker());
+    AppGallery.renderEditor();
+    await settle(6);
+    state.editor.viewportSize = { w: 1, h: 1 };
+    state.editor.dirty = false;
+    // L'<img> affichée est un APERÇU SERVEUR 384×288 (pas la source 256×192).
+    Object.defineProperty(imgEl, "naturalWidth", { configurable: true, get: () => 384 });
+    Object.defineProperty(imgEl, "naturalHeight", { configurable: true, get: () => 288 });
+    imgEl.dispatchEvent(new window.Event("load"));
+    eq(state.editor.viewportSize.w, W,
+      "T7/H4b : setImageSize prend la largeur de la SOURCE d'aperçu (" + state.editor.viewportSize.w + ")");
+    eq(state.editor.viewportSize.h, H,
+      "T7/H4b : setImageSize prend la hauteur de la SOURCE d'aperçu (" + state.editor.viewportSize.h + ")");
+    delete imgEl.naturalWidth;
+    delete imgEl.naturalHeight;
+  }
+
+  // ── (h) H4c : invitation CLAIRE à l'ouverture d'une image sans édition ──
+  {
+    resetSession(makeFakeWorker());
+    state.editor.active = [];
+    AppGallery.renderEditor();
+    await settle(4);
+    const host = byId("gallery-editor-controls");
+    const hint = host.querySelector(".gallery-editor-msg--hint");
+    ok(!!hint, "H4c : l'invite de départ a sa propre classe (lisible, encadrée)");
+    ok(/Ajouter un réglage/.test(hint.textContent),
+      "H4c : l'invite dit COMMENT commencer : " + hint.textContent);
+    ok(/MASQUES/.test(hint.textContent),
+      "H4c : l'invite signale aussi la section MASQUES (repliée) : " + hint.textContent);
+    eq(state.editor.active.length, 0,
+      "H4c : ed.active reste VIDE à l'ouverture (contrat §22(i) préservé)");
+  }
+
+  // ── (i) H5/T8 : pan avec un masque actif (Espace + glisser) ────────────
+  {
+    resetSession(makeFakeWorker());
+    state.editor.masks.m_1 = {
+      gray: new Uint8Array(W * H), w: W, h: H, png: null,
+      nonEmpty: true, nonZero: 1, paintRev: 1, dirtyRect: null,
+    };
+    state.editor.masks.m_1.gray[5] = 255;
+    state.editor.draft.controls.push({ id: "m_1", type: "mask", value: 0 });
+    state.editor.activeMaskId = "m_1";
+    state.editor.maskRev = (state.editor.maskRev || 0) + 1;
+    state.editor.dirty = false;
+    AppGallery.renderEditor();
+    await settle(6);
+    const vp = state.editor.viewport;
+    ok(!!vp, "viewport présent pour le test du pan au masque");
+    // Zoome un peu pour que le pan soit mesurable (panClamp à fit = centré).
+    vp.setScale(2);
+    const maskCanvas = byId("gallery-editor-mask-canvas");
+    maskCanvas.getBoundingClientRect = () => ({
+      left: 100, top: 50, width: 320, height: 240, right: 420, bottom: 290, x: 100, y: 50, toJSON() {},
+    });
+    // (1) SANS Espace : canDrag refuse le pan depuis le canvas du masque.
+    eq(AppGallery.editorCanDrag({ target: maskCanvas }), false,
+      "T8/H5 : sans Espace, le canvas du masque garde le DESSIN (pas de pan)");
+    const before = Object.assign({}, vp.getTransform());
+    maskCanvas.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 300, clientY: 200 }));
+    for (let i = 1; i <= 4; i++) {
+      window.dispatchEvent(new window.MouseEvent("mousemove", { clientX: 300 + i * 15, clientY: 200 + i * 10 }));
+    }
+    window.dispatchEvent(new window.MouseEvent("mouseup", { clientX: 360, clientY: 240 }));
+    const afterNoPan = Object.assign({}, vp.getTransform());
+    eq(afterNoPan.tx, before.tx,
+      "T8/H5 : sans Espace, le glisser sur le canvas du masque ne déplace PAS l'image");
+    eq(afterNoPan.ty, before.ty, "T8/H5 : idem en ordonnée");
+    // Aucun trait n'a été peint par ces mousedown (PointerEvent présent : le
+    // canvas n'écoute que pointerdown).
+    // (2) AVEC Espace : le glisser sur le canvas DÉPLACE l'image.
+    window.dispatchEvent(new window.KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    eq(state.editor.spacePan, true, "H5 : la touche Espace active le mode « main »");
+    eq(AppGallery.editorCanDrag({ target: maskCanvas }), true,
+      "T8/H5 : Espace rend le glisser au viewport même sur le canvas du masque");
+    ok(vpEl.classList.contains("is-pan-key"), "H5 : curseur « main » annoncé sur le viewport");
+    maskCanvas.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 300, clientY: 200 }));
+    for (let i = 1; i <= 4; i++) {
+      window.dispatchEvent(new window.MouseEvent("mousemove", { clientX: 300 + i * 15, clientY: 200 + i * 10 }));
+    }
+    window.dispatchEvent(new window.MouseEvent("mouseup", { clientX: 360, clientY: 240 }));
+    const afterPan = Object.assign({}, vp.getTransform());
+    ok(afterPan.tx !== afterNoPan.tx || afterPan.ty !== afterNoPan.ty,
+      "T8/H5 : Espace + glisser DÉPLACE l'image malgré le masque actif ("
+      + afterNoPan.tx + "," + afterNoPan.ty + " → " + afterPan.tx + "," + afterPan.ty + ")");
+    // Un pointerdown pendant Espace ne peint pas le masque.
+    const paintBefore = state.editor.lastMaskPaint;
+    const Ev24 = window.PointerEvent || window.MouseEvent;
+    const downT24 = window.PointerEvent ? "pointerdown" : "mousedown";
+    maskCanvas.dispatchEvent(new Ev24(downT24, { bubbles: true, clientX: 300, clientY: 200 }));
+    eq(state.editor.lastMaskPaint, paintBefore,
+      "H5 : Espace maintenu → le pointerdown ne démarre pas de trait");
+    window.dispatchEvent(new window.KeyboardEvent("keyup", { key: " ", bubbles: true }));
+    eq(state.editor.spacePan, false, "H5 : relâcher Espace rend le dessin au pinceau");
+    ok(!vpEl.classList.contains("is-pan-key"), "H5 : curseur « main » retiré");
+    // La barre flottante EXPLIQUE le geste (aucun pan muet).
+    const panHint = byId("gallery-editor-mask-bar").querySelector("[data-mask-pan-hint]");
+    ok(!!panHint && /Espace/i.test(panHint.textContent),
+      "H5 : la barre flottante explique « Espace + glisser » : "
+      + (panHint && panHint.textContent));
+  }
+
+  // ── (j) H6 : is-dragging seulement quand le pan démarre + reprise viewport ─
+  {
+    resetSession(makeFakeWorker());
+    state.editor.masks.m_1 = {
+      gray: new Uint8Array(W * H), w: W, h: H, png: null,
+      nonEmpty: true, nonZero: 1, paintRev: 1, dirtyRect: null,
+    };
+    state.editor.masks.m_1.gray[5] = 255;
+    state.editor.draft.controls.push({ id: "m_1", type: "mask", value: 0 });
+    state.editor.activeMaskId = "m_1";
+    AppGallery.renderEditor();
+    await settle(6);
+    vpEl.classList.remove("is-dragging");
+    const maskCanvas = byId("gallery-editor-mask-canvas");
+    maskCanvas.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 200, clientY: 150 }));
+    window.dispatchEvent(new window.MouseEvent("mouseup", { clientX: 200, clientY: 150 }));
+    ok(!vpEl.classList.contains("is-dragging"),
+      "H6 : cliquer sur le canvas du masque ne pose PAS is-dragging (pas de faux curseur de glisser)");
+    imgEl.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 200, clientY: 150 }));
+    ok(vpEl.classList.contains("is-dragging"),
+      "H6 : un vrai départ de pan (sur l'image) pose bien is-dragging");
+    window.dispatchEvent(new window.MouseEvent("mouseup", { clientX: 200, clientY: 150 }));
+    ok(!vpEl.classList.contains("is-dragging"), "is-dragging retiré au relâchement");
+
+    // H6 : module holaf-viewport.js différé → le viewport est créé au RÉESSAI.
+    AppGallery.closeEditor(true);
+    await settle(4);
+    const realVp = window.HolafViewport;
+    window.HolafViewport = undefined;
+    AppGallery.openEditor(state.collection.at(0));
+    await settle(8);
+    eq(state.editor.viewport, null, "H6 : module différé absent → viewport non créé à l'instant T");
+    window.HolafViewport = realVp;
+    await sleep(160); await settle(6);
+    ok(!!state.editor.viewport,
+      "H6 : le viewport est créé dès que le module holaf-viewport.js est évalué (réessai)");
+    AppGallery.closeEditor(true);
+    await settle(4);
+    window.HTMLCanvasElement.prototype.getContext = realGetContext24;
+  }
+}
+
+console.log("\n\u2705 test_gallery_editor (P3c + P3e + P-UI1 + P-UI2 + P-UI3a + P-UI3b) : " + n + " assertions PASSENT");
