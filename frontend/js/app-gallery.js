@@ -803,8 +803,9 @@ function galleryStop() {
     try { galleryState.lightbox.close(); } catch (e) { /* ignore */ }
   }
   // L'éditeur d'image est un panneau de l'onglet : quitter l'onglet le ferme
-  // (aucun minuteur de réessai d'aperçu ne continue en arrière-plan).
-  if (galleryState.editor && galleryState.editor.open) galleryCloseEditor();
+  // (aucun minuteur de réessai d'aperçu ne continue en arrière-plan). Quitter
+  // l'onglet n'est pas une fermeture volontaire : pas de confirmation ici.
+  if (galleryState.editor && galleryState.editor.open) galleryCloseEditor(true);
   galleryPreloadPause(); // quitter l'onglet ne laisse pas de pré-charge en file
   // ... ni de vidéo d'aperçu en lecture (décodage inutile).
   galleryVideoPreviewPauseAll();
@@ -5393,8 +5394,17 @@ function galleryBindKeyHandler() {
     if (galleryState.editor && galleryState.editor.open) {
       if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
+        // P-UI2 : le picker se ferme D'ABORD ; le panneau reste ouvert.
+        if (galleryState.editor.picker && galleryState.editor.picker.open) {
+          galleryEditorSetPickerOpen(false);
+          return;
+        }
         galleryCloseEditor();
+        return;
       }
+      // Raccourcis du VIEWPORT (zoom/pan) : ignorés dans un champ de saisie.
+      if (galleryIsInputFocused(e)) return;
+      if (galleryEditorHandleViewportKey(e)) e.preventDefault();
       return;
     }
     if (galleryIsInputFocused(e)) return;
@@ -5976,8 +5986,231 @@ function galleryEditorRevokePreviewUrl() {
   if (p) { p.url = ''; p.urlFromBlob = false; }
 }
 
+/* ── P-UI1 : VIEWPORT (zoom/pan) + aperçu WYSIWYG sur l'image affichée ────── */
+
+function galleryEditorViewportEl() { return galleryById('gallery-editor-viewport'); }
+
+function galleryEditorImageEl() { return galleryById('gallery-editor-image'); }
+
+/**
+ * Garde-fou du pan (option `canDrag` de HolafViewport, lue À CHAQUE
+ * évènement) : le pan ne démarre JAMAIS depuis le bandeau, la barre flottante
+ * des outils de masque, ni depuis le CANVAS du masque actif — sinon un
+ * pointerdown sur le canvas lancerait le pan au lieu de peindre. Le reste de
+ * l'image (et les bandes letterbox du follower, transparentes) reste
+ * glissable. La molette n'est jamais concernée (elle ne passe pas par
+ * `canDrag`) et le bouton du milieu comme Espace restent au pan.
+ */
+function galleryEditorCanDrag(e) {
+  var t = e && e.target;
+  if (!t || typeof t.closest !== 'function') return true;
+  try {
+    if (t.closest('#gallery-editor-banner')) return false;
+    if (t.closest('#gallery-editor-mask-bar')) return false;
+  } catch (err) { return true; }
+  // Le dessin n'a la main que si un masque ACTIF a des pixels locaux ET que la
+  // cible est le canvas du masque (le follower lui-même est transparent).
+  var ed = galleryState.editor;
+  var drawing = !!(ed && ed.activeMaskId && ed.masks && ed.masks[ed.activeMaskId]);
+  if (drawing) {
+    try {
+      if (t.closest('#gallery-editor-mask-canvas')) return false;
+    } catch (err2) { return true; }
+  }
+  return true;
+}
+
+function galleryEditorOnViewportDown() {
+  var el = galleryEditorViewportEl();
+  if (el) el.classList.add('is-dragging');
+}
+
+function galleryEditorOnViewportUp() {
+  var el = galleryEditorViewportEl();
+  if (el) el.classList.remove('is-dragging');
+}
+
+/**
+ * Crée (une seule fois par ouverture) le viewport HolafViewport de l'éditeur.
+ * Le CONTENU est l'UNIQUE <img> affichée : le zoom/pan s'applique donc
+ * automatiquement à l'aperçu d'édition (WYSIWYG). La brique n'exige aucun id
+ * DOM ; elle exige un conteneur positionné et un content object-fit:contain.
+ * Le refit au resize est fait par son ResizeObserver.
+ */
+function galleryEditorEnsureViewport() {
+  var ed = galleryState.editor;
+  if (ed && ed.viewport) return ed.viewport;
+  var container = galleryEditorViewportEl();
+  var img = galleryEditorImageEl();
+  if (!container || !img) return null;
+  var api = (typeof window !== 'undefined') ? window.HolafViewport : null;
+  if (!api || typeof api.create !== 'function') return null;
+  // Écouteur de load sur l'image affichée : dimensions naturelles (hors aperçu
+  // local) + libération de l'ancienne URL blob APRÈS le load.
+  if (!img.__galleryEditorImgBound) {
+    img.__galleryEditorImgBound = true;
+    img.addEventListener('load', galleryEditorOnImageLoad);
+    img.addEventListener('error', galleryEditorOnImageError);
+  }
+  try {
+    ed.viewport = api.create(container, {
+      content: img,
+      minZoom: 'fit',
+      maxZoom: 30,
+      wheel: true,
+      drag: true,
+      dragButton: 0,
+      doubleClickZoom: true,
+      panClamp: true,
+      zoomFactor: 1.1,
+      canDrag: galleryEditorCanDrag,
+      // P-UI3a : à chaque changement de transform, on repose UNIQUEMENT la
+      // boîte du canvas de masque dans le repère LOCAL du follower (aucun
+      // rendu d'aperçu, aucune lecture de pixels : simple écriture de style).
+      onChange: function (vpInstance) { galleryEditorMaskRelayout(vpInstance); },
+    });
+  } catch (e) { ed.viewport = null; }
+  if (ed.viewport) {
+    container.addEventListener('mousedown', galleryEditorOnViewportDown);
+    container.addEventListener('mouseup', galleryEditorOnViewportUp);
+    container.addEventListener('mouseleave', galleryEditorOnViewportUp);
+    container.classList.remove('is-dragging');
+  }
+  return ed.viewport;
+}
+
+function galleryEditorDestroyViewport() {
+  var ed = galleryState.editor;
+  var container = galleryEditorViewportEl();
+  if (container) {
+    container.removeEventListener('mousedown', galleryEditorOnViewportDown);
+    container.removeEventListener('mouseup', galleryEditorOnViewportUp);
+    container.removeEventListener('mouseleave', galleryEditorOnViewportUp);
+    container.classList.remove('is-dragging');
+  }
+  if (ed && ed.viewport) {
+    // P-UI3a : le follower du masque est DÉTACHÉ avant la destruction.
+    galleryEditorMaskDetach();
+    try { ed.viewport.destroy(); } catch (e) { /* ignore */ }
+    ed.viewport = null;
+  }
+}
+
+/** Réserve la révocation d'une URL blob (libérée APRÈS le load de la suivante). */
+function galleryEditorScheduleRevoke(url) {
+  if (!url || String(url).indexOf('blob:') !== 0) return;
+  var ed = galleryState.editor;
+  if (!ed) { galleryPreviewRevokeUrl(url); return; }
+  if (!Array.isArray(ed.liveRevoke)) ed.liveRevoke = [];
+  if (ed.liveRevoke.indexOf(url) === -1) ed.liveRevoke.push(url);
+}
+
+function galleryEditorFlushRevoke() {
+  var ed = galleryState.editor;
+  if (!ed || !Array.isArray(ed.liveRevoke)) return;
+  var list = ed.liveRevoke;
+  ed.liveRevoke = [];
+  for (var i = 0; i < list.length; i++) galleryPreviewRevokeUrl(list[i]);
+}
+
+function galleryEditorRevokeLiveUrls() {
+  var ed = galleryState.editor;
+  if (!ed) return;
+  if (Array.isArray(ed.liveRevoke)) {
+    for (var i = 0; i < ed.liveRevoke.length; i++) galleryPreviewRevokeUrl(ed.liveRevoke[i]);
+  }
+  ed.liveRevoke = [];
+  if (ed.liveUrl) galleryPreviewRevokeUrl(ed.liveUrl);
+  ed.liveUrl = '';
+}
+
+/** Load de l'image affichée : dimensions naturelles (hors aperçu local) + revoke. */
+function galleryEditorOnImageLoad() {
+  var ed = galleryState.editor;
+  if (!ed || !ed.open) return;
+  // L'ancienne URL blob de l'aperçu local est révoquée MAINTENANT (après load).
+  galleryEditorFlushRevoke();
+  if (ed.dirty) return; // aperçu local : dimensions du RENDU déjà posées
+  var img = galleryEditorImageEl();
+  var w = img ? (img.naturalWidth || 0) : 0;
+  var h = img ? (img.naturalHeight || 0) : 0;
+  if (w > 0 && h > 0) galleryEditorSetViewportImageSize(w, h);
+}
+
+function galleryEditorOnImageError() {
+  var ed = galleryState.editor;
+  if (!ed || !ed.open) return;
+  galleryEditorFlushRevoke();
+}
+
+/**
+ * Dimensions IMAGE du viewport = celles du RENDU (espace image, recadrage
+ * compris). N'a AUCUN lien avec le cadrage affiché (vp.getTransform /
+ * getImageRect, espace écran). Ne touche au viewport QUE si elles changent :
+ * entre deux rendus de même taille, le transform (zoom/pan) survit au swap de
+ * src. `vp.fit()` est appelé UNE seule fois, au premier passage.
+ * @returns {boolean} true si le viewport a été modifié
+ */
+function galleryEditorSetViewportImageSize(w, h) {
+  var ed = galleryState.editor;
+  var vp = ed && ed.viewport;
+  w = Math.floor(Number(w));
+  h = Math.floor(Number(h));
+  if (!vp || !(w > 0) || !(h > 0)) return false;
+  if (ed.viewportSize && ed.viewportSize.w === w && ed.viewportSize.h === h) return false;
+  ed.viewportSize = { w: w, h: h };
+  try { vp.setImageSize(w, h); } catch (e) { return false; }
+  if (!ed.viewportFitted) {
+    ed.viewportFitted = true;
+    try { vp.fit(); } catch (e2) { /* ignore */ }
+  }
+  return true;
+}
+
+/** Pose l'URL de l'image AFFICHÉE (source serveur) et libère l'ancien blob. */
+function galleryEditorSetImageSrc(url) {
+  var ed = galleryState.editor;
+  var img = galleryEditorImageEl();
+  if (!img || !url) return false;
+  if (img.getAttribute('src') === url) return true;
+  if (ed && ed.liveUrl && ed.liveUrl !== url) {
+    galleryEditorScheduleRevoke(ed.liveUrl);
+    ed.liveUrl = '';
+  }
+  img.src = url;
+  return true;
+}
+
+/**
+ * Raccourcis clavier du viewport de l'éditeur : '+'/'=' zoom avant, '-'/'_'
+ * zoom arrière, '0' = ajuster (fit). Ne s'applique jamais dans un champ de
+ * saisie (l'appelant a déjà filtré) et ne touche pas à Échap.
+ * @returns {boolean} true si la touche a été consommée
+ */
+function galleryEditorHandleViewportKey(e) {
+  var ed = galleryState.editor;
+  if (!ed || !ed.open || !ed.viewport) return false;
+  if (e.ctrlKey || e.metaKey || e.altKey) return false;
+  var k = e.key;
+  if (k === '+' || k === '=' || k === 'Add') {
+    try { ed.viewport.zoomBy(1.25); } catch (err) { return false; }
+    return true;
+  }
+  if (k === '-' || k === '_' || k === 'Subtract') {
+    try { ed.viewport.zoomBy(1 / 1.25); } catch (err) { return false; }
+    return true;
+  }
+  if (k === '0') {
+    try { ed.viewport.fit(); } catch (err) { return false; }
+    return true;
+  }
+  return false;
+}
+
 function galleryEditorResetState() {
   var ed = galleryState.editor;
+  galleryEditorDestroyViewport();
+  galleryEditorRevokeLiveUrls();
   galleryEditorCancelPreviewRetry();
   galleryEditorRevokePreviewUrl();
   galleryEditorCancelLive();
@@ -6024,6 +6257,27 @@ function galleryEditorResetState() {
   ed.pollTimer = null;
   ed.renderRetries = 0;
   ed.preview = { status: 'idle', retries: 0, attempt: 0, timer: null, url: '', urlFromBlob: false, error: '' };
+  // P-UI1 : viewport (zoom/pan) + URL blob de l'aperçu local.
+  ed.liveUrl = '';
+  ed.liveRevoke = [];
+  ed.liveBlobToken = 0;
+  ed.viewport = null;
+  ed.viewportSize = null;
+  ed.viewportFitted = false;
+  // P-UI2 : rail en ACCORDÉON. `active` = types de réglages AFFICHÉS (ordonnés),
+  // distincts de `draft.controls` (seuls les réglages NON NEUTRES et les masques
+  // y entrent, cf. galleryEditorSetControlValue) ; `openRow` = la SEULE ligne
+  // dépliée ; `picker` = dialogue d'ajout (2 colonnes familles → items) ;
+  // `masksOpen` = section Masques (repliée par défaut).
+  ed.active = [];
+  ed.openRow = '';
+  ed.picker = { open: false, family: '' };
+  ed.masksOpen = false;
+  // P-UI3a : overlay de masque masqué (le follower a été détaché par
+  // galleryEditorDestroyViewport) et barre flottante remise à zéro.
+  var maskWrap = galleryById('gallery-editor-mask-wrap');
+  if (maskWrap) maskWrap.classList.add('hidden');
+  galleryRenderMaskBar();
 }
 
 /** Branche les boutons fixes du panneau (une seule fois). */
@@ -6061,14 +6315,26 @@ function galleryOpenEditor(item) {
   el.classList.remove('hidden');
   el.setAttribute('aria-hidden', 'false');
   galleryBindEditorControls();
+  // P-UI1 : viewport créé APRÈS l'affichage (conteneur mesurable) ; dimensions
+  // de départ = celles du média (corrigées au load de l'image).
+  galleryEditorEnsureViewport();
+  if (item.width > 0 && item.height > 0) {
+    galleryEditorSetViewportImageSize(item.width, item.height);
+  }
   galleryRenderEditor();
   galleryEditorLoadEdits(item);
   return true;
 }
 
-function galleryCloseEditor() {
+function galleryCloseEditor(force) {
   var ed = galleryState.editor;
   if (!ed || !ed.open) return false;
+  // P-UI2 : un brouillon MODIFIÉ n'est jamais jeté en silence. Refus = panneau
+  // ouvert, aucune requête (le PUT reste un geste explicite).
+  if (!force && ed.dirty && typeof window.confirm === 'function') {
+    var msg = "Fermer l'éditeur ? Les modifications non enregistrées seront perdues.";
+    if (!window.confirm(msg)) return false;
+  }
   galleryEditorResetState();
   var el = galleryEditorEl();
   if (el) {
@@ -6106,6 +6372,10 @@ function galleryEditorLoadEdits(item) {
       ed.draft = ed.edits
         ? (galleryEditorCloneEdits(ed.edits) || galleryEditorEmptyDraft())
         : galleryEditorEmptyDraft();
+      // P-UI2 : le rail n'affiche que ce que le brouillon porte déjà (aucune
+      // ligne pour une image sans édition).
+      ed.active = galleryEditorActiveTypes(ed.draft);
+      ed.openRow = '';
       ed.dirty = false;
       ed.saveError = '';
       // L'aperçu suit la VÉRITÉ serveur : `has_edits` a pu changer depuis la
@@ -6314,6 +6584,37 @@ function galleryEditorSliderDefs() {
   return out;
 }
 
+/** Libellés FR des FAMILLES de réglages (`CONTROLS_EXPORT.controls[].category`). */
+var GALLERY_EDIT_FAMILY_LABELS = {
+  basic: 'Essentiels',
+  color: 'Couleur',
+  effects: 'Effets',
+};
+
+/**
+ * Familles de réglages du picker : groupées par `category` de la brique, dans
+ * l'ordre du document (`CONTROLS_EXPORT.controls`). Aucune liste recopiée ici.
+ */
+function galleryEditorFamilies() {
+  var defs = galleryEditorSliderDefs();
+  var out = [];
+  var byKey = {};
+  for (var i = 0; i < defs.length; i++) {
+    var def = defs[i];
+    var key = (typeof def.category === 'string' && def.category) ? def.category : 'basic';
+    if (!byKey[key]) {
+      byKey[key] = {
+        key: key,
+        label: GALLERY_EDIT_FAMILY_LABELS[key] || key,
+        defs: [],
+      };
+      out.push(byKey[key]);
+    }
+    byKey[key].defs.push(def);
+  }
+  return out;
+}
+
 /** Premier contrôle du brouillon ayant ce type (les autres sont conservés). */
 function galleryEditorDraftControl(draft, type) {
   if (!draft || !Array.isArray(draft.controls)) return null;
@@ -6368,6 +6669,194 @@ function galleryEditorInsertControl(draft, ctrl) {
   else draft.controls.splice(idx, 0, ctrl);
 }
 
+/* ── P-UI2 : rail en accordéon + picker (modèle PUR, testable) ──────────── */
+
+/**
+ * Types de réglages AFFICHÉS dans le rail (PUR) : tout ce que le brouillon
+ * porte SAUF les masques, dans l'ordre du document, sans doublon (« un seul
+ * réglage par type » — contrat de galleryEditorLogicalFromDoc).
+ */
+function galleryEditorActiveTypes(doc) {
+  var exp = galleryEditorExport() || {};
+  var maskType = (typeof exp.maskType === 'string') ? exp.maskType : '';
+  var list = (doc && Array.isArray(doc.controls)) ? doc.controls : [];
+  var out = [];
+  var seen = {};
+  for (var i = 0; i < list.length; i++) {
+    var c = list[i];
+    if (!c || typeof c !== 'object') continue;
+    var type = (typeof c.type === 'string') ? c.type : '';
+    if (!type) continue;
+    if (maskType && type === maskType) continue;
+    if (seen[type]) continue;
+    seen[type] = true;
+    out.push(type);
+  }
+  return out;
+}
+
+/**
+ * Réordonne les contrôles du brouillon selon la liste de types du rail : les
+ * réglages D'ABORD (dans l'ordre de `types`), les masques ENSUITE (inchangés) —
+ * un réglage placé après un masque ne s'appliquerait qu'à ce segment.
+ * Rend `true` si l'ordre du brouillon a RÉELLEMENT changé.
+ */
+function galleryEditorSyncDraftOrder(draft, types) {
+  if (!draft || !Array.isArray(draft.controls)) return false;
+  var exp = galleryEditorExport() || {};
+  var maskType = (typeof exp.maskType === 'string') ? exp.maskType : '';
+  var list = draft.controls;
+  var masks = [];
+  var others = [];
+  var byType = {};
+  var order = [];
+  var i;
+  for (i = 0; i < list.length; i++) {
+    var c = list[i];
+    if (!c || typeof c !== 'object') { others.push(c); continue; }
+    if (maskType && c.type === maskType) { masks.push(c); continue; }
+    var t = (typeof c.type === 'string') ? c.type : '';
+    if (!byType[t]) { byType[t] = []; order.push(t); }
+    byType[t].push(c);
+  }
+  var out = [];
+  var wanted = Array.isArray(types) ? types : [];
+  for (i = 0; i < wanted.length; i++) {
+    var bucket = byType[wanted[i]];
+    if (!bucket) continue;
+    for (var b = 0; b < bucket.length; b++) out.push(bucket[b]);
+    delete byType[wanted[i]];
+  }
+  // Contrôles hors rail (ne devrait pas arriver) : conservés, dans l'ordre.
+  for (i = 0; i < order.length; i++) {
+    var rest = byType[order[i]];
+    if (!rest) continue;
+    for (var r = 0; r < rest.length; r++) out.push(rest[r]);
+  }
+  for (i = 0; i < others.length; i++) out.push(others[i]);
+  for (i = 0; i < masks.length; i++) out.push(masks[i]);
+  var same = out.length === list.length;
+  for (i = 0; same && i < out.length; i++) if (out[i] !== list[i]) same = false;
+  if (same) return false;
+  draft.controls = out;
+  return true;
+}
+
+/**
+ * Ajoute une LIGNE au rail (aucun appel serveur). Le contrôle n'entre dans le
+ * brouillon qu'au premier mouvement NON NEUTRE (galleryEditorSetControlValue) :
+ * une ligne ajoutée ne salit donc pas le brouillon.
+ */
+function galleryEditorAddControl(type) {
+  var ed = galleryState.editor;
+  if (!ed || !ed.open) return false;
+  var def = galleryEditorDef(type);
+  if (!def) return false;
+  if (!Array.isArray(ed.active)) ed.active = [];
+  // Un seul réglage par type (contrat du modèle logique) : jamais de doublon.
+  if (ed.active.indexOf(type) !== -1) return false;
+  ed.active.push(type);
+  ed.openRow = type;
+  if (ed.picker) { ed.picker.open = false; ed.picker.family = ''; }
+  galleryRenderEditorControls();
+  return true;
+}
+
+/**
+ * Retire une ligne du rail ET son contrôle du brouillon — le brouillon change
+ * (donc `dirty`) : rien n'est envoyé avant « Enregistrer ».
+ */
+function galleryEditorRemoveControl(type) {
+  var ed = galleryState.editor;
+  if (!ed || !ed.open) return false;
+  if (Array.isArray(ed.active)) {
+    var idx = ed.active.indexOf(type);
+    if (idx !== -1) ed.active.splice(idx, 1);
+  }
+  if (ed.draft && Array.isArray(ed.draft.controls)) {
+    var kept = [];
+    for (var i = 0; i < ed.draft.controls.length; i++) {
+      var c = ed.draft.controls[i];
+      if (c && typeof c === 'object' && c.type === type) continue;
+      kept.push(c);
+    }
+    ed.draft.controls = kept;
+  }
+  if (ed.openRow === type) ed.openRow = '';
+  ed.dirty = true;
+  ed.saveError = '';
+  galleryRenderEditorControls();
+  galleryRenderEditorState();
+  galleryRenderEditorFooter();
+  galleryEditorScheduleLive();
+  return true;
+}
+
+/**
+ * Déplace une ligne du rail de `delta` (±1) ET l'ordre des contrôles du
+ * brouillon (toujours AVANT le premier masque). Rend `true` si la ligne a bougé.
+ */
+function galleryEditorMoveControl(type, delta) {
+  var ed = galleryState.editor;
+  if (!ed || !ed.open || !Array.isArray(ed.active)) return false;
+  var step = (Number(delta) < 0) ? -1 : 1;
+  var i = ed.active.indexOf(type);
+  if (i === -1) return false;
+  var j = i + step;
+  if (j < 0 || j >= ed.active.length) return false;
+  ed.active.splice(i, 1);
+  ed.active.splice(j, 0, type);
+  // Le document suit le rail : sinon l'ordre affiché mentirait sur le rendu.
+  if (galleryEditorSyncDraftOrder(ed.draft, ed.active)) {
+    ed.dirty = true;
+    ed.saveError = '';
+    galleryEditorScheduleLive();
+  }
+  galleryRenderEditorControls();
+  galleryRenderEditorState();
+  galleryRenderEditorFooter();
+  return true;
+}
+
+/**
+ * Pastilles d'une ligne repliée (PUR) : une entrée par bande, `on` = la bande
+ * n'est PAS au neutre de la brique (`CONTROLS_EXPORT.neutral` / `def.neutral`).
+ * `value` est la valeur AFFICHÉE (modèle × displayScale), jamais recopiée.
+ */
+function galleryEditorControlChips(def, ctrl) {
+  var out = [];
+  if (!def || typeof def !== 'object') return out;
+  var exp = galleryEditorExport() || {};
+  var zoneKeys = Array.isArray(exp.zoneKeys) ? exp.zoneKeys : [];
+  var scale = (typeof def.displayScale === 'number' && def.displayScale > 0) ? def.displayScale : 1;
+  if (def.model === 'zones') {
+    var neutralModel = (exp.neutral && typeof exp.neutral[def.id] === 'number')
+      ? exp.neutral[def.id]
+      : ((typeof def.neutral === 'number') ? def.neutral : 0);
+    var zones = (ctrl && ctrl.zones && typeof ctrl.zones === 'object') ? ctrl.zones : {};
+    for (var i = 0; i < zoneKeys.length; i++) {
+      var zone = zoneKeys[i];
+      var v = (typeof zones[zone] === 'number') ? zones[zone] : neutralModel;
+      out.push({
+        zone: zone,
+        label: galleryEditZoneLabel(zone),
+        value: galleryEditorSliderNumber(v * scale),
+        on: v !== neutralModel,
+      });
+    }
+    return out;
+  }
+  var nv = (typeof def.neutral === 'number') ? def.neutral : 0;
+  var val = (ctrl && typeof ctrl.value === 'number') ? ctrl.value : nv;
+  out.push({
+    zone: '',
+    label: '',
+    value: galleryEditorSliderNumber(val * scale),
+    on: val !== nv,
+  });
+  return out;
+}
+
 /**
  * Pose une valeur MODÈLE dans le brouillon (borne aux bornes de la brique).
  * Crée le contrôle s'il n'existe pas. Rend `true` si le brouillon a changé.
@@ -6408,6 +6897,9 @@ function galleryEditorSetControlValue(def, zone, modelValue) {
     ed.saveError = '';
     galleryRenderEditorState();
     galleryRenderEditorFooter();
+    // P-UI2 : les pastilles de la ligne suivent la valeur SANS re-rendre le
+    // curseur (le focus et le défilement du rail sont préservés).
+    galleryEditorUpdateControlHeader(def.id);
   }
   return changed;
 }
@@ -6666,11 +7158,18 @@ function galleryEditorEnsureWorker() {
   ed.worker = worker;
   ed.workerSourceRev = 0;
   worker.onmessage = function (ev) { galleryEditorOnWorkerMessage(ev && ev.data); };
-  worker.onerror = function () { galleryEditorReleaseWorker(true); };
+  worker.onerror = function () { galleryEditorWorkerFallback(); };
   return worker;
 }
 
-/** Libère le Worker (fermeture du panneau, erreur) ; `broken` → repli définitif. */
+/**
+ * Libère le Worker (fermeture du panneau, erreur) ; `broken` → abandon
+ * DÉFINITIF (plus aucun Worker pour ce panneau).
+ * Ne déclenche AUCUN rendu : le repli est décidé par l'appelant, une seule
+ * fois (`galleryEditorWorkerFallback` ou le repli débouncé de
+ * `galleryEditorScheduleLive`) — un échec ne produit jamais deux rendus.
+ * @returns {object|null} le Worker libéré (ou null s'il n'y en avait pas)
+ */
 function galleryEditorReleaseWorker(broken) {
   var ed = galleryState.editor;
   var worker = ed.worker;
@@ -6680,14 +7179,24 @@ function galleryEditorReleaseWorker(broken) {
     try { worker.onmessage = null; worker.onerror = null; } catch (e) { /* ignore */ }
     try { if (typeof worker.terminate === 'function') worker.terminate(); } catch (e2) { /* ignore */ }
   }
-  if (broken) {
-    ed.workerBroken = true;
-    // Le repli SYNCHRONE reprend la main immédiatement (l'aperçu n'est jamais
-    // perdu parce que le Worker a échoué).
-    if (ed.open && ed.source && ed.source.status === 'ready') {
-      galleryEditorApplyLivePreview();
-    }
-  }
+  if (broken) ed.workerBroken = true;
+  return worker;
+}
+
+/**
+ * Repli SYNCHRONE immédiat après un échec du Worker (`worker.onerror`, ou
+ * message `error` d'un rendu) : le Worker est abandonné définitivement, les
+ * minuteries d'aperçu en cours sont vidées et l'aperçu est rendu UNE SEULE
+ * fois sur le fil principal — le repli débouncé de `galleryEditorScheduleLive`
+ * ne vient donc jamais par-dessus (double rendu supprimé).
+ * @returns {object|null} résultat de la brique, ou null si rien n'a été rendu
+ */
+function galleryEditorWorkerFallback() {
+  var ed = galleryState.editor;
+  galleryEditorReleaseWorker(true);
+  if (!ed || !ed.open) return null;
+  galleryEditorCancelLive();
+  return galleryEditorApplyLivePreview();
 }
 
 /** Pousse la source d'aperçu (pleine + réduite) dans le Worker — une fois. */
@@ -6784,6 +7293,16 @@ function galleryEditorOnWorkerMessage(data) {
       ed.liveDiscarded = (ed.liveDiscarded || 0) + 1;
       return;
     }
+    // P3e : un échec DÉTERMINISTE de rendu ne laisse pas l'aperçu en erreur —
+    // même traitement que `worker.onerror` : le Worker est abandonné et le
+    // repli synchrone rend l'aperçu (UN seul rendu).
+    var srcErr = ed.source;
+    if (srcErr && srcErr.status === 'ready' && srcErr.rgba) {
+      galleryEditorWorkerFallback();
+      return;
+    }
+    // Aucune source utilisable : l'erreur du Worker est affichée honnêtement.
+    galleryEditorReleaseWorker(true);
     ed.live = {
       status: 'error', w: 0, h: 0,
       error: String(data.message || 'rendu local impossible'),
@@ -6828,7 +7347,8 @@ function galleryEditorApplyLiveResult(result, meta) {
   };
   ed.liveRgba = result.rgba;
   ed.liveRenders = (ed.liveRenders || 0) + 1;
-  galleryEditorBlitLive(result);
+  // P-UI1 : l'aperçu local est appliqué à l'UNIQUE image affichée (WYSIWYG).
+  galleryEditorShowLive(result);
   galleryRenderEditorLiveNote();
   galleryRenderEditorPreview();
   return result;
@@ -6927,7 +7447,7 @@ function galleryEditorApplyLivePreview() {
 
 var galleryEditorScratchEl = null;
 
-/** Petit canvas hors écran réutilisé pour agrandir un rendu réduit. */
+/** Petit canvas hors écran réutilisé : reçoit les RGBA du rendu, SANS agrandissement. */
 function galleryEditorScratchCanvas() {
   if (galleryEditorScratchEl) return galleryEditorScratchEl;
   var doc = (typeof window !== 'undefined' && window.document) ? window.document : null;
@@ -6955,48 +7475,69 @@ function galleryEditorLiveDisplaySize() {
   return { w: src.w, h: src.h };
 }
 
+/** Blob PNG des pixels RGBA (encodeur PUR, 0 LSB, aucune recompression). */
+function galleryEditorRgbaPngBlob(rgba, w, h) {
+  var bytes = galleryEncodeRgbaPng(rgba, w, h);
+  if (!bytes) return null;
+  try { return new Blob([bytes], { type: 'image/png' }); } catch (e) { return null; }
+}
+
+/** Pose le blob du rendu local comme source de l'UNIQUE image affichée. */
+function galleryEditorApplyLiveSrc(blob) {
+  var ed = galleryState.editor;
+  var img = galleryEditorImageEl();
+  if (!ed || !ed.open || !img || !blob) return false;
+  var url = galleryPreviewObjectUrl(blob);
+  if (!url) return false;
+  var prev = ed.liveUrl || '';
+  if (prev && prev !== url) galleryEditorScheduleRevoke(prev);
+  ed.liveUrl = url;
+  img.src = url;
+  return true;
+}
+
 /**
- * Recopie le rendu client dans le canvas d'aperçu (no-op sans Canvas 2D).
- * Un rendu RÉDUIT est AGRANDI à la taille d'affichage de l'aperçu entier
- * (canvas hors écran + `drawImage`) : le rendu réduit n'est jamais présenté
- * aux dimensions réduites, ni confondu avec le résultat final.
+ * AFFICHE l'aperçu local (WYSIWYG) sur l'image RÉELLEMENT AFFICHÉE
+ * (#gallery-editor-image) : les RGBA du rendu sont écrits dans le canvas hors
+ * écran À LEURS DIMENSIONS (result.w×result.h, AUCUN agrandissement : 0 LSB),
+ * encodés en PNG puis posés en Blob URL (l'ancienne URL est révoquée APRÈS le
+ * load de la nouvelle). Les dimensions IMAGE du viewport (`setImageSize`) sont
+ * posées AVANT le swap de src et SEULEMENT si elles changent : entre deux
+ * rendus de même taille le transform (zoom/pan) survit au changement de src.
+ * Aucun lien entre dimensions du rendu et cadrage affiché.
+ * @returns {boolean}
  */
-function galleryEditorBlitLive(result) {
-  var canvas = galleryById('gallery-editor-live');
-  if (!canvas || !result) return false;
+function galleryEditorShowLive(result) {
+  var ed = galleryState.editor;
+  if (!ed || !ed.open || !result) return false;
+  var w = Math.floor(Number(result.w));
+  var h = Math.floor(Number(result.h));
+  if (!(w > 0) || !(h > 0) || !result.rgba) return false;
+  galleryEditorEnsureViewport();
+  // Dimensions du RENDU (espace image) — posées AVANT le swap de src.
+  var display = galleryEditorLiveDisplaySize();
+  var outW = (display && display.w > 0) ? display.w : w;
+  var outH = (display && display.h > 0) ? display.h : h;
+  galleryEditorSetViewportImageSize(outW, outH);
+  // 1) RGBA → canvas hors écran à la résolution du rendu (jamais agrandis).
+  var canvas = galleryEditorScratchCanvas();
   var ctx = null;
-  try { ctx = canvas.getContext && canvas.getContext('2d'); } catch (e) { ctx = null; }
-  if (!ctx) return false;
-  try {
-    var data = ctx.createImageData(result.w, result.h);
-    data.data.set(result.rgba);
-    var display = galleryEditorLiveDisplaySize();
-    var outW = (display && display.w > 0) ? display.w : result.w;
-    var outH = (display && display.h > 0) ? display.h : result.h;
-    if (outW === result.w && outH === result.h) {
-      canvas.width = result.w;
-      canvas.height = result.h;
+  try { ctx = canvas ? (canvas.getContext && canvas.getContext('2d')) : null; } catch (e) { ctx = null; }
+  if (canvas && ctx) {
+    try {
+      canvas.width = w;
+      canvas.height = h;
+      var data = ctx.createImageData(w, h);
+      data.data.set(result.rgba);
       ctx.putImageData(data, 0, 0);
-      return true;
-    }
-    var scratch = galleryEditorScratchCanvas();
-    var sctx = null;
-    try { sctx = scratch ? (scratch.getContext && scratch.getContext('2d')) : null; } catch (e2) { sctx = null; }
-    if (!sctx) {
-      canvas.width = result.w;
-      canvas.height = result.h;
-      ctx.putImageData(data, 0, 0);
-      return true;
-    }
-    scratch.width = result.w;
-    scratch.height = result.h;
-    sctx.putImageData(data, 0, 0);
-    canvas.width = outW;
-    canvas.height = outH;
-    try { ctx.imageSmoothingEnabled = true; } catch (e3) { /* ignore */ }
-    ctx.drawImage(scratch, 0, 0, result.w, result.h, 0, 0, outW, outH);
-    return true;
-  } catch (e) { return false; }
+    } catch (e2) { ctx = null; }
+  }
+  // 2) Blob PNG : encodeur PUR systématique (0 LSB, déterministe, mêmes octets
+  //    navigateur/Node). On n'utilise PAS canvas.toBlob : il recompresse le PNG
+  //    (flux non déterministe) et peut arrondir l'alpha prémultiplié — les
+  //    octets ne seraient plus ceux de la brique.
+  var blob = galleryEditorRgbaPngBlob(result.rgba, w, h);
+  return galleryEditorApplyLiveSrc(blob);
 }
 
 function galleryRenderEditorLiveNote() {
@@ -7004,17 +7545,25 @@ function galleryRenderEditorLiveNote() {
   var note = galleryById('gallery-editor-live-note');
   if (!note) return;
   if (ed.live && ed.live.status === 'error') {
-    note.className = 'gallery-editor-preview-note gallery-editor-preview-note--error';
+    note.className = 'gallery-editor-live-note gallery-editor-live-note--error';
     note.textContent = 'Aperçu local indisponible : ' + (ed.live.error || 'erreur');
   } else if (ed.source && ed.source.status === 'error') {
-    note.className = 'gallery-editor-preview-note gallery-editor-preview-note--error';
+    note.className = 'gallery-editor-live-note gallery-editor-live-note--error';
     note.textContent = 'Aperçu local indisponible : ' + (ed.source.error || 'source illisible');
   } else if (ed.dirty) {
-    note.className = 'gallery-editor-preview-note';
-    note.textContent = 'Aperçu local (non enregistré) — ' + (ed.live && ed.live.w
-      ? (ed.live.w + '×' + ed.live.h) : 'calcul en cours…');
+    note.className = 'gallery-editor-live-note';
+    if (ed.live && ed.live.w) {
+      // P3e : l'aperçu de MOUVEMENT est rendu à résolution RÉDUITE (jamais
+      // présenté comme la résolution finale) — le libellé le dit.
+      note.textContent = (ed.live.final === false)
+        ? 'Aperçu local réduit pendant le mouvement (non enregistré) — '
+          + ed.live.w + '×' + ed.live.h
+        : 'Aperçu local (non enregistré) — ' + ed.live.w + '×' + ed.live.h;
+    } else {
+      note.textContent = 'Aperçu local (non enregistré) — calcul en cours…';
+    }
   } else {
-    note.className = 'gallery-editor-preview-note';
+    note.className = 'gallery-editor-live-note';
     note.textContent = '';
   }
 }
@@ -7149,6 +7698,8 @@ function galleryEditorSave() {
       var saved = galleryEditorLogicalFromDoc(savedRaw) || galleryEditorEmptyDraft();
       ed.edits = saved;
       ed.draft = galleryEditorCloneEdits(saved) || galleryEditorEmptyDraft();
+      ed.active = galleryEditorActiveTypes(ed.draft);
+      ed.openRow = '';
       ed.rev = Number((data && data.rev) || 0) || ed.rev;
       ed.updatedAt = (data && data.updated_at) || ed.updatedAt;
       ed.serverHasEdits = true;
@@ -7570,6 +8121,50 @@ function galleryEncodeMaskPng(gray, w, h) {
   return png;
 }
 
+/**
+ * Encode des pixels RGBA (`w×h`, 4 octets/pixel) en PNG **RGBA** (type couleur
+ * 6, 8 bits, filtre 0, zlib stocké). Pur, déterministe, sans dépendance :
+ * mêmes octets navigateur/Node. Sert à l'aperçu LOCAL de l'éditeur (0 LSB :
+ * aucun agrandissement, aucune recompression).
+ * @returns {Uint8Array|string} les octets PNG (ou '' si dimensions invalides)
+ */
+function galleryEncodeRgbaPng(rgba, w, h) {
+  w = Math.floor(Number(w));
+  h = Math.floor(Number(h));
+  if (!(w > 0) || !(h > 0) || !rgba || rgba.length < w * h * 4) return '';
+  var stride = w * 4;
+  var raw = new Uint8Array((stride + 1) * h);
+  for (var y = 0; y < h; y++) {
+    raw[y * (stride + 1)] = 0; // filtre None
+    raw.set(rgba.subarray(y * stride, y * stride + stride), y * (stride + 1) + 1);
+  }
+  var idat = galleryZlibStored(raw);
+  var ihdr = new Uint8Array(13);
+  var dv = new DataView(ihdr.buffer, ihdr.byteOffset, ihdr.byteLength);
+  dv.setUint32(0, w);
+  dv.setUint32(4, h);
+  ihdr[8] = 8;  // bit depth
+  ihdr[9] = 6;  // color type 6 = RGBA
+  ihdr[10] = 0; // compression
+  ihdr[11] = 0; // filtre
+  ihdr[12] = 0; // entrelacement
+  var chunks = [
+    new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+    galleryPngChunk('IHDR', ihdr),
+    galleryPngChunk('IDAT', idat),
+    galleryPngChunk('IEND', new Uint8Array(0)),
+  ];
+  var total = 0;
+  for (var i = 0; i < chunks.length; i++) total += chunks[i].length;
+  var png = new Uint8Array(total);
+  var off = 0;
+  for (var c = 0; c < chunks.length; c++) {
+    png.set(chunks[c], off);
+    off += chunks[c].length;
+  }
+  return png;
+}
+
 var GALLERY_B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 /** base64 pur (aucun `btoa`/`Buffer` : même résultat partout). */
@@ -7725,6 +8320,8 @@ function galleryEditorAddMask() {
   ed.saveError = '';
   galleryRenderEditorState();
   galleryRenderEditorMasks();
+  // P-UI3a : l'overlay devient FOLLOWER du viewport (il suit l'image au pixel).
+  galleryEditorMaskSyncFollower();
   galleryRenderEditorPreview();
   galleryRenderEditorFooter();
   galleryEditorScheduleLive();
@@ -7754,6 +8351,8 @@ function galleryEditorRemoveMask(id) {
   ed.saveError = '';
   galleryRenderEditorState();
   galleryRenderEditorMasks();
+  // P-UI3a : plus de masque actif → le follower est DÉTACHÉ.
+  galleryEditorMaskSyncFollower();
   galleryRenderEditorPreview();
   galleryRenderEditorFooter();
   galleryEditorScheduleLive();
@@ -7766,6 +8365,8 @@ function galleryEditorSelectMask(id) {
   if (String(ed.activeMaskId) === String(id)) return false;
   ed.activeMaskId = (id === null || id === undefined) ? null : String(id);
   galleryRenderEditorMasks();
+  // P-UI3a : change de masque actif → (dé)attache le follower de l'overlay.
+  galleryEditorMaskSyncFollower();
   galleryRenderEditorPreview();
   return true;
 }
@@ -8014,19 +8615,112 @@ function galleryEditorMaskDirtyHook() {
   galleryRenderEditorFooter();
 }
 
-/** Recopie le masque actif dans le canvas de surimpression (rouge translucide). */
-function galleryEditorMaskOverlay() {
+/**
+ * P-UI3a : boîte du canvas de masque À L'INTÉRIEUR du follower.
+ *
+ * Le follower (#gallery-editor-mask-wrap) a la MÊME BOÎTE DE REPOS que le
+ * content du viewport (img#gallery-editor-image) et reçoit donc EXACTEMENT le
+ * même transform (translate(tx,ty) scale(s), transform-origin 0 0 — contrat de
+ * la brique holaf-viewport.js). Son repère LOCAL est donc l'image en unités
+ * non zoomées : le letterbox (object-fit:contain) s'y trouve à
+ *   r = vp.getImageRect()  → rect ÉCRAN (coords conteneur), DÉJÀ zoomé/panné
+ *   t = vp.getTransform()  → { scale, tx, ty }
+ *   x = (r.x − tx) / s     y = (r.y − ty) / s
+ *   width = r.width / s    height = r.height / s
+ * Ces valeurs sont INVARIANTES sous zoom/pan (elles ne dépendent que de la
+ * géométrie de l'image) : un zoom ne déclenche donc aucun recadrage.
+ * @returns {{x: number, y: number, width: number, height: number}|null}
+ */
+function galleryEditorMaskLayout(vpRef) {
+  var ed = galleryState.editor;
+  var vp = vpRef || (ed && ed.viewport);
+  if (!vp || typeof vp.getImageRect !== 'function'
+      || typeof vp.getTransform !== 'function') return null;
+  var r = null;
+  var t = null;
+  try { r = vp.getImageRect(); t = vp.getTransform(); } catch (e) { return null; }
+  var s = t ? Number(t.scale) : 0;
+  if (!r || !(s > 0)) return null;
+  var x = (Number(r.x) - Number(t.tx)) / s;
+  var y = (Number(r.y) - Number(t.ty)) / s;
+  var w = Number(r.width) / s;
+  var h = Number(r.height) / s;
+  if (!isFinite(x) || !isFinite(y) || !(w > 0) || !(h > 0)) return null;
+  return { x: x, y: y, width: w, height: h };
+}
+
+/**
+ * Repose le canvas du masque au lettbox de l'image (aucune lecture de pixels,
+ * aucun rendu : simple écriture de styles). Appelé à chaque changement de
+ * transform du viewport (zoom, pan, refit) et à chaque surimpression.
+ * @returns {boolean} true si la boîte a été posée
+ */
+function galleryEditorMaskRelayout(vpRef) {
+  var canvas = galleryById('gallery-editor-mask-canvas');
+  if (!canvas) return false;
+  var L = galleryEditorMaskLayout(vpRef);
+  if (!L) return false;
+  canvas.style.left = L.x + 'px';
+  canvas.style.top = L.y + 'px';
+  canvas.style.width = L.width + 'px';
+  canvas.style.height = L.height + 'px';
+  return true;
+}
+
+/**
+ * Attache/détache #gallery-editor-mask-wrap comme FOLLOWER du viewport.
+ * addFollower est idempotent (Set de la brique) et applique immédiatement le
+ * transform courant : le follower est synchro dès l'attachement.
+ * @returns {boolean} true si un masque dessinable est actif (donc attaché)
+ */
+function galleryEditorMaskSyncFollower() {
+  var ed = galleryState.editor;
+  var vp = ed && ed.viewport;
+  var wrap = galleryById('gallery-editor-mask-wrap');
+  var active = !!(ed && ed.open && ed.activeMaskId && ed.masks && ed.masks[ed.activeMaskId]);
+  if (!vp || !wrap) return active;
+  try {
+    if (active) vp.addFollower(wrap);
+    else vp.removeFollower(wrap);
+  } catch (e) { return active; }
+  return active;
+}
+
+/** Détache le follower du masque (fermeture / réinitialisation de l'éditeur). */
+function galleryEditorMaskDetach() {
+  var ed = galleryState.editor;
+  var vp = ed && ed.viewport;
+  var wrap = galleryById('gallery-editor-mask-wrap');
+  if (!wrap) return;
+  if (vp) {
+    try { vp.removeFollower(wrap); } catch (e) { /* ignore */ }
+  }
+  // Le transform inline appartient au viewport : on le rend au repos.
+  if (wrap.style) {
+    wrap.style.transform = '';
+    wrap.style.transition = '';
+    wrap.style.transformOrigin = '';
+  }
+}
+
+/**
+ * Recopie le masque actif dans le canvas de surimpression (rouge translucide)
+ * et le pose AU LETTERBOX de l'image affichée. L'overlay SURMONTE l'aperçu :
+ * l'image reste affichée dessous (plus de surface exclusive).
+ * @returns {boolean} true si la surimpression a été peinte
+ */
+function galleryEditorMaskOverlay(vpRef) {
   var ed = galleryState.editor;
   var canvas = galleryById('gallery-editor-mask-canvas');
-  var bg = galleryById('gallery-editor-mask-bg');
   var wrap = galleryById('gallery-editor-mask-wrap');
   var id = ed.activeMaskId;
   var mask = id ? ed.masks[id] : null;
   var show = !!(ed.open && id && mask);
   if (wrap) wrap.classList.toggle('hidden', !show);
-  if (bg && ed.item) bg.src = galleryDownloadUrl(ed.item);
+  galleryEditorMaskSyncFollower();
   if (!canvas) return false;
   if (!show) { canvas.width = 1; canvas.height = 1; return false; }
+  galleryEditorMaskRelayout(vpRef);
   canvas.width = mask.w;
   canvas.height = mask.h;
   var ctx = null;
@@ -8115,34 +8809,36 @@ function galleryBindMaskCanvas() {
 
 /* ── Panneau « Masques » ─────────────────────────────────────────────────── */
 
-function galleryRenderEditorMasks() {
+/**
+ * BARRE FLOTTANTE des outils du masque ACTIF (P-UI3a) : haut-centre du stage,
+ * au-dessus du viewport. Pinceau / gomme / taille + nom du masque. Elle vit
+ * HORS du rail (qui ne garde que la liste) et HORS du follower (jamais zoomée).
+ * Masquée dès qu'aucun masque n'a de pixels locaux : aucun outil mort.
+ */
+function galleryRenderMaskBar() {
   var ed = galleryState.editor;
-  var host = galleryById('gallery-editor-masks');
-  if (!host) return;
-  while (host.firstChild) host.removeChild(host.firstChild);
-  if (!ed.open) { host.classList.add('hidden'); return; }
-  host.classList.remove('hidden');
-  if (ed.loading || ed.error) return;
+  var bar = galleryById('gallery-editor-mask-bar');
+  if (!bar) return;
+  while (bar.firstChild) bar.removeChild(bar.firstChild);
+  var id = ed && ed.open ? ed.activeMaskId : null;
+  var mask = (id && ed && ed.masks) ? ed.masks[id] : null;
+  var stage = bar.parentNode;
+  if (!id || !mask) {
+    bar.classList.add('hidden');
+    // Le bandeau d'état reprend sa place haute (aucune superposition).
+    if (stage && stage.classList) stage.classList.remove('has-mask-bar');
+    return;
+  }
+  bar.classList.remove('hidden');
+  if (stage && stage.classList) stage.classList.add('has-mask-bar');
 
-  var cap = galleryEditCapability() || {};
-  var maxMasks = Number(cap.max_masks);
-  var controls = galleryEditorMaskControls(ed.draft);
-  var maxReached = isFinite(maxMasks) && maxMasks > 0 && controls.length >= maxMasks;
+  var name = document.createElement('span');
+  name.className = 'gallery-editor-mask-bar-name';
+  name.setAttribute('data-mask-active-name', '1');
+  name.textContent = String(id);
+  name.title = 'Masque en cours de dessin : ' + String(id);
+  bar.appendChild(name);
 
-  var head = document.createElement('p');
-  head.className = 'gallery-editor-masks-head';
-  var title = document.createElement('span');
-  title.className = 'gallery-editor-masks-title';
-  title.textContent = 'Masques' + (controls.length ? ' (' + controls.length
-    + (isFinite(maxMasks) && maxMasks > 0 ? ' / ' + maxMasks : '') + ')' : '');
-  head.appendChild(title);
-  host.appendChild(head);
-
-  var help = galleryEditorMessage(
-    'Les réglages s\'appliquent à l\'intérieur de chaque masque. Le feather adoucit le bord.');
-  host.appendChild(help);
-
-  // Outils : pinceau / gomme / taille.
   var tools = document.createElement('div');
   tools.className = 'gallery-editor-mask-tools';
   var tool = ed.maskTool || { size: GALLERY_EDITOR_MASK_SIZE_DEFAULT, erase: false };
@@ -8196,7 +8892,65 @@ function galleryRenderEditorMasks() {
   tools.appendChild(sizeLabel);
   tools.appendChild(sizeInput);
   tools.appendChild(sizeOut);
-  host.appendChild(tools);
+  bar.appendChild(tools);
+}
+
+function galleryRenderEditorMasks() {
+  var ed = galleryState.editor;
+  // P-UI3a : la barre flottante suit le masque ACTIF (hors du rail).
+  galleryRenderMaskBar();
+  var host = galleryById('gallery-editor-masks');
+  if (!host) return;
+  while (host.firstChild) host.removeChild(host.firstChild);
+  if (!ed.open) { host.classList.add('hidden'); return; }
+  host.classList.remove('hidden');
+  if (ed.loading || ed.error) return;
+
+  var cap = galleryEditCapability() || {};
+  var maxMasks = Number(cap.max_masks);
+  var controls = galleryEditorMaskControls(ed.draft);
+  var maxReached = isFinite(maxMasks) && maxMasks > 0 && controls.length >= maxMasks;
+
+  // P-UI2 : section REPLIÉE PAR DÉFAUT (ed.masksOpen). Le contenu reste RENDU
+  // (mêmes data-mask-pick / feather / remove / add) : rien n'est perdu, il est
+  // simplement masqué tant que l'utilisateur ne déplie pas.
+  var head = document.createElement('button');
+  head.type = 'button';
+  head.className = 'gallery-editor-masks-head';
+  head.setAttribute('data-masks-toggle', '1');
+  head.setAttribute('aria-expanded', ed.masksOpen ? 'true' : 'false');
+  var title = document.createElement('span');
+  title.className = 'gallery-editor-masks-title';
+  title.textContent = 'MASQUES (' + controls.length
+    + (isFinite(maxMasks) && maxMasks > 0 ? ' / ' + maxMasks : '') + ')';
+  head.appendChild(title);
+  var chevron = document.createElement('span');
+  chevron.className = 'gallery-editor-masks-chevron';
+  chevron.setAttribute('aria-hidden', 'true');
+  chevron.textContent = ed.masksOpen ? '▾' : '▸';
+  head.appendChild(chevron);
+  head.title = ed.masksOpen
+    ? 'Replier la section Masques'
+    : 'Déplier la section Masques (dessin au pinceau, feather, retrait)';
+  // Nom accessible = le titre visible (« MASQUES (n / max) ») ; aria-expanded = état.
+  head.addEventListener('click', function () {
+    var st = galleryState.editor;
+    st.masksOpen = !st.masksOpen;
+    galleryRenderEditorMasks();
+  });
+  host.appendChild(head);
+
+  var body = document.createElement('div');
+  body.className = 'gallery-editor-masks-body' + (ed.masksOpen ? '' : ' hidden');
+  host.appendChild(body);
+
+  var help = galleryEditorMessage(
+    'Les réglages s\'appliquent à l\'intérieur de chaque masque. Le feather adoucit le bord.');
+  body.appendChild(help);
+
+  // P-UI3a : les OUTILS (pinceau / gomme / taille) vivent dans la barre
+  // flottante au-dessus de l'image (galleryRenderMaskBar). Le rail ne garde
+  // que la LISTE (Dessiner / feather / ✕ / ＋ Nouveau) : aucun doublon.
 
   // Liste des masques du brouillon.
   for (var i = 0; i < controls.length; i++) {
@@ -8282,7 +9036,7 @@ function galleryRenderEditorMasks() {
       galleryEditorRemoveMask(del.getAttribute('data-mask-remove'));
     });
     row.appendChild(del);
-    host.appendChild(row);
+    body.appendChild(row);
 
     // Ligne d'information pour un masque local (pixels locaux, à envoyer).
     if (local) {
@@ -8291,13 +9045,13 @@ function galleryRenderEditorMasks() {
       meta.setAttribute('data-mask-meta', id);
       meta.textContent = local.w + '×' + local.h + ' px — dessin local'
         + (String(ed.activeMaskId) === id ? ' (actif)' : '');
-      host.appendChild(meta);
+      body.appendChild(meta);
     } else if (ctrl.file) {
       var meta2 = document.createElement('p');
       meta2.className = 'gallery-editor-mask-meta';
       meta2.setAttribute('data-mask-meta', id);
       meta2.textContent = 'fichier ' + String(ctrl.file) + ' — pas encore chargé ici';
-      host.appendChild(meta2);
+      body.appendChild(meta2);
     }
   }
 
@@ -8315,13 +9069,13 @@ function galleryRenderEditorMasks() {
       : 'Créer un masque et le dessiner à la souris');
   add.setAttribute('aria-label', add.title);
   if (!add.disabled) add.addEventListener('click', function () { galleryEditorAddMask(); });
-  host.appendChild(add);
+  body.appendChild(add);
 
   // Message de dépassement (max_masks / max_mask_side / max_mask_bytes).
   if (ed.maskLimitError) {
     var err = galleryEditorMessage(ed.maskLimitError, 'error');
     err.setAttribute('role', 'alert');
-    host.appendChild(err);
+    body.appendChild(err);
   }
 
   galleryBindMaskCanvas();
@@ -8385,28 +9139,345 @@ function galleryEditorSliderRow(def, zone) {
   return row;
 }
 
+/* ── P-UI2 : ligne d'ACCORDÉON + pastilles + picker d'ajout ──────────────── */
+
+/**
+ * Pastilles d'une ligne (pastilles des seules bandes ≠ neutre, cf.
+ * galleryEditorControlChips). Rend `true` s'il y a au moins une pastille.
+ */
+function galleryEditorFillChips(chipsHost, def, ctrl) {
+  while (chipsHost.firstChild) chipsHost.removeChild(chipsHost.firstChild);
+  var chips = galleryEditorControlChips(def, ctrl);
+  var onCount = 0;
+  var unit = def && def.unit ? String(def.unit) : '';
+  for (var i = 0; i < chips.length; i++) {
+    var chip = chips[i];
+    if (!chip.on) continue;
+    onCount += 1;
+    var el = document.createElement('span');
+    el.className = 'gallery-editor-chip gallery-editor-chip--on';
+    el.setAttribute('data-chip-zone', chip.zone || 'value');
+    var text = galleryEditNumber(chip.value) + unit;
+    el.textContent = text;
+    var label = chip.label || galleryEditControlLabel(def.id);
+    var shown = chip.label ? (chip.label + ' : ' + text) : (label + ' : ' + text);
+    el.title = shown;
+    el.setAttribute('aria-label', shown);
+    chipsHost.appendChild(el);
+  }
+  return onCount > 0;
+}
+
+/**
+ * Met à jour l'en-tête d'UNE ligne (pastilles + compteur) SANS re-rendre le
+ * curseur : appelé à chaque mouvement (galleryEditorSetControlValue) pour que
+ * le focus et le défilement du rail survivent au geste.
+ */
+function galleryEditorUpdateControlHeader(type) {
+  var ed = galleryState.editor;
+  var root = galleryById('gallery-editor-controls');
+  if (!root || !ed || typeof type !== 'string' || !type) return false;
+  var def = galleryEditorDef(type);
+  if (!def) return false;
+  var cards = root.querySelectorAll('[data-control-type]');
+  for (var i = 0; i < cards.length; i++) {
+    if (cards[i].getAttribute('data-control-type') !== type) continue;
+    var card = cards[i];
+    var chipsHost = card.querySelector('.gallery-editor-control-chips');
+    if (chipsHost) {
+      galleryEditorFillChips(chipsHost, def, galleryEditorDraftControl(ed.draft, type));
+    }
+    galleryEditorUpdateCount(card, def);
+    return true;
+  }
+  return false;
+}
+
+/** Compteur de bandes modifiées d'une ligne (« 2 / 4 ») + aria expliqué. */
+function galleryEditorUpdateCount(card, def) {
+  var ed = galleryState.editor;
+  var counter = card.querySelector('.gallery-editor-control-count');
+  if (!counter) return;
+  var chips = galleryEditorControlChips(def, galleryEditorDraftControl(ed.draft, def.id));
+  var on = 0;
+  for (var i = 0; i < chips.length; i++) if (chips[i].on) on += 1;
+  var isZones = (def && def.model === 'zones');
+  counter.textContent = !isZones ? '' : (on ? (on + ' / ' + chips.length) : '');
+  counter.title = !isZones ? ''
+    : (on ? (on + ' bande' + (on > 1 ? 's' : '') + ' modifiée' + (on > 1 ? 's' : '')
+      + ' sur ' + chips.length)
+      : 'Aucune bande modifiée (tout est au neutre)');
+}
+
+/**
+ * Déplie UNE SEULE ligne (accordéon) : `ed.openRow`. Les corps des autres
+ * lignes sont masQUÉS par classe `hidden` sans quitter le DOM (les curseurs
+ * restent vivants pour les tests et pour un futur retour d'état).
+ */
+function galleryEditorSetOpenRow(type) {
+  var ed = galleryState.editor;
+  if (!ed) return false;
+  var next = (ed.openRow === type) ? '' : type;
+  ed.openRow = next;
+  var root = galleryById('gallery-editor-controls');
+  if (!root) return true;
+  var cards = root.querySelectorAll('[data-control-type]');
+  for (var i = 0; i < cards.length; i++) {
+    var open = cards[i].getAttribute('data-control-type') === next;
+    cards[i].classList.toggle('is-open', open);
+    var toggle = cards[i].querySelector('[data-control-toggle]');
+    if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    var body = cards[i].querySelector('.gallery-editor-control-body');
+    if (body) body.classList.toggle('hidden', !open);
+  }
+  return true;
+}
+
+/** Ouvre / ferme le PICKER d'ajout (bouton « Ajouter » + Échap). */
+function galleryEditorSetPickerOpen(open) {
+  var ed = galleryState.editor;
+  if (!ed) return false;
+  if (!ed.picker || typeof ed.picker !== 'object') ed.picker = { open: false, family: '' };
+  ed.picker.open = !!open;
+  if (ed.picker.open) {
+    var families = galleryEditorFamilies();
+    var known = false;
+    for (var i = 0; i < families.length; i++) {
+      if (families[i].key === ed.picker.family) { known = true; break; }
+    }
+    if (!known) ed.picker.family = families.length ? families[0].key : '';
+  }
+  var root = galleryById('gallery-editor-controls');
+  var btn = root ? root.querySelector('[data-editor-action="add-control"]') : null;
+  if (btn) btn.setAttribute('aria-expanded', ed.picker.open ? 'true' : 'false');
+  galleryRenderEditorPicker();
+  return true;
+}
+
+/**
+ * PICKER d'ajout de réglage (2 colonnes) : familles à gauche (catégories de
+ * `CONTROLS_EXPORT.controls`), items de la famille active à droite. Un clic
+ * sur un item AJOUTE la ligne (galleryEditorAddControl) ; un item déjà présent
+ * est DÉSACTIVÉ et EXPLIQUÉ (jamais un bouton muet).
+ */
+function galleryRenderEditorPicker() {
+  var ed = galleryState.editor;
+  var root = galleryById('gallery-editor-controls');
+  if (!root || !ed) return;
+  var host = root.querySelector('.gallery-editor-picker-host');
+  if (!host) return;
+  while (host.firstChild) host.removeChild(host.firstChild);
+  var picker = (ed.picker && typeof ed.picker === 'object') ? ed.picker : { open: false, family: '' };
+  if (!picker.open) { host.classList.add('hidden'); return; }
+  host.classList.remove('hidden');
+  var families = galleryEditorFamilies();
+  if (!families.length) {
+    host.appendChild(galleryEditorMessage(
+      "Aucun réglage disponible : la brique image-editor n'expose pas de contrôle.", 'error'));
+    return;
+  }
+  var current = null;
+  for (var i = 0; i < families.length; i++) {
+    if (families[i].key === picker.family) { current = families[i]; break; }
+  }
+  if (!current) current = families[0];
+  picker.family = current.key;
+
+  var grid = document.createElement('div');
+  grid.className = 'gallery-editor-picker';
+  grid.setAttribute('data-editor-picker', '1');
+
+  var famCol = document.createElement('div');
+  famCol.className = 'gallery-editor-picker-families';
+  famCol.setAttribute('role', 'tablist');
+  famCol.setAttribute('aria-label', 'Familles de réglages');
+  var itemCol = document.createElement('div');
+  itemCol.className = 'gallery-editor-picker-items';
+  itemCol.setAttribute('role', 'group');
+  itemCol.setAttribute('aria-label', 'Réglages de la famille ' + current.label);
+
+  for (var f = 0; f < families.length; f++) {
+    var fam = families[f];
+    var fbtn = document.createElement('button');
+    fbtn.type = 'button';
+    fbtn.className = 'gallery-editor-picker-family' + (fam.key === current.key ? ' is-active' : '');
+    fbtn.setAttribute('data-picker-family', fam.key);
+    fbtn.setAttribute('role', 'tab');
+    fbtn.setAttribute('aria-selected', fam.key === current.key ? 'true' : 'false');
+    fbtn.textContent = fam.label + ' (' + fam.defs.length + ')';
+    fbtn.title = 'Afficher les réglages de la famille ' + fam.label;
+    fbtn.setAttribute('aria-label', fbtn.title);
+    if (fam.key !== current.key) {
+      fbtn.addEventListener('click', function () {
+        var st = galleryState.editor;
+        if (!st || !st.picker) return;
+        st.picker.family = fam.key;
+        galleryRenderEditorPicker();
+      });
+    }
+    famCol.appendChild(fbtn);
+  }
+
+  var active = Array.isArray(ed.active) ? ed.active : [];
+  if (!current.defs.length) {
+    var empty = document.createElement('p');
+    empty.className = 'gallery-editor-picker-note';
+    empty.textContent = 'Aucun réglage dans cette famille.';
+    itemCol.appendChild(empty);
+  }
+  for (var d = 0; d < current.defs.length; d++) {
+    var def = current.defs[d];
+    var label = galleryEditControlLabel(def.id);
+    var added = active.indexOf(def.id) !== -1;
+    var ibtn = document.createElement('button');
+    ibtn.type = 'button';
+    ibtn.className = 'gallery-editor-picker-item';
+    ibtn.setAttribute('data-picker-item', def.id);
+    ibtn.textContent = label + (added ? ' ✓' : ' ＋');
+    ibtn.disabled = added;
+    ibtn.title = added
+      ? (label + ' — déjà ajouté dans le rail')
+      : ('Ajouter le réglage ' + label);
+    ibtn.setAttribute('aria-label', ibtn.title);
+    if (!added) {
+      ibtn.addEventListener('click', function () {
+        var id = this.getAttribute('data-picker-item') || '';
+        galleryEditorAddControl(id);
+      });
+    }
+    itemCol.appendChild(ibtn);
+  }
+
+  grid.appendChild(famCol);
+  grid.appendChild(itemCol);
+  host.appendChild(grid);
+  var note = document.createElement('p');
+  note.className = 'gallery-editor-picker-note';
+  note.textContent = 'Un clic ajoute la ligne au rail : elle n\'entre dans le brouillon '
+    + 'qu\'au premier mouvement de son curseur (et n\'est enregistrée qu\'avec « Enregistrer »).';
+  host.appendChild(note);
+}
+
+/** Bouton « ＋ Ajouter un réglage » : jamais muet (désactivé = expliqué). */
+function galleryEditorAddControlButton() {
+  var ed = galleryState.editor;
+  var defs = galleryEditorSliderDefs();
+  var active = Array.isArray(ed.active) ? ed.active : [];
+  var allShown = defs.length > 0 && active.length >= defs.length;
+  var btn = galleryEditorButton('add-control', '＋ Ajouter un réglage',
+    allShown ? 'Tous les réglages sont déjà affichés'
+      : 'Choisir un réglage à ajouter au rail (familles → items)',
+    allShown, function () {
+      galleryEditorSetPickerOpen(!(galleryState.editor.picker && galleryState.editor.picker.open));
+    });
+  btn.classList.add('gallery-editor-add-control');
+  var open = !!(ed.picker && ed.picker.open);
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  return btn;
+}
+
+/**
+ * Bouton ↑ / ↓ d'une ligne : désactivé = toujOURS expliqué (jamais muet).
+ * Fabriqué par une fonction dédiée pour que `delta` soit capturé PAR BOUTON
+ * (une boucle `var` partagerait la même variable entre ↑ et ↓).
+ */
+function galleryEditorMoveButton(def, act) {
+  var mb = document.createElement('button');
+  mb.type = 'button';
+  mb.setAttribute('data-control-move', act.dir);
+  mb.setAttribute('data-control-move-type', def.id);
+  mb.textContent = act.glyph;
+  mb.disabled = !!act.off;
+  mb.title = act.off ? act.offTitle : act.title;
+  mb.setAttribute('aria-label', mb.title);
+  if (!act.off) {
+    mb.addEventListener('click', function () {
+      galleryEditorMoveControl(def.id, act.delta);
+    });
+  }
+  return mb;
+}
+
 function galleryEditorSliderCard(def) {
+  var ed = galleryState.editor;
+  var active = Array.isArray(ed.active) ? ed.active : [];
+  var idx = active.indexOf(def.id);
+  var isOpen = ed.openRow === def.id;
+  var label = galleryEditControlLabel(def.id);
+
   var card = document.createElement('section');
-  card.className = 'gallery-editor-control';
+  card.className = 'gallery-editor-control' + (isOpen ? ' is-open' : '');
   card.setAttribute('data-control-type', def.id);
-  var head = document.createElement('p');
-  head.className = 'gallery-editor-control-head';
+
+  var header = document.createElement('div');
+  header.className = 'gallery-editor-control-header';
+
+  // En-tête = BOUTON d'accordéon : nom FR + pastilles des bandes ≠ neutre.
+  var toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'gallery-editor-control-head';
+  toggle.setAttribute('data-control-toggle', def.id);
+  toggle.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+  toggle.setAttribute('aria-controls', 'gallery-editor-body-' + def.id);
+  toggle.title = (isOpen ? 'Replier « ' : 'Déplier « ') + label + ' »';
+  // Pas d'aria-label : le nom accessible du bouton reste son contenu (nom FR +
+  // pastilles + compteur) et `aria-expanded` porte l'état.
   var name = document.createElement('span');
   name.className = 'gallery-editor-control-name';
-  name.textContent = galleryEditControlLabel(def.id);
-  head.appendChild(name);
-  var idTag = document.createElement('span');
-  idTag.className = 'gallery-editor-control-id';
-  idTag.textContent = def.id;
-  head.appendChild(idTag);
-  card.appendChild(head);
+  name.textContent = label;
+  toggle.appendChild(name);
+  var chipsHost = document.createElement('span');
+  chipsHost.className = 'gallery-editor-control-chips';
+  toggle.appendChild(chipsHost);
+  galleryEditorFillChips(chipsHost, def, galleryEditorDraftControl(ed.draft, def.id));
+  var counter = document.createElement('span');
+  counter.className = 'gallery-editor-control-count';
+  toggle.appendChild(counter);
+  toggle.addEventListener('click', function () { galleryEditorSetOpenRow(def.id); });
+  header.appendChild(toggle);
+
+  // Actions compactes ↑ ↓ ✕ : désactivées = toujOURS expliquées.
+  var actions = document.createElement('div');
+  actions.className = 'gallery-editor-control-actions';
+  var first = (idx <= 0);
+  var last = (idx === -1 || idx >= active.length - 1);
+  var moveActions = [
+    { dir: 'up', delta: -1, glyph: '↑', off: first,
+      offTitle: 'Déjà le premier réglage du rail',
+      title: 'Monter « ' + label + ' » (appliqué plus tôt dans le rendu)' },
+    { dir: 'down', delta: 1, glyph: '↓', off: last,
+      offTitle: 'Déjà le dernier réglage du rail',
+      title: 'Descendre « ' + label + ' » (appliqué plus tard dans le rendu)' },
+  ];
+  for (var m = 0; m < moveActions.length; m++) {
+    actions.appendChild(galleryEditorMoveButton(def, moveActions[m]));
+  }
+  var rm = document.createElement('button');
+  rm.type = 'button';
+  rm.setAttribute('data-control-remove', def.id);
+  rm.textContent = '✕';
+  rm.title = 'Retirer « ' + label + ' » du rail (son réglage est retiré du brouillon)';
+  rm.setAttribute('aria-label', rm.title);
+  rm.addEventListener('click', function () { galleryEditorRemoveControl(def.id); });
+  actions.appendChild(rm);
+  header.appendChild(actions);
+  card.appendChild(header);
+  galleryEditorUpdateCount(card, def);
+
+  // Corps : MÊMES curseurs (data-edit-type / data-edit-zone, bornes issues de
+  // CONTROLS_EXPORT × displayScale) ; replié par simple classe `hidden` → les
+  // <input> restent dans le DOM.
+  var body = document.createElement('div');
+  body.className = 'gallery-editor-control-body' + (isOpen ? '' : ' hidden');
+  body.id = 'gallery-editor-body-' + def.id;
   var exp = galleryEditorExport() || {};
   if (def.model === 'zones') {
     var zoneKeys = Array.isArray(exp.zoneKeys) ? exp.zoneKeys : [];
-    for (var i = 0; i < zoneKeys.length; i++) card.appendChild(galleryEditorSliderRow(def, zoneKeys[i]));
+    for (var i = 0; i < zoneKeys.length; i++) body.appendChild(galleryEditorSliderRow(def, zoneKeys[i]));
   } else {
-    card.appendChild(galleryEditorSliderRow(def, ''));
+    body.appendChild(galleryEditorSliderRow(def, ''));
   }
+  card.appendChild(body);
   return card;
 }
 
@@ -8482,8 +9553,9 @@ function galleryRenderEditor() {
   if (fnEl) fnEl.textContent = item.filename ? String(item.filename) : ('média ' + item.id);
   var modeEl = galleryById('gallery-editor-mode');
   if (modeEl) {
-    modeEl.textContent = "Édition : déplacez les curseurs — l'aperçu local est immédiat, "
-      + "rien n'est enregistré avant « Enregistrer ». L'original n'est jamais écrasé.";
+    modeEl.textContent = "Édition : ouvrez un réglage puis déplacez ses curseurs — "
+      + "l'aperçu local est immédiat, rien n'est enregistré avant « Enregistrer ». "
+      + "L'original n'est jamais écrasé.";
   }
   galleryRenderEditorState();
   galleryRenderEditorControls();
@@ -8526,82 +9598,131 @@ function galleryRenderEditorControls() {
     return;
   }
   if (!ed.draft) ed.draft = galleryEditorEmptyDraft();
-  // CURSEURS générés depuis CONTROLS_EXPORT : types tonaux (4 bandes chacun) +
-  // types spatiaux (une valeur). Aucune borne n'est recopiée ici.
   var defs = galleryEditorSliderDefs();
   if (!defs.length) {
     host.appendChild(galleryEditorMessage(
       "Contrôles indisponibles : la brique image-editor n'expose pas CONTROLS_EXPORT.", 'error'));
     return;
   }
-  for (var i = 0; i < defs.length; i++) host.appendChild(galleryEditorSliderCard(defs[i]));
+  if (!Array.isArray(ed.active)) ed.active = galleryEditorActiveTypes(ed.draft);
+  if (!ed.picker || typeof ed.picker !== 'object') ed.picker = { open: false, family: '' };
+
+  // P-UI2 : le rail n'affiche QUE les types de `ed.active` (accordéon), dans
+  // leur ordre — aucune borne recopiée : les curseurs viennent toujours de
+  // CONTROLS_EXPORT (via galleryEditorSliderRow).
+  if (!ed.active.length) {
+    host.appendChild(galleryEditorMessage(
+      "Aucun réglage affiché : « ＋ Ajouter un réglage » pour commencer. "
+      + 'Les curseurs apparaissent ici, un seul déplié à la fois.'));
+  }
+  for (var i = 0; i < ed.active.length; i++) {
+    var def = galleryEditorDef(ed.active[i]);
+    if (def) host.appendChild(galleryEditorSliderCard(def));
+  }
+  host.appendChild(galleryEditorAddControlButton());
+  var pickerHost = document.createElement('div');
+  pickerHost.className = 'gallery-editor-picker-host';
+  host.appendChild(pickerHost);
+  galleryRenderEditorPicker();
   galleryRenderEditorMasks();
 }
 
+/**
+ * Bandeau NON BLOQUANT de l'éditeur : messages d'état serveur + « Réessayer ».
+ * Ne masque jamais l'image affichée (contrairement aux surfaces exclusives
+ * d'avant P-UI1).
+ */
+function galleryEditorBannerSet(parts) {
+  var banner = galleryById('gallery-editor-banner');
+  if (!banner) return;
+  while (banner.firstChild) banner.removeChild(banner.firstChild);
+  if (!parts || !parts.length) { banner.classList.add('hidden'); return; }
+  banner.classList.remove('hidden');
+  for (var i = 0; i < parts.length; i++) banner.appendChild(parts[i]);
+}
+
+/**
+ * P-UI1 : l'aperçu ne pilote plus 3 surfaces — UNE SEULE source (`img.src`),
+ * le bandeau de messages, la note (galleryRenderEditorLiveNote) et la
+ * visibilité de l'overlay de masque. WYSIWYG : l'image AFFICHÉE porte l'aperçu
+ * local quand le brouillon est modifié, sinon l'aperçu serveur (/preview) ou
+ * l'original (/download).
+ * P-UI3a : en mode masque, l'overlay est un FOLLOWER du viewport posé au
+ * letterbox de l'image — il la SURMONTE, l'aperçu reste AFFICHÉ DESSOUS (plus
+ * de surface exclusive qui masquait la vue).
+ */
 function galleryRenderEditorPreview() {
   var ed = galleryState.editor;
-  var host = galleryById('gallery-editor-preview');
-  var wrap = galleryById('gallery-editor-live-wrap');
-  var maskWrap = galleryById('gallery-editor-mask-wrap');
+  var img = galleryEditorImageEl();
   var p = ed.preview;
   var item = ed.item;
-  // MODE MASQUE : un masque est actif (et ses pixels locaux existent) → la
-  // surface de dessin (image + canvas) remplace l'aperçu.
+  // MODE MASQUE : un masque est actif (et ses pixels locaux existent) →
+  // l'overlay est SUPERPOSÉ à l'image affichée (jamais à la place).
   var showMask = !!(ed.open && ed.activeMaskId && ed.masks[ed.activeMaskId]);
+  var maskWrap = galleryById('gallery-editor-mask-wrap');
   if (maskWrap) maskWrap.classList.toggle('hidden', !showMask);
-  // Aperçu LOCAL (brouillon modifié + rendu client prêt) : il REMPLACE l'aperçu
-  // serveur le temps du réglage — aucun appel réseau par mouvement.
-  var showLive = !showMask && !!(ed.open && ed.dirty && ed.source && ed.source.status === 'ready'
-    && ed.live && ed.live.status === 'ready');
-  if (wrap) wrap.classList.toggle('hidden', !showLive);
-  if (host) host.classList.toggle('hidden', showLive || showMask);
-  if (showMask) {
-    galleryEditorMaskOverlay();
+  // Attaché (addFollower) quand un masque est dessinable, détaché sinon.
+  if (showMask) galleryEditorMaskOverlay();
+  else galleryEditorMaskSyncFollower();
+  if (!img) return;
+  // Aperçu LOCAL (brouillon modifié + rendu client prêt) : l'UNIQUE image
+  // affichée porte le blob du rendu local (posé par galleryEditorShowLive).
+  var showLive = !!(ed.open && ed.dirty && ed.source && ed.source.status === 'ready'
+    && ed.live && ed.live.status === 'ready' && ed.liveUrl);
+  if (showLive) {
+    if (img.getAttribute('src') !== ed.liveUrl) img.src = ed.liveUrl;
+    galleryEditorBannerSet(null);
     return;
   }
-  if (!host) return;
-  while (host.firstChild) host.removeChild(host.firstChild);
-  if (showLive) return;
-  if (ed.loading) { host.appendChild(galleryEditorMessage("Chargement de l'aperçu…")); return; }
-  if (ed.error) { host.appendChild(galleryEditorMessage(ed.error, 'error')); return; }
+  if (ed.loading) {
+    galleryEditorBannerSet([galleryEditorMessage("Chargement de l'aperçu…")]);
+    return;
+  }
+  if (ed.error) {
+    galleryEditorBannerSet([galleryEditorMessage(ed.error, 'error')]);
+    return;
+  }
   if (p.status === 'ready' || p.status === 'original') {
-    var img = document.createElement('img');
-    img.className = 'gallery-editor-img';
-    img.alt = (item && item.filename) ? String(item.filename) : 'Aperçu';
-    img.draggable = false;
-    img.src = (p.status === 'original') ? galleryDownloadUrl(item) : p.url;
-    host.appendChild(img);
+    var url = (p.status === 'original') ? galleryDownloadUrl(item) : p.url;
+    if (url) {
+      img.alt = (item && item.filename) ? String(item.filename) : 'Aperçu';
+      galleryEditorSetImageSrc(url);
+    }
     if (p.status === 'ready') {
-      var note = document.createElement('p');
-      note.className = 'gallery-editor-preview-note';
-      note.textContent = "Aperçu de l'édition (rendu serveur)";
-      host.appendChild(note);
+      galleryEditorBannerSet([
+        galleryEditorMessage("Aperçu de l'édition (rendu serveur)", 'info'),
+      ]);
+    } else {
+      galleryEditorBannerSet(null);
     }
     return;
   }
   if (p.status === 'pending') {
-    host.appendChild(galleryEditorMessage(
+    galleryEditorBannerSet([galleryEditorMessage(
       "Rendu de l'édition en cours… (tentative " + p.retries + ' sur '
-      + GALLERY_PREVIEW_MAX_RETRY + ')', 'pending'));
+      + GALLERY_PREVIEW_MAX_RETRY + ')', 'pending')]);
     return;
   }
   if (p.status === 'loading') {
-    host.appendChild(galleryEditorMessage("Rendu de l'édition en cours…", 'pending'));
+    galleryEditorBannerSet([galleryEditorMessage("Rendu de l'édition en cours…", 'pending')]);
     return;
   }
   if (p.status === 'timeout') {
-    host.appendChild(galleryEditorMessage(
-      'Le rendu prend plus de temps que prévu (' + GALLERY_PREVIEW_MAX_RETRY
-      + ' tentatives).', 'error'));
-    host.appendChild(galleryEditorRetryButton());
+    galleryEditorBannerSet([
+      galleryEditorMessage('Le rendu prend plus de temps que prévu ('
+        + GALLERY_PREVIEW_MAX_RETRY + ' tentatives).', 'error'),
+      galleryEditorRetryButton(),
+    ]);
     return;
   }
   if (p.status === 'error') {
-    host.appendChild(galleryEditorMessage(p.error || "Le rendu de l'édition a échoué.", 'error'));
-    host.appendChild(galleryEditorRetryButton());
+    galleryEditorBannerSet([
+      galleryEditorMessage(p.error || "Le rendu de l'édition a échoué.", 'error'),
+      galleryEditorRetryButton(),
+    ]);
     return;
   }
-  host.appendChild(galleryEditorMessage('Aucun aperçu.'));
+  galleryEditorBannerSet([galleryEditorMessage('Aucun aperçu.')]);
 }
 
 /* ── Visionneuse : média IMAGE édité (statut /preview lu réellement) ─────── */
@@ -8786,12 +9907,18 @@ window.AppGallery = {
   editorLiveMasks: galleryEditorLiveMasks,
   editorDownscaleRgba: galleryEditorDownscaleRgba,
   editorApplyLiveResult: galleryEditorApplyLiveResult,
-  editorBlitLive: galleryEditorBlitLive,
+  editorShowLive: galleryEditorShowLive,
   editorSetControlValue: galleryEditorSetControlValue,
   editorDraftValue: galleryEditorDraftValue,
   editorCloneEdits: galleryEditorCloneEdits,
   editorEmptyDraft: galleryEditorEmptyDraft,
   editorSliderDefs: galleryEditorSliderDefs,
+  // P-UI2 : rail en accordéon (lignes affichées ≠ brouillon) + pastilles.
+  editorAddControl: galleryEditorAddControl,
+  editorRemoveControl: galleryEditorRemoveControl,
+  editorMoveControl: galleryEditorMoveControl,
+  editorActiveTypes: galleryEditorActiveTypes,
+  editorControlChips: galleryEditorControlChips,
   editorSaveMessage: galleryEditorSaveMessage,
   editorErrorMessage: galleryEditorErrorMessage,
   applyItemEditState: galleryApplyItemEditState,
@@ -8808,6 +9935,13 @@ window.AppGallery = {
   editorMasksPayload: galleryEditorMasksPayload,
   editorMaskPaintAt: galleryEditorMaskPaintAt,
   editorMaskPaintStroke: galleryEditorMaskPaintStroke,
+  // P-UI3a : overlay follower du viewport (letterbox, canDrag) + barre flottante.
+  editorMaskLayout: galleryEditorMaskLayout,
+  editorMaskRelayout: galleryEditorMaskRelayout,
+  editorMaskOverlay: galleryEditorMaskOverlay,
+  editorMaskSyncFollower: galleryEditorMaskSyncFollower,
+  editorRenderMaskBar: galleryRenderMaskBar,
+  editorCanDrag: galleryEditorCanDrag,
   // P3c : PNG d'un masque SERVEUR relu par le canvas (route dédiée).
   editorMaskUrl: galleryEditorMaskUrl,
   editorDecodeMaskPng: galleryEditorDecodeMaskPng,
@@ -8815,6 +9949,7 @@ window.AppGallery = {
   maskPaintDot: galleryMaskPaintDot,
   maskPaintLine: galleryMaskPaintLine,
   encodeMaskPng: galleryEncodeMaskPng,
+  encodeRgbaPng: galleryEncodeRgbaPng,
   pngDataUrl: galleryPngDataUrl,
   bytesToBase64: galleryBytesToBase64,
   // EXPORT (format de fichier + qualité) : helpers purs + état/persistance.

@@ -1295,23 +1295,34 @@
           </header>
           <div class="gallery-editor-body">
             <div class="gallery-editor-stage">
-              <div id="gallery-editor-preview" class="gallery-editor-preview"></div>
-              <!-- Aperçu LOCAL en direct (rendu de la brique côté client, aucun
-                   appel serveur par mouvement) : affiché tant que le brouillon
-                   n'est pas enregistré. -->
-              <div id="gallery-editor-live-wrap" class="gallery-editor-live-wrap hidden">
-                <canvas id="gallery-editor-live" class="gallery-editor-live" width="1" height="1"></canvas>
-                <p id="gallery-editor-live-note" class="gallery-editor-preview-note"></p>
-              </div>
-              <!-- Surface de DESSIN du masque (P3c) : l'image d'origine en fond,
-                   le canvas semi-transparent par-dessus (pinceau/gomme). -->
-              <div id="gallery-editor-mask-wrap" class="gallery-editor-mask-wrap hidden">
-                <div class="gallery-editor-mask-surface">
-                  <img id="gallery-editor-mask-bg" class="gallery-editor-mask-bg" alt="" draggable="false">
+              <!-- VUE de l'image (zoom/pan HolafViewport) : UNE SEULE image
+                   affichée, l'aperçu d'édition lui est appliqué (WYSIWYG).
+                   Le contenu (img) remplit le conteneur en object-fit:contain,
+                   la brique n'applique que le transform (zoom/pan/fit). -->
+              <div id="gallery-editor-viewport" class="gallery-editor-viewport">
+                <img id="gallery-editor-image" class="gallery-editor-image" alt="" draggable="false">
+                <!-- Overlay de MASQUE (P-UI3a) : FOLLOWER du viewport (même boîte
+                     de repos et même transform que l'image affichée). Le canvas
+                     est posé au letterbox À L'INTÉRIEUR : transparent partout
+                     ailleurs, il SURMONTE l'aperçu sans le masquer. -->
+                <div id="gallery-editor-mask-wrap" class="gallery-editor-mask-wrap hidden">
                   <canvas id="gallery-editor-mask-canvas" class="gallery-editor-mask-canvas" width="1" height="1"></canvas>
                 </div>
-                <p id="gallery-editor-mask-note" class="gallery-editor-preview-note"></p>
               </div>
+              <!-- BANDEAU non bloquant : états serveur (chargement / rendu en
+                   cours / erreur) + bouton « Réessayer ». Ne masque JAMAIS
+                   l'image affichée. -->
+              <div id="gallery-editor-banner" class="gallery-editor-banner hidden"
+                   role="status" aria-live="polite"></div>
+              <!-- Note bas-gauche : état de l'aperçu LOCAL (non enregistré). -->
+              <p id="gallery-editor-live-note" class="gallery-editor-live-note"></p>
+              <!-- BARRE FLOTTANTE des outils de masque (P-UI3a) : pinceau /
+                   gomme / taille du masque ACTIF. Hors du rail (qui ne garde
+                   que la liste des masques) et hors du follower (jamais
+                   zoomée). -->
+              <div id="gallery-editor-mask-bar" class="gallery-editor-mask-bar hidden"></div>
+              <!-- Note bas-gauche du masque (hors follower : jamais zoomée). -->
+              <p id="gallery-editor-mask-note" class="gallery-editor-preview-note gallery-editor-mask-note"></p>
             </div>
             <aside id="gallery-editor-side" class="gallery-editor-side">
               <p id="gallery-editor-mode" class="gallery-editor-mode"></p>

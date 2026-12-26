@@ -121,10 +121,17 @@ const ADDED_IDS = [
   "gallery-goto-newest", "gallery-goto-oldest",
   // P3 : éditeur d'image (panneau PLEINE LARGEUR en surimpression de l'onglet).
   "gallery-editor", "gallery-editor-close", "gallery-editor-title",
-  "gallery-editor-filename", "gallery-editor-state", "gallery-editor-preview",
-  "gallery-editor-live-wrap", "gallery-editor-live", "gallery-editor-live-note",
-  "gallery-editor-mask-wrap", "gallery-editor-mask-bg", "gallery-editor-mask-canvas",
-  "gallery-editor-mask-note",
+  "gallery-editor-filename", "gallery-editor-state",
+  // P-UI1 : viewport (zoom/pan) + UNE image affichée + bandeau non bloquant +
+  // note d'aperçu local. Les surfaces exclusives (#gallery-editor-preview,
+  // #gallery-editor-live-wrap, #gallery-editor-live) ont disparu.
+  "gallery-editor-viewport", "gallery-editor-image", "gallery-editor-banner",
+  "gallery-editor-live-note",
+  // P-UI3a : overlay de masque FOLLOWER du viewport dans la boîte de l'image
+  // (plus de fond #gallery-editor-mask-bg : l'overlay SURMONTE l'aperçu),
+  // barre flottante des outils dans le stage, note du masque hors follower.
+  "gallery-editor-mask-wrap", "gallery-editor-mask-canvas",
+  "gallery-editor-mask-bar", "gallery-editor-mask-note",
   "gallery-editor-side", "gallery-editor-mode", "gallery-editor-controls",
   "gallery-editor-masks", "gallery-editor-footer",
 ];
@@ -231,6 +238,66 @@ console.log("4. #gallery-grid sans padding, resize délégué à la brique");
     "aucun listener de resize écrit par l'hôte (ResizeObserver de la brique)");
   ok(APP_GALLERY.indexOf('addEventListener("resize"') === -1,
     "aucun listener de resize écrit par l'hôte (guillemets doubles)");
+}
+
+/* ══ 5. Rail de l'éditeur : 300 px + accordéon (P-UI2) ═════════════════════ */
+console.log("5. Rail de l'éditeur : 300 px, accordéon et picker en CSS");
+{
+  const css = APP_CSS.replace(/\/\*[\s\S]*?\*\//g, "");
+  const side = (css.match(/\.gallery-editor-side\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(side.length > 0, "règle CSS .gallery-editor-side trouvée");
+  ok(/\bwidth\s*:\s*300px\s*;/.test(side),
+    "le rail de l'éditeur est large de 300 px (aligné sur le pack)");
+  ok(!/min-width\s*:\s*320px/.test(side),
+    "plus de min-width:320px : le rail peut se resserrer dans la colonne");
+  ok(/\.gallery-editor-control-body\.hidden\s*\{[^{}]*display\s*:\s*none/.test(css),
+    "corps de ligne replié = display:none (les <input> restent dans le DOM)");
+  ok(/\.gallery-editor-picker\s*\{[^{}]*grid-template-columns\s*:\s*1fr 1fr/.test(css),
+    "picker d'ajout en 2 colonnes (familles → items)");
+}
+
+/* ══ 6. Overlay de masque FOLLOWER + barre flottante (P-UI3a) ═════════════ */
+console.log("6. Masque : follower dans la boîte de l'img, barre flottante hors rail");
+{
+  // Le follower doit avoir la MÊME BOÎTE DE REPOS que l'image affichée :
+  // il vit donc DANS #gallery-editor-viewport, juste après l'<img>.
+  const iVp = TAB_HTML.indexOf('id="gallery-editor-viewport"');
+  const iImg = TAB_HTML.indexOf('id="gallery-editor-image"');
+  const iWrap = TAB_HTML.indexOf('id="gallery-editor-mask-wrap"');
+  const iSide = TAB_HTML.indexOf('id="gallery-editor-side"');
+  ok(iVp !== -1 && iImg !== -1 && iWrap !== -1, "viewport, image et overlay présents");
+  ok(iImg < iWrap, "l'overlay vient APRÈS l'image affichée (il la surmonte)");
+  ok(iWrap < iSide, "l'overlay est DANS la boîte du viewport (avant le rail)");
+  ok(iWrap < TAB_HTML.indexOf('id="gallery-editor-banner"'),
+    "l'overlay est À L'INTÉRIEUR du viewport (avant le bandeau, enfant du stage)");
+  // La barre flottante est dans le STAGE, jamais dans le rail.
+  const iStage = TAB_HTML.indexOf('class="gallery-editor-stage"');
+  const iBar = TAB_HTML.indexOf('id="gallery-editor-mask-bar"');
+  ok(iBar !== -1, "barre flottante des outils de masque déclarée dans index.html");
+  ok(iStage !== -1 && iBar > iStage && iBar < iSide,
+    "la barre flottante vit dans .gallery-editor-stage (au-dessus du viewport)");
+  // Aucun id ne vit dans le rail ET dans le stage à la fois.
+  const railHtml = TAB_HTML.slice(iSide, TAB_HTML.indexOf('id="gallery-editor-footer"'));
+  ok(railHtml.indexOf('gallery-editor-mask-bar') === -1,
+    "la barre flottante n'est pas dans le rail");
+  ok(TAB_HTML.indexOf('id="gallery-editor-mask-bg"') === -1,
+    "plus de fond d'origine (#gallery-editor-mask-bg) : l'aperçu reste dessous");
+  // CSS : follower transparent, seul le canvas reçoit les évènements.
+  const css = APP_CSS.replace(/\/\*[\s\S]*?\*\//g, "");
+  const wrap = (css.match(/\.gallery-editor-mask-wrap\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(/pointer-events\s*:\s*none/.test(wrap), "le follower est transparent aux évènements");
+  ok(/position\s*:\s*absolute/.test(wrap) && /inset\s*:\s*0/.test(wrap),
+    "le follower est absolu sur la boîte de l'image (inset:0)");
+  const canvas = (css.match(/\.gallery-editor-mask-canvas\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(/pointer-events\s*:\s*auto/.test(canvas), "le canvas du masque reçoit les évènements");
+  ok(/position\s*:\s*absolute/.test(canvas) && /touch-action\s*:\s*none/.test(canvas),
+    "canvas de masque : absolu et touch-action:none (letterbox posé par le JS)");
+  const bar = (css.match(/\.gallery-editor-mask-bar\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(/top\s*:\s*8px/.test(bar) && /left\s*:\s*50%/.test(bar)
+    && /translateX\(-50%\)/.test(bar), "barre flottante : haut-centre du stage");
+  const note = (css.match(/\.gallery-editor-mask-note\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(/position\s*:\s*absolute/.test(note) && /bottom\s*:/.test(note) && /left\s*:/.test(note),
+    "note du masque : bas-gauche, en absolu (hors follower, jamais zoomée)");
 }
 
 console.log("\n\u2705 test_gallery_layout : " + n + " assertions PASSENT");

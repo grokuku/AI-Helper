@@ -102,7 +102,7 @@ await import("./holaf-image-editor-bridge.js");
 ok(!!window.HolafImageEditor, "window.HolafImageEditor posé par l'adaptateur");
 ok(Object.isFrozen(window.HolafImageEditor), "le module exposé est GELÉ");
 eq(window.HolafImageEditor, brick.default, "window.HolafImageEditor === default de la brique vendue");
-eq(window.HolafImageEditor.VERSION, "0.1.0", "version de la brique image-editor");
+eq(window.HolafImageEditor.VERSION, "0.1.1", "version de la brique image-editor");
 eq(typeof window.HolafImageEditor.render, "function", "la fonction render est exposée");
 eq(window.HolafImageEditor.EDIT_SCHEMA_VERSION, 2, "schéma .edt v2");
 AppGallery.start();

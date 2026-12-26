@@ -47,7 +47,46 @@
 //   P3 le rendu d'aperçu bloque le fil principal (render direct)      → § 20 ROUGE ;
 //   P4 le repli sans Worker ne rend rien                             → § 20 ROUGE ;
 //   P5 1 LSB d'écart dans la brique optimisée (tests holaf-lib)       → vitest ROUGE ;
-//   P6 le document d'aperçu n'est pas normalisé                      → § 20 ROUGE.
+//   P6 le document d'aperçu n'est pas normalisé                      → § 20 ROUGE ;
+//   P7 une erreur de RENDU du Worker laisse l'aperçu en erreur (aucun repli) → § 20 ROUGE ;
+//   P8 le repli du Worker rend DEUX fois (libération + débounce)     → § 20 ROUGE ;
+//   P9 la note d'aperçu annonce la résolution réduite comme l'aperçu final → § 20 ROUGE.
+// P-UI1 (VIEWPORT + aperçu WYSIWYG, § 21) : l'éditeur a un vrai viewport
+// zoom/pan (HolafViewport) et l'aperçu d'édition est appliqué à l'ÉLÉMENT
+// RÉELLEMENT AFFICHÉ (#gallery-editor-image) : rendu local → canvas hors écran
+// aux dimensions du rendu (jamais agrandi, 0 LSB) → PNG pur → Blob URL révoquée
+// après le load. Zoomer/paner ne déclenche aucun rendu et le transform survit
+// aux rendus de même taille (setImageSize seulement si les dimensions du rendu
+// changent, ex. crop).
+// Contrôles négatifs par mutation (harnais hors dépôt) :
+//   Q1 le zoom/pan ne fonctionne pas                     → § 21 ROUGE ;
+//   Q2 la preview ne suit pas l'affichage réel           → § 21 ROUGE ;
+//   Q3 un zoom déclenche un rendu                        → § 21 ROUGE ;
+//   Q4 la version fast est présentée comme finale        → § 20/21 ROUGE ;
+//   Q5 le blob n'est pas libéré (revoke manquant)        → § 21 ROUGE ;
+//   Q6 le rendu perd le 0 LSB (agrandissement/source)    → § 20/21 ROUGE ;
+//   Q7 setImageSize manquant après un crop                → § 21 ROUGE ;
+//   Q8 Réessayer devient inatteignable                    → § 5 ROUGE ;
+//   Q9 un id DOM non déclaré dans ADDED_IDS               → test_gallery_layout ROUGE.
+// P-UI2 (RAIL en accordéon + picker, § 22) : le rail n'affiche plus les 20
+// curseurs d'office mais les seules lignes de `ed.active` (types affichés,
+// distincts de `draft.controls` qui ne porte que les réglages NON NEUTRES et les
+// masques) ; une seule ligne dépliée à la fois ; ligne repliée = nom FR +
+// pastilles des seules bandes ≠ neutre + ↑ ↓ ✕ ; ajout par un picker 2 colonnes
+// (familles → items, items déjà ajoutés désactivés) ; l'id technique n'est plus
+// affiché ; section Masques repliée par défaut ; fermeture confirmée si brouillon
+// sale.
+// Contrôles négatifs par mutation (harnais hors dépôt) :
+//   R1  les réglages réapparaissent tous visibles par défaut      → § 22 ROUGE ;
+//   R2  la liste ne montre pas les pastilles                     → § 22 ROUGE ;
+//   R3  le picker ajoute un contrôle en double                    → § 22 ROUGE ;
+//   R4  ✕ retire la ligne sans retirer le contrôle              → § 22 ROUGE ;
+//   R5  ↑ ↓ ne réordonne que l'affichage (pas draft.controls)   → § 22 ROUGE ;
+//   R6  l'id technique est réaffiché                           → § 22 ROUGE ;
+//   R7  un bouton devient inerte (Ajouter sans handler / disabled muet) → § 22 ROUGE ;
+//   R8  Réinitialiser vide aussi les lignes                    → § 11/22 ROUGE ;
+//   R9  la confirmation de fermeture est supprimée               → § 22 ROUGE ;
+//   R10 deux lignes dépliées à la fois                          → § 22 ROUGE.
 import assert from "node:assert";
 import zlib from "node:zlib";
 import { readFileSync } from "node:fs";
@@ -111,18 +150,17 @@ const dom = new JSDOM(`<!doctype html><html><body>
       </header>
       <div class="gallery-editor-body">
         <div class="gallery-editor-stage">
-          <div id="gallery-editor-preview" class="gallery-editor-preview"></div>
-          <div id="gallery-editor-live-wrap" class="gallery-editor-live-wrap hidden">
-            <canvas id="gallery-editor-live" class="gallery-editor-live" width="1" height="1"></canvas>
-            <p id="gallery-editor-live-note" class="gallery-editor-preview-note"></p>
-          </div>
-          <div id="gallery-editor-mask-wrap" class="gallery-editor-mask-wrap hidden">
-            <div class="gallery-editor-mask-surface">
-              <img id="gallery-editor-mask-bg" class="gallery-editor-mask-bg" alt="">
+          <div id="gallery-editor-viewport" class="gallery-editor-viewport">
+            <img id="gallery-editor-image" class="gallery-editor-image" alt="" draggable="false">
+            <div id="gallery-editor-mask-wrap" class="gallery-editor-mask-wrap hidden">
               <canvas id="gallery-editor-mask-canvas" class="gallery-editor-mask-canvas" width="1" height="1"></canvas>
             </div>
-            <p id="gallery-editor-mask-note" class="gallery-editor-preview-note"></p>
           </div>
+          <div id="gallery-editor-banner" class="gallery-editor-banner hidden"
+               role="status" aria-live="polite"></div>
+          <p id="gallery-editor-live-note" class="gallery-editor-live-note"></p>
+          <div id="gallery-editor-mask-bar" class="gallery-editor-mask-bar hidden"></div>
+          <p id="gallery-editor-mask-note" class="gallery-editor-preview-note gallery-editor-mask-note"></p>
         </div>
         <aside id="gallery-editor-side" class="gallery-editor-side">
           <p id="gallery-editor-mode" class="gallery-editor-mode"></p>
@@ -170,7 +208,7 @@ const CAPS = {
   codecs: { png: true, jpg: true, webp: true, tiff: true },
   edits: {
     schema: 2,
-    renderer: "holaf-image-editor 0.1.0",
+    renderer: "holaf-image-editor 0.1.1",
     max_controls: 32,
     max_masks: 8,
     max_mask_bytes: 2097152,
@@ -369,11 +407,17 @@ const byId = (id) => window.document.getElementById(id);
 // jsdom n'implémente pas URL.createObjectURL : on l'instrumente pour vérifier
 // que l'image rendue (200 /preview) est bien affichée depuis le Blob.
 const objectUrls = [];
+const revokedUrls = [];
 window.URL.createObjectURL = (b) => { objectUrls.push(b); return "blob:test/" + objectUrls.length; };
-window.URL.revokeObjectURL = () => {};
+window.URL.revokeObjectURL = (u) => { revokedUrls.push(String(u)); };
 
 // Délai de réessai d'aperçu réduit pour le test (borné par la constante).
 state.previewRetryMs = 1;
+
+// jsdom n'implémente pas window.confirm() (retour undefined = refus). Défaut du
+// banc : ACCEPTER les confirmations ; les sections qui testent le refus
+// remplacent puis restaurent cette fonction.
+window.confirm = () => true;
 
 // Sélectionne UN média (passe par clear puis set : la brique émet le change).
 async function selectItem(id) {
@@ -544,17 +588,17 @@ console.log("5. 202 : rendu en cours, réessai borné, puis « trop long » + R�
   await sleep(40); await settle(40);
   eq(state.editor.preview.status, "timeout", "éditeur : état final « trop long » après la borne");
   eq(previewFetchCount[2], max + 1, "éditeur : réessai BORNÉ (" + (max + 1) + " tentatives)");
-  ok(!!byId("gallery-editor-preview").querySelector(".gallery-editor-retry"),
-    "éditeur : bouton « Réessayer » présent");
-  ok(/plus de temps que prévu/i.test(byId("gallery-editor-preview").textContent),
+  ok(!!byId("gallery-editor-banner").querySelector(".gallery-editor-retry"),
+    "éditeur : bouton « Réessayer » présent (bandeau non bloquant)");
+  ok(/plus de temps que prévu/i.test(byId("gallery-editor-banner").textContent),
     "éditeur : message clair (pas un spinner éternel)");
   previewMode[2] = "ok";
-  byId("gallery-editor-preview").querySelector(".gallery-editor-retry")
+  byId("gallery-editor-banner").querySelector(".gallery-editor-retry")
     .dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
   await settle(12);
   eq(state.editor.preview.status, "ready", "Réessayer → aperçu prêt");
-  const img = byId("gallery-editor-preview").querySelector("img.gallery-editor-img");
-  ok(!!img, "l'aperçu édité est affiché dans l'éditeur");
+  const img = byId("gallery-editor-image");
+  ok(!!img, "l'aperçu édité est affiché sur l'UNIQUE image de l'éditeur");
   ok(/^blob:test\//.test(img.getAttribute("src") || ""), "aperçu = image rendue (Blob)");
   AppGallery.closeEditor();
   await settle(4);
@@ -568,9 +612,9 @@ console.log("6. 503 : message d'erreur du serveur (éditeur + visionneuse)");
   AppGallery.openEditor(edited);
   await settle(12);
   eq(state.editor.preview.status, "error", "éditeur : état d'erreur");
-  ok(byId("gallery-editor-preview").textContent.indexOf(PREVIEW_ERROR) !== -1,
-    "éditeur : l'erreur RENVOYÉE par le serveur est affichée");
-  ok(/rendu/i.test(byId("gallery-editor-preview").textContent), "le message est en français");
+  ok(byId("gallery-editor-banner").textContent.indexOf(PREVIEW_ERROR) !== -1,
+    "éditeur : l'erreur RENVOYÉE par le serveur est affichée (bandeau non bloquant)");
+  ok(/rendu/i.test(byId("gallery-editor-banner").textContent), "le message est en français");
   AppGallery.closeEditor();
   await settle(4);
 
@@ -613,6 +657,10 @@ console.log("7. Panneau éditable : curseurs depuis CONTROLS_EXPORT, aucun borne
     "le mode est annoncé : édition par curseurs (" + byId("gallery-editor-mode").textContent + ")");
 
   // TOUS les curseurs sont générés depuis CONTROLS_EXPORT (bornes × displayScale).
+  // P-UI2 : le rail n'affiche QUE les lignes de `ed.active` (accordéon) — on
+  // déplie donc les 8 types pour vérifier les bornes de CHACUN d'eux.
+  state.editor.active = AppGallery.editorSliderDefs().map((d) => d.id);
+  AppGallery.renderEditor();
   const exp = window.HolafImageEditor.CONTROLS_EXPORT;
   const controlsHost = byId("gallery-editor-controls");
   const sliders = Array.from(controlsHost.querySelectorAll("input[type=range]"));
@@ -701,10 +749,10 @@ console.log("8. Aperçu local : rendu de la brique côté client, debouncé, zé
   eq(state.editor.liveRgba[1], 15, "canal G identique (10 → 15)");
   eq(state.editor.liveRgba[4], 30, "pixel 2 : 20 × 1.5 = 30");
   eq(state.editor.live.w, 2, "rendu local aux dimensions de la source d'aperçu");
-  ok(!byId("gallery-editor-live-wrap").classList.contains("hidden"),
-    "l'aperçu LOCAL est affiché pendant le réglage");
-  ok(byId("gallery-editor-preview").classList.contains("hidden"),
-    "l'aperçu serveur est masqué pendant le réglage local");
+  ok(/^blob:test\//.test(byId("gallery-editor-image").getAttribute("src") || ""),
+    "l'aperçu LOCAL est affiché sur l'UNIQUE image (WYSIWYG, src = blob)");
+  ok(byId("gallery-editor-banner").classList.contains("hidden"),
+    "bandeau serveur masqué pendant le réglage local (aucune surface exclusive)");
   ok(/non enregistré/i.test(byId("gallery-editor-live-note").textContent),
     "note honnête : aperçu local non enregistré (" + byId("gallery-editor-live-note").textContent + ")");
   const v = AppGallery.editorDraftValue(state.editor.draft,
@@ -779,6 +827,10 @@ console.log("9. Enregistrer : PUT avec edits normalisé (N5), pending + vignette
 /* ══ 10. P3b : refus 400 (code de validation affiché, N6), 403, 404 ═══════ */
 console.log("10. Refus d'écriture : 400 (code de validation), 403, 404");
 {
+  // P-UI2 : le PUT de §9 a réduit le rail aux types enregistrés — on réclame
+  // aussi Contraste pour vérifier qu'un refus ne remet PAS le curseur à zéro.
+  state.editor.active = ["brightness", "contrast"];
+  AppGallery.renderEditor();
   const item = state.collection.at(1);
   const slider = byId("gallery-editor-controls").querySelector(
     'input[data-edit-type="contrast"][data-edit-zone="all"]');
@@ -963,6 +1015,35 @@ const maskHelper = (() => {
       }
       return Object.assign(ihdr, { pixels });
     },
+    decodeRgba(bytes) {
+      const sig = [137, 80, 78, 71, 13, 10, 26, 10];
+      for (let i = 0; i < 8; i++) assert.strictEqual(bytes[i], sig[i], "signature PNG");
+      let off = 8;
+      let ihdr = null;
+      const idat = [];
+      while (off < bytes.length) {
+        const len = u32(bytes, off);
+        const type = String.fromCharCode(bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]);
+        const data = bytes.subarray(off + 8, off + 8 + len);
+        const crc = u32(bytes, off + 8 + len);
+        assert.strictEqual(crc, crc32(bytes, off + 4, off + 8 + len), "CRC32 du chunk " + type);
+        if (type === "IHDR") {
+          ihdr = { w: u32(data, 0), h: u32(data, 4), depth: data[8], color: data[9],
+            compression: data[10], filter: data[11], interlace: data[12] };
+        } else if (type === "IDAT") idat.push(Buffer.from(data));
+        off += 12 + len;
+      }
+      assert.strictEqual(ihdr.color, 6, "PNG RGBA (type couleur 6)");
+      assert.strictEqual(ihdr.depth, 8, "PNG 8 bits");
+      const raw = zlib.inflateSync(Buffer.concat(idat));
+      const stride = ihdr.w * 4;
+      const rgba = new Uint8Array(ihdr.w * ihdr.h * 4);
+      for (let y = 0; y < ihdr.h; y++) {
+        assert.strictEqual(raw[y * (stride + 1)], 0, "filtre PNG 0 attendu");
+        rgba.set(raw.subarray(y * (stride + 1) + 1, y * (stride + 1) + 1 + stride), y * stride);
+      }
+      return Object.assign(ihdr, { rgba });
+    },
   };
 })();
 {
@@ -994,7 +1075,11 @@ const maskHelper = (() => {
   eq(state.editor.masks[maskId].w, 16, "largeur du masque = source d'aperçu");
   eq(state.editor.activeMaskId, maskId, "masque actif pour le dessin");
   ok(!byId("gallery-editor-mask-wrap").classList.contains("hidden"), "surface de dessin affichée");
-  ok(byId("gallery-editor-preview").classList.contains("hidden"), "aperçu masqué pendant le dessin");
+  // P-UI3a : l'overlay SURMONTE l'image affichée — l'aperçu reste AFFICHÉ DESSOUS.
+  ok(!byId("gallery-editor-viewport").classList.contains("hidden"),
+    "l'aperçu reste affiché pendant le dessin (overlay superposé, plus de surface exclusive)");
+  ok(!byId("gallery-editor-image").classList.contains("hidden"),
+    "l'image affichée n'est jamais masquée par le mode masque");
   eq(state.editor.dirty, true, "brouillon modifié");
 
   // (b) Limite max_masks : bouton désactivé ET expliqué (pas de bouton mort).
@@ -1012,8 +1097,16 @@ const maskHelper = (() => {
   eq(addBtn().disabled, false, "capacités réelles revenues : bouton de nouveau actif");
 
   // (c) Taille du pinceau + tracé à la souris (pinceau).
-  const sizeInput = masksHost.querySelector("input[data-mask-size]");
-  ok(!!sizeInput, "curseur de taille du pinceau présent");
+  // P-UI3a : les OUTILS vivent dans la BARRE FLOTTANTE (#gallery-editor-mask-bar),
+  // pas dans le rail (#gallery-editor-masks qui ne garde que la liste).
+  const maskBar = byId("gallery-editor-mask-bar");
+  ok(!maskBar.classList.contains("hidden"), "barre flottante des outils visible en mode masque");
+  eq(masksHost.querySelectorAll("[data-mask-tool]").length, 0,
+    "aucun outil de dessin dans la section MASQUES du rail (pas de doublon)");
+  eq(masksHost.querySelectorAll("input[data-mask-size]").length, 0,
+    "aucun curseur de taille dans la section MASQUES du rail");
+  const sizeInput = maskBar.querySelector("input[data-mask-size]");
+  ok(!!sizeInput, "curseur de taille du pinceau présent (barre flottante)");
   sizeInput.value = "4"; // diamètre 4 px (minimum) → rayon 2
   sizeInput.dispatchEvent(new window.Event("input", { bubbles: true }));
   eq(state.editor.maskTool.size, 4, "taille du pinceau appliquée");
@@ -1038,7 +1131,7 @@ const maskHelper = (() => {
     "le tracé souris a produit 2 points (appui + déplacement)");
 
   // (d) Gomme : efface le trait.
-  masksHost.querySelector('[data-mask-tool="erase"]')
+  maskBar.querySelector('[data-mask-tool="erase"]')
     .dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
   await settle(4);
   eq(state.editor.maskTool.erase, true, "outil Gomme sélectionné");
@@ -1049,7 +1142,7 @@ const maskHelper = (() => {
   eq(mask.gray[2 * 16 + 2], 0, "gomme : pixel (2,2) effacé");
   eq(mask.gray[2 * 16 + 10], 0, "gomme : pixel (10,2) effacé");
   // Retour au pinceau + nouveau trait (zone conservée pour la suite).
-  masksHost.querySelector('[data-mask-tool="brush"]')
+  maskBar.querySelector('[data-mask-tool="brush"]')
     .dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
   await settle(4);
   canvas.dispatchEvent(mev(downType, 1, 1));
@@ -1081,6 +1174,10 @@ const maskHelper = (() => {
 /* ══ 16. P3c : aperçu client masqué (brique render/compositeMask) + feather */
 console.log("16. Aperçu client masqué (render/compositeMask) + feather");
 {
+  // P-UI2 : le média 1 ne porte qu'un masque → le rail est vide à l'ouverture ;
+  // on y affiche Luminosité (le contrôle entrera AVANT le masque).
+  state.editor.active = ["brightness"];
+  AppGallery.renderEditor();
   const bright = byId("gallery-editor-controls").querySelector(
     'input[data-edit-type="brightness"][data-edit-zone="all"]');
   bright.value = "150";
@@ -1437,7 +1534,10 @@ console.log("19. Masque serveur : PNG relu (GET /edits/masks/<id>) → redessina
  *   P2 l'aperçu après mouvement reste à la résolution réduite          → § 20 ROUGE ;
  *   P3 le rendu d'aperçu bloque le fil principal (render direct)       → § 20 ROUGE ;
  *   P4 le repli sans Worker ne rend rien                               → § 20 ROUGE ;
- *   P6 le document d'aperçu n'est pas normalisé                        → § 20 ROUGE.
+ *   P6 le document d'aperçu n'est pas normalisé                        → § 20 ROUGE ;
+ *   P7 erreur de RENDU du Worker sans repli                            → § 20 ROUGE ;
+ *   P8 le repli du Worker rend DEUX fois                               → § 20 ROUGE ;
+ *   P9 la note annonce la résolution réduite comme l'aperçu final      → § 20 ROUGE.
  */
 console.log("20. P3e : Worker de rendu, dernière demande gagnante, résolution adaptative");
 {
@@ -1559,6 +1659,12 @@ console.log("20. P3e : Worker de rendu, dernière demande gagnante, résolution 
   const fake = makeFakeWorker();
   const builtWorkerArgs = [];
   state.editorWorkerFactory = function () { builtWorkerArgs.push(arguments.length); return fake; };
+  // P-UI2 : le rail n'affiche que les lignes de ed.active (ici : Luminosité,
+  // seule ligne de l'édition du média 1) — garde explicite de la ligne.
+  if (state.editor.active.indexOf("brightness") === -1) {
+    state.editor.active.push("brightness");
+    AppGallery.renderEditor();
+  }
   const slider = byId("gallery-editor-controls").querySelector(
     'input[data-edit-type="brightness"][data-edit-zone="all"]');
   const rendersBefore = state.editor.liveRenders;
@@ -1611,10 +1717,29 @@ console.log("20. P3e : Worker de rendu, dernière demande gagnante, résolution 
     "P1 : un résultat PÉRIMÉ (gen 1) n'écrase pas le dernier (gen 3)");
   eq(state.editor.liveDiscarded, 1, "P1 : le résultat périmé est compté comme jeté");
   eq(state.editor.liveRgba[0] !== 7, true, "P1 : les pixels périmés (valeur 7) ne sont jamais affichés");
-  // Le canvas d'affichage reste à la taille de l'aperçu ENTIER (pas de saut).
-  eq(byId("gallery-editor-live").width, SRC_W,
-    "P2 : le rendu réduit est agrandi à la taille d'affichage de l'aperçu entier");
-  eq(byId("gallery-editor-live").height, SRC_H, "hauteur d'affichage idem");
+  // La note dit HONNÊTEMENT qu'il s'agit d'un aperçu RÉDUIT de mouvement
+  // (P-UI1 : le blob est à SA résolution 32×32, plus aucun agrandissement ; la
+  // note ne fait pas passer « 32×32 » pour la résolution de l'aperçu).
+  const noteFast = byId("gallery-editor-live-note").textContent;
+  ok(/réduit pendant le mouvement/i.test(noteFast),
+    "P9 : la note annonce un aperçu RÉDUIT pendant le mouvement (" + noteFast + ")");
+  ok(/32×32/.test(noteFast),
+    "P9 : la note donne les dimensions RÉELLES du rendu réduit affiché (" + noteFast + ")");
+  ok(/non enregistré/i.test(noteFast), "la note rappelle que rien n'est enregistré");
+  // P-UI1 : PLUS d'agrandissement — l'unique image affichée porte le blob du
+  // rendu RÉDUIT à SES dimensions (32×32) ; le viewport garde les dimensions
+  // du rendu PLEIN (64×64) pour que le cadrage ne saute pas.
+  const imgFast = byId("gallery-editor-image");
+  ok(/^blob:test\//.test(imgFast.getAttribute("src") || ""),
+    "P2 : l'aperçu réduit est affiché sur l'UNIQUE image (WYSIWYG)");
+  const idxFast = Number(/^blob:test\/(\d+)$/.exec(imgFast.getAttribute("src"))[1]) - 1;
+  const pngFast = maskHelper.decodeRgba(new Uint8Array(await objectUrls[idxFast].arrayBuffer()));
+  eq(pngFast.w, 32, "P2 : blob à la résolution du rendu réduit (32), JAMAIS agrandi");
+  eq(pngFast.h, 32, "hauteur du blob réduit = 32");
+  eq(Buffer.compare(Buffer.from(pngFast.rgba), Buffer.from(results[0].rgba)), 0,
+    "0 LSB : pixels du blob réduit = sortie exacte de la brique");
+  eq(state.editor.viewportSize && state.editor.viewportSize.w, SRC_W,
+    "P2 : dimensions IMAGE du viewport = rendu PLEIN (64), pas la résolution réduite");
 
   // ── Après l'arrêt du mouvement : rendu PLEINE résolution (P2) ────────────
   await sleep(80);
@@ -1632,10 +1757,29 @@ console.log("20. P3e : Worker de rendu, dernière demande gagnante, résolution 
   fake.onmessage({ data: finalRes });
   eq(state.editor.live.final, true, "P2 : l'aperçu final est marqué FINAL (jamais réduit)");
   eq(state.editor.live.w, SRC_W, "l'état live porte la résolution d'aperçu");
+  const noteFinal = byId("gallery-editor-live-note").textContent;
+  ok(!/réduit pendant le mouvement/i.test(noteFinal),
+    "P9 : l'aperçu FINAL n'est plus annoncé comme réduit (" + noteFinal + ")");
+  ok(new RegExp(SRC_W + "×" + SRC_H).test(noteFinal),
+    "P9 : la note finale donne la résolution d'aperçu (" + noteFinal + ")");
   // 0 LSB : l'aperçu final est EXACTEMENT la sortie de la brique.
   const expected = realEditor.render(srcRgba, SRC_W, SRC_H, AppGallery.editorLiveDoc(), { masks: {} });
   eq(Array.from(state.editor.liveRgba).join(","), Array.from(expected.rgba).join(","),
     "0 LSB : l'aperçu final est identique à la sortie de la brique");
+  // P-UI1 : le PNG AFFICHÉ (blob de l'unique image) est la sortie exacte.
+  const imgFinal = byId("gallery-editor-image");
+  ok(/^blob:test\//.test(imgFinal.getAttribute("src") || ""),
+    "l'aperçu final est affiché sur l'UNIQUE image (src = blob)");
+  const idxFinal = Number(/^blob:test\/(\d+)$/.exec(imgFinal.getAttribute("src"))[1]) - 1;
+  const pngFinalBytes = new Uint8Array(await objectUrls[idxFinal].arrayBuffer());
+  const pngFinal = maskHelper.decodeRgba(pngFinalBytes);
+  eq(pngFinal.w, SRC_W, "blob final à la résolution d'aperçu (64)");
+  eq(pngFinal.h, SRC_H, "hauteur finale = 64");
+  eq(Buffer.compare(Buffer.from(pngFinal.rgba), Buffer.from(expected.rgba)), 0,
+    "0 LSB : pixels du PNG affiché == sortie de la brique (octet pour octet)");
+  eq(Buffer.compare(Buffer.from(pngFinalBytes),
+    Buffer.from(AppGallery.encodeRgbaPng(expected.rgba, SRC_W, SRC_H))), 0,
+    "0 LSB : octets du PNG décodé == galleryEncodeRgbaPng(brique.render(...))");
   eq(expected.rgba[4] !== srcRgba[4], true,
     "prérequis : le rendu MODIFIE réellement la source (pixel 1 : "
     + srcRgba[4] + " → " + expected.rgba[4] + ")");
@@ -1685,23 +1829,55 @@ console.log("20. P3e : Worker de rendu, dernière demande gagnante, résolution 
   eq(Array.from(state.editor.liveRgba).join(","), Array.from(expectedFallback.rgba).join(","),
     "P4 : le repli rend le même résultat que la brique (0 LSB)");
 
-  // ── Worker en ÉCHEC → repli immédiat, aucun aperçu perdu ─────────────────
+  // ── Erreur de RENDU du Worker (P7) → repli immédiat, UN SEUL rendu (P8) ────
   resetEditorForWorker();
   const dying = makeFakeWorker();
   state.editorWorkerFactory = function () { return dying; };
   state.editor.draft = AppGallery.editorEmptyDraft();
+  state.editor.dirty = true;
   syncRenders = 0;
+  const rendersBeforeBoom = state.editor.liveRenders;
   slider.value = "120";
   slider.dispatchEvent(new window.Event("input", { bubbles: true }));
   ok(dying.sent.length >= 2, "la demande est partie dans le Worker");
+  eq(syncRenders, 0, "aucun rendu sur le fil principal tant que le Worker travaille");
+  // Échec DÉTERMINISTE du rendu : le Worker répond `error` (il ne plante pas).
   dying.onmessage({ data: { type: "error", seq: 1, gen: state.editor.liveGen, mode: "fast", message: "boom" } });
-  eq(state.editor.live.status, "error", "une erreur du Worker est affichée honnêtement");
-  ok(/boom/.test(state.editor.live.error), "le message d'erreur du Worker est remonté");
+  eq(state.editor.workerBroken, true,
+    "P7 : un échec de rendu du Worker l'abandonne (workerBroken)");
+  eq(state.editor.worker, null, "P7 : le Worker fautif est lâché");
+  eq(dying.terminated, 1, "P7 : le Worker fautif est terminé");
+  eq(syncRenders, 1, "P7 : le repli synchrone rend l'aperçu IMMÉDIATEMENT (une fois)");
+  eq(state.editor.live.status, "ready", "P7 : l'aperçu n'est pas laissé en erreur");
+  eq(state.editor.live.final, true, "P7 : le repli produit la résolution d'aperçu complète");
+  eq(state.editor.live.w, SRC_W, "P7 : dimensions de la source d'aperçu");
+  ok(!/boom/.test(state.editor.live.error), "P7 : l'erreur du Worker est effacée par le repli");
+  eq(state.editor.liveRenders - rendersBeforeBoom, 1, "P8 : UN SEUL rendu pour l'échec");
+  // Un `worker.onerror` tardif (le Worker est déjà lâché) ne relance rien.
   dying.onerror && dying.onerror(new window.Event("error"));
-  eq(state.editor.workerBroken, true, "un Worker en erreur est abandonné (workerBroken)");
-  eq(syncRenders, 1, "P4 : le repli synchrone reprend la main immédiatement");
-  eq(state.editor.live.status, "ready", "l'aperçu est rétabli après l'abandon du Worker");
-  ok(/boom/.test(state.editor.live.error) === false, "l'erreur périmée est effacée par le repli");
+  // P8 : le repli débouncé ne vient PAS par-dessus le repli immédiat.
+  await sleep(60);
+  eq(syncRenders, 1, "P8 : pas de second rendu après l'échec (repli débouncé vidé)");
+  eq(state.editor.liveRenders - rendersBeforeBoom, 1, "P8 : toujours un seul rendu");
+  eq(state.editor.live.status, "ready", "l'aperçu reste affiché après l'abandon du Worker");
+  // ── Erreur du Worker sans source exploitable : l'erreur est affichée ──────
+  resetEditorForWorker();
+  const dying2 = makeFakeWorker();
+  state.editorWorkerFactory = function () { return dying2; };
+  state.editor.draft = AppGallery.editorEmptyDraft();
+  state.editor.dirty = true;
+  slider.value = "130";
+  slider.dispatchEvent(new window.Event("input", { bubbles: true }));
+  ok(typeof dying2.onmessage === "function", "le Worker de secours est branché");
+  // La source d'aperçu devient illisible pendant le rendu : plus rien à replier.
+  state.editor.source = { status: "error", w: 0, h: 0, scale: 1,
+    error: "source illisible", reduced: null, rgba: null };
+  dying2.onmessage({ data: { type: "error", seq: 1, gen: state.editor.liveGen, mode: "fast", message: "boom" } });
+  eq(state.editor.live.status, "error",
+    "sans source prête, l'erreur du Worker est affichée honnêtement");
+  ok(/boom/.test(state.editor.live.error), "le message d'erreur du Worker est remonté");
+  eq(state.editor.workerBroken, true, "le Worker est abandonné même sans source");
+  eq(syncRenders, 1, "sans source prête, un échec du Worker ne rend rien de plus");
   state.editorWorkerFactory = null;
   window.HolafImageEditor = realEditor;         // retire l'espion du rendu synchrone
   AppGallery.closeEditor();
@@ -1709,4 +1885,882 @@ console.log("20. P3e : Worker de rendu, dernière demande gagnante, résolution 
   eq(state.editor.worker, null, "le Worker est libéré à la fermeture du panneau");
 }
 
-console.log("\n\u2705 test_gallery_editor (P3c + P3e) : " + n + " assertions PASSENT");
+/* ══ 21. P-UI1 : viewport (zoom/pan) + aperçu WYSIWYG sur l'image affichée ══
+ * Contrôles négatifs par mutation (harnais hors dépôt) :
+ *   Q1 le zoom/pan ne fonctionne pas dans l'éditeur                 → § 21 ROUGE ;
+ *   Q2 la preview ne suit pas l'affichage réel (transform divergent) → § 21 ROUGE ;
+ *   Q3 un zoom déclenche un rendu                                  → § 21 ROUGE ;
+ *   Q4 la version fast est présentée comme finale                  → § 20/21 ROUGE ;
+ *   Q5 le blob n'est pas libéré (revoke manquant)                   → § 21 ROUGE ;
+ *   Q6 le rendu perd le 0 LSB (agrandissement/mauvaise source)       → § 20/21 ROUGE ;
+ *   Q7 setImageSize manquant après un crop (dims/cadrage confondus)  → § 21 ROUGE ;
+ *   Q8 Réessayer devient inatteignable                              → § 5 ROUGE ;
+ *   Q9 un id DOM non déclaré dans ADDED_IDS                          → test_gallery_layout ROUGE.
+ */
+console.log("21. P-UI1 : viewport zoom/pan + preview WYSIWYG (Q1-Q8)");
+{
+  state.editorPreviewDebounceMs = 5;
+  state.editorWorkerFactory = null;   // repli synchrone (déterministe)
+  state.editor.worker = null;
+  state.editor.workerBroken = false;
+
+  // ── Géométrie du viewport (jsdom n'a pas de layout) ────────────────────
+  const vpEl = byId("gallery-editor-viewport");
+  const imgEl = byId("gallery-editor-image");
+  const rect = { left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600, x: 0, y: 0, toJSON() {} };
+  vpEl.getBoundingClientRect = () => rect;
+  Object.defineProperty(vpEl, "clientWidth", { configurable: true, get: () => 800 });
+  Object.defineProperty(vpEl, "clientHeight", { configurable: true, get: () => 600 });
+  Object.defineProperty(imgEl, "offsetWidth", { configurable: true, get: () => 800 });
+  Object.defineProperty(imgEl, "offsetHeight", { configurable: true, get: () => 600 });
+  Object.defineProperty(imgEl, "offsetLeft", { configurable: true, get: () => 0 });
+  Object.defineProperty(imgEl, "offsetTop", { configurable: true, get: () => 0 });
+
+  // ── Banc viewport : espionne create/setImageSize/fit/destroy autour de la
+  //    VRAIE brique HolafViewport (0 dépendance, géométrie réelle). ──
+  const realViewport = window.HolafViewport;
+  const vpCalls = { create: [], resize: [], fit: 0, destroyed: 0 };
+  let lastVp = null;
+  window.HolafViewport = {
+    version: realViewport.version,
+    create(container, opts) {
+      vpCalls.create.push({ container, opts });
+      const inst = realViewport.create(container, opts);
+      const origSet = inst.setImageSize.bind(inst);
+      inst.setImageSize = function (w, h) { vpCalls.resize.push({ w, h }); return origSet(w, h); };
+      const origFit = inst.fit.bind(inst);
+      inst.fit = function () { vpCalls.fit += 1; return origFit(); };
+      const origDestroy = inst.destroy.bind(inst);
+      inst.destroy = function () { vpCalls.destroyed += 1; return origDestroy(); };
+      lastVp = inst;
+      return inst;
+    },
+  };
+
+  AppGallery.openEditor(state.collection.at(0));
+  await settle(16);
+  // (l'aperçu serveur a pu échouer sur le fetch simulé : ce n'est pas le sujet)
+  ok(vpCalls.create.length === 1, "Q1 : le viewport HolafViewport est créé UNE fois à l'ouverture");
+  const created = vpCalls.create[0];
+  eq(created.container, vpEl, "viewport créé dans #gallery-editor-viewport");
+  eq(created.opts.content, imgEl, "le CONTENU du viewport est l'UNIQUE image affichée");
+  eq(created.opts.maxZoom, 30, "maxZoom 30");
+  eq(created.opts.minZoom, "fit", "minZoom 'fit'");
+  eq(created.opts.wheel, true, "molette active");
+  eq(created.opts.drag, true, "glisser actif");
+  eq(created.opts.dragButton, 0, "bouton de glisser = 0 (gauche)");
+  eq(created.opts.doubleClickZoom, true, "double-clic zoom actif");
+  eq(created.opts.panClamp, true, "pan borné à la vue");
+  eq(created.opts.zoomFactor, 1.1, "facteur de zoom 1.1");
+  eq(typeof created.opts.canDrag, "function", "canDrag fourni par l'hôte");
+  ok(state.editor.viewport === lastVp, "le viewport est mémorisé dans l'état de l'éditeur");
+  for (const fn of ["setImageSize", "fit", "getTransform", "zoomBy", "panBy", "on", "addFollower"]) {
+    eq(typeof lastVp[fn], "function", "API HolafViewport exposée : " + fn);
+  }
+
+  // Source d'aperçu 64×64 + brouillon vierge.
+  const SRC_W = 64, SRC_H = 64;
+  const srcRgba = new Uint8ClampedArray(SRC_W * SRC_H * 4);
+  for (let i = 0; i < SRC_W * SRC_H; i++) {
+    srcRgba[i * 4] = (i * 7 + 11) & 255;
+    srcRgba[i * 4 + 1] = (i * 13 + 23) & 255;
+    srcRgba[i * 4 + 2] = (i * 29 + 37) & 255;
+    srcRgba[i * 4 + 3] = 255;
+  }
+  state.editor.source = { status: "ready", w: SRC_W, h: SRC_H, scale: 1, error: "", reduced: null, rgba: srcRgba };
+  state.editor.sourceRev = (state.editor.sourceRev || 0) + 1;
+  state.editor.masks = {};
+  state.editor.draft = AppGallery.editorEmptyDraft();
+  state.editor.dirty = false;
+  state.editor.live = { status: "idle", w: 0, h: 0, error: "", warnings: [], final: false, gen: 0 };
+  state.editor.liveRgba = null;
+  state.editor.liveRenders = 0;
+
+  const slider21 = () => {
+    // P-UI2 : le rail n'affiche que les lignes de ed.active — on garantit
+    // Luminosité (seule ligne de l'édition du média 1).
+    if (state.editor.active.indexOf("brightness") === -1) {
+      state.editor.active.push("brightness");
+      AppGallery.renderEditor();
+    }
+    return byId("gallery-editor-controls").querySelector(
+      'input[data-edit-type="brightness"][data-edit-zone="all"]');
+  };
+  const blobOf = (url) => {
+    const hit = /^blob:test\/(\d+)$/.exec(url || "");
+    return hit ? objectUrls[Number(hit[1]) - 1] : null;
+  };
+
+  // ── (a) Un mouvement de curseur → src = blob (preview WYSIWYG) ──────────
+  const s1 = slider21();
+  s1.value = "150";
+  s1.dispatchEvent(new window.Event("input", { bubbles: true }));
+  await sleep(40); await settle(10);
+  eq(state.editor.live.status, "ready", "rendu local prêt après le mouvement");
+  eq(state.editor.liveRenders, 1, "un seul rendu pour un mouvement");
+  const U1 = imgEl.getAttribute("src") || "";
+  ok(/^blob:test\//.test(U1), "l'UNIQUE image affichée porte le blob du rendu local (src) ; got " + U1);
+  ok(!!blobOf(U1), "l'URL blob correspond à un Blob réellement créé");
+  const doc1 = AppGallery.editorLiveDoc();
+  const exp1 = window.HolafImageEditor.render(srcRgba, SRC_W, SRC_H, doc1, { masks: {} });
+  const bytes1 = new Uint8Array(await blobOf(U1).arrayBuffer());
+  eq(Buffer.compare(Buffer.from(bytes1), Buffer.from(AppGallery.encodeRgbaPng(exp1.rgba, exp1.w, exp1.h))), 0,
+    "Q6 : octets du PNG affiché == galleryEncodeRgbaPng(brique.render(...)) (0 LSB, octet pour octet)");
+  eq(Buffer.compare(Buffer.from(maskHelper.decodeRgba(bytes1).rgba), Buffer.from(exp1.rgba)), 0,
+    "Q6 : pixels du PNG affiché == sortie de la brique (0 LSB)");
+
+  // ── (b) 10 molette + 5 glisser font varier le transform SANS rendu (Q1/Q3) ─
+  eq(typeof state.editor.source, "object", "source prête");
+  const vp = state.editor.viewport;
+  const makeWheel = (deltaY, clientX, clientY) => {
+    const ev = typeof window.WheelEvent === "function"
+      ? new window.WheelEvent("wheel", { deltaY, clientX, clientY, bubbles: true, cancelable: true })
+      : new window.Event("wheel", { bubbles: true, cancelable: true });
+    if (ev.deltaY === undefined) ev.deltaY = deltaY;
+    if (ev.clientX === undefined) ev.clientX = clientX;
+    if (ev.clientY === undefined) ev.clientY = clientY;
+    return ev;
+  };
+  const T0 = Object.assign({}, vp.getTransform());
+  for (let i = 0; i < 10; i++) vpEl.dispatchEvent(makeWheel(-100, 400, 300));
+  const T1 = Object.assign({}, vp.getTransform());
+  ok(T1.scale > T0.scale * 2, "Q1 : 10 mouvements de molette zooment (" + T0.scale + " → " + T1.scale + ")");
+  ok(/scale\(/.test(imgEl.style.transform || ""),
+    "Q2 : le transform du viewport est appliqué à l'IMAGE AFFICHÉE (content) : " + imgEl.style.transform);
+  // Glisser : mousedown sur l'image (dragTarget = content) + 5 mousemove.
+  imgEl.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 400, clientY: 300 }));
+  for (let i = 1; i <= 5; i++) {
+    window.dispatchEvent(new window.MouseEvent("mousemove", { clientX: 400 + i * 12, clientY: 300 + i * 6 }));
+  }
+  window.dispatchEvent(new window.MouseEvent("mouseup", { clientX: 460, clientY: 330 }));
+  const T2 = Object.assign({}, vp.getTransform());
+  ok(T2.tx !== T1.tx || T2.ty !== T1.ty, "Q1 : le glisser (5 mouvements) déplace l'image (pan)");
+  // Laisse le temps à un éventuel rendu débouncé : zoomer/glisser n'en produit AUCUN.
+  await sleep(30); await settle(4);
+  eq(state.editor.liveRenders, 1, "Q3 : zoomer/glisser ne déclenche AUCUN rendu (liveRenders inchangé)");
+  eq(state.editor.live.w, SRC_W, "le rendu local courant reste intact après zoom");
+
+  // ── (c) Un rendu qui arrive PENDANT un zoom s'affiche au transform courant
+  const T3 = Object.assign({}, vp.getTransform());
+  const resizeBefore = vpCalls.resize.length;
+  state.editor.liveGen += 1;
+  const genZoom = state.editor.liveGen;
+  const exp2 = window.HolafImageEditor.render(srcRgba, SRC_W, SRC_H, AppGallery.editorLiveDoc(), { masks: {} });
+  AppGallery.editorWorkerMessage({ type: "result", seq: 200, gen: genZoom, mode: "final",
+    w: SRC_W, h: SRC_H, rgba: exp2.rgba, warnings: [] });
+  await settle(4);
+  const U2 = imgEl.getAttribute("src") || "";
+  ok(U2 !== U1 && /^blob:test\//.test(U2), "le nouveau rendu remplace la source de l'image affichée");
+  eq(state.editor.liveRenders, 2, "le rendu arrivé pendant le zoom est appliqué");
+  const T3b = vp.getTransform();
+  ok(T3b.scale === T3.scale && T3b.tx === T3.tx && T3b.ty === T3.ty,
+    "Q2/Q7 : le rendu arrive AU TRANSFORM COURANT (zoom/pan non remis à zéro)");
+  eq(vpCalls.resize.length, resizeBefore, "Q7 : rendu de même taille → AUCUN appel setImageSize");
+
+  // ── (d) Le blob précédent est révoqué APRÈS le load (Q5) ─────────────────
+  ok((state.editor.liveRevoke || []).indexOf(U1) !== -1,
+    "l'ancienne URL blob est mise en attente de libération (pas de fuite)");
+  const revokedBefore = revokedUrls.length;
+  imgEl.dispatchEvent(new window.Event("load"));
+  ok(revokedUrls.slice(revokedBefore).indexOf(U1) !== -1,
+    "Q5 : revokeObjectURL appelé pour l'ancienne URL blob après le load");
+  eq((state.editor.liveRevoke || []).length, 0, "file de révocation vidée après le load");
+
+  // ── (e) Note honnête fast vs final (Q4) ─────────────────────────────────
+  state.editor.liveGen += 1;
+  const genNote = state.editor.liveGen;
+  const red = AppGallery.editorDownscaleRgba(srcRgba, SRC_W, SRC_H, 32);
+  AppGallery.editorWorkerMessage({ type: "result", seq: 201, gen: genNote, mode: "fast",
+    w: red.w, h: red.h, rgba: red.rgba, warnings: [] });
+  const noteFast21 = byId("gallery-editor-live-note").textContent;
+  ok(/réduit pendant le mouvement/i.test(noteFast21),
+    "Q4 : la version fast est annoncée comme RÉDUITE pendant le mouvement (" + noteFast21 + ")");
+  const expNote = window.HolafImageEditor.render(srcRgba, SRC_W, SRC_H, AppGallery.editorLiveDoc(), { masks: {} });
+  AppGallery.editorWorkerMessage({ type: "result", seq: 202, gen: genNote, mode: "final",
+    w: SRC_W, h: SRC_H, rgba: expNote.rgba, warnings: [] });
+  const noteFinal21 = byId("gallery-editor-live-note").textContent;
+  ok(!/réduit pendant le mouvement/i.test(noteFinal21),
+    "Q4 : la version finale n'est pas annoncée comme réduite (" + noteFinal21 + ")");
+
+  // ── (f) Crop : les DIMENSIONS DU RENDU changent → setImageSize (Q7) ──────
+  state.editor.draft = AppGallery.editorEmptyDraft();
+  state.editor.draft.crop = { x: 0, y: 0, w: 0.5, h: 1 };
+  state.editor.dirty = true;
+  AppGallery.editorScheduleLive();
+  await sleep(40); await settle(10);
+  const expCrop = window.HolafImageEditor.render(srcRgba, SRC_W, SRC_H, AppGallery.editorLiveDoc(), { masks: {} });
+  eq(expCrop.w, 32, "le crop divise la largeur du rendu (64 → 32)");
+  eq(expCrop.h, 64, "hauteur du rendu recadré");
+  const lastResize = vpCalls.resize[vpCalls.resize.length - 1];
+  eq(lastResize && lastResize.w, 32,
+    "Q7 : setImageSize appelé avec la largeur du RENDU recadré (32)");
+  eq(lastResize && lastResize.h, 64, "Q7 : setImageSize appelé avec la hauteur du RENDU recadré (64)");
+  ok(state.editor.viewportSize && state.editor.viewportSize.w === 32 && state.editor.viewportSize.h === 64,
+    "Q7 : dimensions IMAGE du viewport mises à jour après le crop");
+  const Uc = imgEl.getAttribute("src") || "";
+  eq(Buffer.compare(Buffer.from(new Uint8Array(await blobOf(Uc).arrayBuffer())),
+    Buffer.from(AppGallery.encodeRgbaPng(expCrop.rgba, expCrop.w, expCrop.h))), 0,
+    "le blob recadré est la sortie exacte (0 LSB)");
+
+  // ── (g) Raccourcis + − 0 (viewport) et Échap toujours fonctionnel ───────
+  const key = (k, target) => (target || window.document).dispatchEvent(
+    new window.KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+  vp.fit();
+  const sFit = vp.getScale();
+  const fit = vp.getFitScale();
+  for (let i = 0; i < 3; i++) key("+");
+  ok(vp.getScale() > sFit * 1.5, "'+' zoome avant (" + sFit + " → " + vp.getScale() + ")");
+  const sZoom = vp.getScale();
+  key("-");
+  ok(vp.getScale() < sZoom, "'-' zoome arrière (" + sZoom + " → " + vp.getScale() + ")");
+  key("0");
+  eq(vp.getScale(), fit, "'0' ramène au fit (" + vp.getScale() + ")");
+  // Raccourci ignoré dans un champ de saisie (curseur focalisé).
+  const sBeforeInput = vp.getScale();
+  key("+", slider21());
+  eq(vp.getScale(), sBeforeInput, "les raccourcis sont ignorés dans un champ de saisie");
+  // La note d'état de l'éditeur n'est pas cassée par Échap.
+  key("Escape");
+  await settle(6);
+  eq(state.editor.open, false, "Échap ferme toujours l'éditeur");
+  ok(vpCalls.destroyed >= 1, "le viewport est détruit à la fermeture (destroy)");
+  eq(state.editor.viewport, null, "aucun viewport résiduel après fermeture");
+  window.HolafViewport = realViewport;   // retire l'espion du viewport
+}
+
+/* ══ 22. P-UI2 : rail en ACCORDÉON + picker, id technique retiré, masques
+ *        repliés, confirmation de fermeture ══════════════════════════════════
+ * Contrôles négatifs par mutation (harnais hors dépôt) :
+ *   R1 les réglages réapparaissent tous visibles par défaut     → § 22 ROUGE ;
+ *   R2 la liste ne montre pas les pastilles                    → § 22 ROUGE ;
+ *   R3 le picker ajoute un contrôle en double                 → § 22 ROUGE ;
+ *   R4 ✕ retire la ligne sans retirer le contrôle             → § 22 ROUGE ;
+ *   R5 ↑ ↓ ne réordonne que l'affichage (pas draft.controls)   → § 22 ROUGE ;
+ *   R6 l'id technique est réaffiché                            → § 22 ROUGE ;
+ *   R7 un bouton devient inerte (Ajouter sans handler / disabled muet) → § 22 ROUGE ;
+ *   R8 Réinitialiser vide AUSSI les lignes                     → § 22 ROUGE ;
+ *   R9 la confirmation de fermeture est supprimée              → § 22 ROUGE ;
+ *   R10 deux lignes dépliées à la fois                        → § 22 ROUGE.
+ */
+console.log("22. P-UI2 : accordéon + picker, 0 curseur à l'ouverture, pastilles, ↑ ↓ ✕, confirmation");
+{
+  const savedConfirm = window.confirm;
+  window.confirm = () => true;
+  state.editorPreviewDebounceMs = 5;
+  state.editorWorkerFactory = null;
+  state.editor.worker = null;
+  state.editor.workerBroken = false;
+
+  // ── (a) Média SANS édition : 0 curseur affiché, 0 ligne ──────────────────
+  const plain = state.collection.at(1);   // média 2 : édition supprimée en § 12
+  ok(AppGallery.openEditor(plain), "éditeur ouvert sur un média SANS édition");
+  await settle(16);
+  eq(state.editor.draft && state.editor.draft.controls.length, 0, "brouillon vide");
+  eq(state.editor.active.length, 0, "R1 : ed.active est VIDE (aucune ligne d'office)");
+  const host = byId("gallery-editor-controls");
+  eq(host.querySelectorAll("[data-control-type]").length, 0, "R1 : 0 ligne dans le rail à l'ouverture");
+  eq(host.querySelectorAll("input[type=range]").length, 0, "R1 : 0 curseur affiché à l'ouverture");
+  ok(/Ajouter un réglage/.test(host.textContent), "le rail invite à ajouter un réglage");
+  const addBtn = () => host.querySelector('[data-editor-action="add-control"]');
+  ok(!!addBtn(), "bouton « ＋ Ajouter un réglage » présent");
+  eq(addBtn().disabled, false, "R7 : bouton actif quand des réglages restent à ajouter");
+  ok(/ajouter/i.test(addBtn().title), "R7 : title explique : " + addBtn().title);
+  eq(addBtn().getAttribute("aria-expanded"), "false", "picker replié au départ");
+  eq(state.editor.openRow, "", "aucune ligne dépliée");
+
+  // ── (b) Picker 2 colonnes : clic Ajouter → famille → item ──────────────────
+  addBtn().dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  await settle(2);
+  const picker = () => host.querySelector("[data-editor-picker]");
+  ok(!!picker(), "le picker s'ouvre au clic sur Ajouter");
+  eq(addBtn().getAttribute("aria-expanded"), "true", "aria-expanded suit l'ouverture");
+  const fam = (k) => picker().querySelector('[data-picker-family="' + k + '"]');
+  const item = (t) => picker().querySelector('[data-picker-item="' + t + '"]');
+  ok(!!fam("basic") && !!fam("color") && !!fam("effects"),
+    "3 familles issues de CONTROLS_EXPORT.controls[].category");
+  ok(/Essentiels/.test(fam("basic").textContent) && /Couleur/.test(fam("color").textContent)
+    && /Effets/.test(fam("effects").textContent), "libellés FR des familles (Essentiels / Couleur / Effets)");
+  eq(picker().querySelectorAll("[data-picker-family]").length, 3, "colonne 1 : les 3 familles");
+  eq(state.editor.picker.family, "basic", "la première famille est active à l'ouverture");
+  fam("effects").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  await settle(2);
+  eq(state.editor.picker.family, "effects", "la famille cliquée devient la famille active");
+  ok(!!item("blur") && !!item("sharpen"), "colonne 2 : les items de la famille Effets");
+  eq(item("blur").disabled, false, "item non affiché : cliquable");
+  ok(/Ajouter le réglage/i.test(item("blur").title), "R7 : title de l'item : " + item("blur").title);
+  item("blur").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  await settle(4);
+  eq(state.editor.active.join(","), "blur", "la ligne est ajoutée au rail (ed.active)");
+  eq(state.editor.draft.controls.length, 0, "ajouter une ligne ne salit PAS le brouillon");
+  eq(state.editor.dirty, false, "brouillon propre après ajout d'une ligne");
+  eq(state.editor.openRow, "blur", "la nouvelle ligne est dépliée");
+  eq(state.editor.picker.open, false, "le picker se referme après l'ajout");
+  eq(host.querySelectorAll("[data-control-type]").length, 1, "une ligne dans le rail");
+
+  const card = (t) => host.querySelector('[data-control-type="' + t + '"]');
+  const bodyOf = (t) => card(t).querySelector(".gallery-editor-control-body");
+  const openRows = () => Array.from(host.querySelectorAll("[data-control-type]"))
+    .filter((c) => !c.querySelector(".gallery-editor-control-body").classList.contains("hidden"));
+
+  // ── (c) Bornes du curseur ajouté = CONTROLS_EXPORT × displayScale ─────────
+  {
+    const defBlur = window.HolafImageEditor.CONTROLS_EXPORT.controls.find((d) => d.id === "blur");
+    const sc = defBlur.displayScale || 1;
+    const input = card("blur").querySelector('input[data-edit-type="blur"]');
+    ok(!!input, "curseur de la ligne ajoutée présent (data-edit-type inchangé)");
+    eq(Number(input.min), defBlur.min * sc, "min = CONTROLS_EXPORT × displayScale");
+    eq(Number(input.max), defBlur.max * sc, "max = CONTROLS_EXPORT × displayScale");
+    eq(Number(input.step), defBlur.step * sc, "pas = CONTROLS_EXPORT × displayScale");
+    eq(bodyOf("blur").classList.contains("hidden"), false, "le corps de la ligne ajoutée est visible");
+    eq(card("blur").querySelector('[data-control-toggle="blur"]').getAttribute("aria-expanded"),
+      "true", "aria-expanded=true sur la ligne dépliée");
+  }
+
+  // ── (d) UNE SEULE ligne dépliée à la fois (R10) ────────────────────────────
+  addBtn().dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  await settle(2);
+  fam("basic").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  await settle(2);
+  item("brightness").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  await settle(4);
+  eq(state.editor.active.join(","), "blur,brightness", "deux lignes : blur puis brightness");
+  eq(openRows().length, 1, "R10 : une SEULE ligne dépliée à la fois");
+  eq(openRows()[0].getAttribute("data-control-type"), "brightness", "c'est la dernière ajoutée");
+  eq(Array.from(host.querySelectorAll("[data-control-toggle]"))
+    .filter((t) => t.getAttribute("aria-expanded") === "true").length, 1,
+    "un seul aria-expanded=true dans tout le rail");
+  eq(bodyOf("blur").classList.contains("hidden"), true, "l'autre ligne est repliée (classe hidden)");
+  ok(!!card("blur").querySelector('input[data-edit-type="blur"]'),
+    "repliée : ses <input> restent dans le DOM (sélecteurs historiques vivants)");
+  // Déplier l'autre ligne referme la première.
+  card("blur").querySelector('[data-control-toggle="blur"]')
+    .dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  await settle(2);
+  eq(openRows().length, 1, "R10 : toujours une seule ligne dépliée après clic sur l'autre");
+  eq(openRows()[0].getAttribute("data-control-type"), "blur", "la ligne cliquée est dépliée");
+  eq(state.editor.openRow, "blur", "ed.openRow suit le clic");
+
+  // ── (e) Pastilles : seulement les bandes ≠ neutre (R2) ──────────────────
+  {
+    const brightAll = host.querySelector('input[data-edit-type="brightness"][data-edit-zone="all"]');
+    brightAll.value = "150";
+    brightAll.dispatchEvent(new window.Event("input", { bubbles: true }));
+    await settle(4);
+    const chips = () => Array.from(card("brightness").querySelectorAll(".gallery-editor-chip"));
+    eq(chips().length, 1, "R2 : une SEULE pastille — la bande modifiée");
+    eq(chips()[0].getAttribute("data-chip-zone"), "all", "pastille de la bande « all »");
+    eq(chips()[0].textContent, "150", "la pastille porte la valeur AFFICHÉE (150 = 1.5 × 100)");
+    ok(/Toutes les zones : 150/.test(chips()[0].title), "title lisible : " + chips()[0].title);
+    eq(card("brightness").querySelectorAll('.gallery-editor-chip[data-chip-zone="shadows"]').length, 0,
+      "R2 : aucune pastille pour une bande restée au neutre (Ombres)");
+    ok(/1 \/ 4/.test(card("brightness").querySelector(".gallery-editor-control-count").textContent),
+      "compteur : 1 bande modifiée sur 4");
+    eq(state.editor.draft.controls.map((c) => c.type).join(","), "brightness",
+      "seul le réglage NON NEUTRE entre dans le brouillon");
+    eq(host.querySelector('input[data-edit-type="brightness"][data-edit-zone="all"]'), brightAll,
+      "le curseur n'est PAS remplacé pendant le mouvement (focus et défilement préservés)");
+    // Pastille d'un réglage SPATIAL (une valeur, avec son unité).
+    const blurInput = card("blur").querySelector('input[data-edit-type="blur"]');
+    blurInput.value = "8";
+    blurInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    await settle(4);
+    const bchips = Array.from(card("blur").querySelectorAll(".gallery-editor-chip"));
+    eq(bchips.length, 1, "pastille du réglage spatial modifié");
+    eq(bchips[0].textContent, "8px", "valeur + unité de la brique");
+    eq(state.editor.draft.controls.map((c) => c.type).join(","), "brightness,blur",
+      "les deux réglages non neutres sont dans le brouillon");
+    // Helper PUR : chips = une entrée par bande, `on` = valeur ≠ neutre.
+    const defB = window.HolafImageEditor.CONTROLS_EXPORT.controls.find((d) => d.id === "brightness");
+    const pure = AppGallery.editorControlChips(defB,
+      { id: "c_b", type: "brightness", zones: { all: 1.5, shadows: 1, midtones: 1, highlights: 1 } });
+    eq(pure.length, 4, "editorControlChips : une entrée par bande (zoneKeys)");
+    eq(pure.filter((c) => c.on).length, 1, "une seule bande non neutre");
+    eq(pure[0].value, 150, "valeur affichée = modèle × displayScale");
+    eq(AppGallery.editorControlChips(defB, null).filter((c) => c.on).length, 0,
+      "sans contrôle : tout est neutre, aucune pastille");
+  }
+
+  // ── (f) ↑ ↓ : réordonne ed.active ET draft.controls (R5, avant les masques) ─
+  {
+    // Un masque dans le brouillon : les réglages doivent rester AVANT lui.
+    state.editor.draft.controls.push({ id: "m_1", type: "mask", value: 0 });
+    eq(state.editor.active.join(","), "blur,brightness", "prérequis : ordre du rail");
+    host.querySelector('[data-control-move="up"][data-control-move-type="brightness"]')
+      .dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    await settle(2);
+    eq(state.editor.active.join(","), "brightness,blur", "↑ : ed.active réordonné");
+    eq(state.editor.draft.controls.map((c) => c.type).join(","), "brightness,blur,mask",
+      "R5 : l'ordre de draft.controls suit — et le masque reste EN DERNIER");
+    eq(state.editor.dirty, true, "réordonner change le document → brouillon modifié");
+    // Bornes : désactivé = EXPLIQUÉ (R7 : jamais un bouton muet).
+    const upFirst = host.querySelector('[data-control-move="up"][data-control-move-type="brightness"]');
+    eq(upFirst.disabled, true, "↑ désactivé sur la première ligne");
+    ok(/premier/i.test(upFirst.title), "R7 : title explique : " + upFirst.title);
+    const downLast = host.querySelector('[data-control-move="down"][data-control-move-type="blur"]');
+    eq(downLast.disabled, true, "↓ désactivé sur la dernière ligne");
+    ok(/dernier/i.test(downLast.title), "R7 : title explique : " + downLast.title);
+    // ↓ sur brightness : retour à l'ordre de départ.
+    host.querySelector('[data-control-move="down"][data-control-move-type="brightness"]')
+      .dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    await settle(2);
+    eq(state.editor.active.join(","), "blur,brightness", "↓ : ed.active revient à l'ordre initial");
+    eq(state.editor.draft.controls.map((c) => c.type).join(","), "blur,brightness,mask",
+      "↓ : draft.controls suit aussi");
+    state.editor.draft.controls = state.editor.draft.controls.filter((c) => c.type !== "mask");
+  }
+
+  // ── (g) ✕ retire la ligne ET le contrôle du brouillon (R4) ────────────────
+  {
+    const callsBefore = calls.length;
+    state.editor.dirty = false;
+    host.querySelector('[data-control-remove="blur"]')
+      .dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    await settle(4);
+    eq(state.editor.active.join(","), "brightness", "la ligne est retirée du rail");
+    ok(!card("blur"), "la ligne n'est plus dans le DOM");
+    eq(state.editor.draft.controls.some((c) => c.type === "blur"), false,
+      "R4 : le contrôle est aussi retiré du brouillon");
+    eq(state.editor.draft.controls.some((c) => c.type === "brightness"), true,
+      "les autres réglages sont conservés");
+    eq(state.editor.dirty, true, "✕ salit le brouillon (à enregistrer ou annuler)");
+    eq(calls.length, callsBefore, "✕ n'émet AUCUN appel serveur");
+  }
+
+  // ── (h) Item déjà ajouté : désactivé + expliqué, aucun doublon (R3) ────────
+  {
+    addBtn().dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    await settle(2);
+    fam("basic").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    await settle(2);
+    const already = item("brightness");
+    eq(already.disabled, true, "R3 : item déjà affiché → désactivé");
+    ok(/déjà ajouté/i.test(already.title), "R7 : title explique : " + already.title);
+    eq(item("contrast").disabled, false, "un item non affiché reste cliquable");
+    already.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    await settle(2);
+    eq(state.editor.active.join(","), "brightness", "R3 : aucun doublon dans ed.active");
+    eq(state.editor.draft.controls.filter((c) => c.type === "brightness").length, 1,
+      "R3 : aucun doublon dans draft.controls");
+    eq(AppGallery.editorAddControl("brightness"), false,
+      "R3 : editorAddControl refuse un type déjà présent");
+    eq(AppGallery.editorActiveTypes({ controls: [{ type: "blur" }, { type: "mask" },
+      { type: "blur" }, { type: "brightness" }] }).join(","), "blur,brightness",
+      "editorActiveTypes : hors masque, ordre du document, uniques");
+    // Item d'une autre famille : ajout par API (contrôle du désordre).
+    eq(AppGallery.editorAddControl("sharpen"), true, "editorAddControl ajoute un type absent");
+    eq(AppGallery.editorAddControl("inconnu"), false, "editorAddControl refuse un type inconnu");
+    AppGallery.editorRemoveControl("sharpen");
+    await settle(2);
+    eq(state.editor.active.join(","), "brightness", "retour à une seule ligne");
+  }
+
+  // ── (i) L'id technique n'est plus affiché (R6) ────────────────────────────
+  {
+    const railText = host.textContent;
+    eq(host.querySelectorAll(".gallery-editor-control-id").length, 0,
+      "R6 : aucun span.gallery-editor-control-id");
+    ok(!/brightness|midtones|pixelate|sharp\b/.test(railText),
+      "R6 : le texte du rail ne contient aucun id technique : " + railText.slice(0, 160));
+    const html = host.innerHTML;
+    ok(html.indexOf(">brightness<") === -1, "R6 : aucun noeud dont le TEXTE est l'id technique");
+    ok(html.indexOf("data-control-type=\"brightness\"") !== -1,
+      "mais l'id reste un ATTRIBUT technique (data-control-type)");
+  }
+
+  // ── (j) Section Masques : repliée par défaut, contenu toujours rendu ───────
+  {
+    const masksHost = byId("gallery-editor-masks");
+    const mToggle = () => masksHost.querySelector("[data-masks-toggle]");
+    ok(!!mToggle(), "bouton de section Masques présent");
+    eq(mToggle().getAttribute("aria-expanded"), "false", "section Masques REPLIÉE par défaut");
+    ok(/MASQUES \(0 \/ 8\)/.test(mToggle().textContent),
+      "titre « MASQUES (n / max) » : " + mToggle().textContent);
+    ok(/déplier/i.test(mToggle().title), "title explique : " + mToggle().title);
+    eq(masksHost.querySelector(".gallery-editor-masks-body").classList.contains("hidden"), true,
+      "corps des masques masqué (classe hidden)");
+    ok(!!masksHost.querySelector('[data-mask-add="1"]'),
+      "le contenu reste RENDU dans le DOM (Nouveau masque, feather, …)");
+    mToggle().dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    await settle(2);
+    eq(state.editor.masksOpen, true, "ed.masksOpen suit le clic");
+    eq(mToggle().getAttribute("aria-expanded"), "true", "dépliée : aria-expanded=true");
+    eq(masksHost.querySelector(".gallery-editor-masks-body").classList.contains("hidden"), false,
+      "corps des masques visible");
+    ok(/replier/i.test(mToggle().title), "title dit maintenant « replier » : " + mToggle().title);
+    mToggle().dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    await settle(2);
+    eq(state.editor.masksOpen, false, "repliée de nouveau");
+  }
+
+  // ── (k) Fermeture : confirmation si brouillon SALE (R9) ───────────────────
+  {
+    ok(state.editor.dirty, "prérequis : brouillon modifié");
+    const callsBefore = calls.length;
+    const asked = [];
+    window.confirm = (m) => { asked.push(String(m)); return false; };
+    byId("gallery-editor-close").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    await settle(6);
+    eq(asked.length, 1, "R9 : une confirmation est demandée à la fermeture d'un brouillon sale");
+    ok(/Fermer l'éditeur \? Les modifications non enregistrées seront perdues\./.test(asked[0]),
+      "R9 : message exact : " + asked[0]);
+    ok(!byId("gallery-editor").classList.contains("hidden"), "refus → le panneau reste ouvert");
+    eq(state.editor.open, true, "refus → état : éditeur ouvert");
+    eq(calls.length, callsBefore, "refus → AUCUNE requête");
+    // Échap suit exactement la même règle.
+    window.document.body.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle(4);
+    eq(asked.length, 2, "R9 : Échap demande aussi confirmation sur brouillon sale");
+    eq(state.editor.open, true, "refus (Échap) → toujours ouvert");
+    eq(calls.length, callsBefore, "refus (Échap) → aucune requête");
+    // Acceptation → fermé, sans requête.
+    window.confirm = () => true;
+    byId("gallery-editor-close").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    await settle(6);
+    ok(byId("gallery-editor").classList.contains("hidden"), "confirmation acceptée → panneau fermé");
+    eq(state.editor.open, false, "état : éditeur fermé");
+    eq(calls.length, callsBefore, "la fermeture n'émet aucune requête (aucun PUT implicite)");
+  }
+
+  // ── (l) Échap avec le picker ouvert : ferme le picker, panneau ouvert ─────
+  {
+    ok(AppGallery.openEditor(state.collection.at(1)), "réouverture sur un média sans édition");
+    await settle(16);
+    eq(state.editor.dirty, false, "brouillon propre : aucune confirmation attendue");
+    addBtn().dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    await settle(2);
+    eq(state.editor.picker.open, true, "picker ouvert");
+    window.document.body.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle(4);
+    eq(state.editor.picker.open, false, "Échap ferme D'ABORD le picker");
+    eq(state.editor.open, true, "le panneau reste ouvert");
+    eq(addBtn().getAttribute("aria-expanded"), "false", "aria-expanded du bouton Ajouter remis à false");
+    ok(!picker(), "le picker n'est plus rendu");
+    // Échap suivant : brouillon propre → ferme sans demander confirmation.
+    let asked = 0;
+    window.confirm = () => { asked += 1; return true; };
+    window.document.body.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle(6);
+    eq(asked, 0, "brouillon propre → aucune confirmation demandée");
+    eq(state.editor.open, false, "Échap ferme le panneau quand rien n'est modifié");
+  }
+
+  // ── (m) Réinitialiser GARDE les lignes (R8) ────────────────────────────────
+  {
+    ok(state.editor.open === false, "prérequis : panneau fermé");
+    AppGallery.openEditor(state.collection.at(1));
+    await settle(16);
+    AppGallery.editorAddControl("brightness");
+    await settle(2);
+    const bs = host.querySelector('input[data-edit-type="brightness"][data-edit-zone="all"]');
+    bs.value = "140";
+    bs.dispatchEvent(new window.Event("input", { bubbles: true }));
+    await settle(4);
+    eq(state.editor.draft.controls.map((c) => c.type).join(","), "brightness",
+      "prérequis : un contrôle non neutre dans le brouillon");
+    byId("gallery-editor-footer").querySelector('[data-editor-action="reset"]')
+      .dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    await settle(8);
+    eq(state.editor.draft.controls.length, 0, "Réinitialiser vide les contrôles du brouillon");
+    eq(state.editor.active.join(","), "brightness",
+      "R8 : Réinitialiser GARDE la ligne affichée (ed.active inchangé)");
+    eq(host.querySelectorAll("[data-control-type]").length, 1, "la ligne est toujours dans le rail");
+    eq(Number(host.querySelector('input[data-edit-type="brightness"][data-edit-zone="all"]').value), 100,
+      "son curseur est revenu au neutre (100)");
+    eq(card("brightness").querySelectorAll(".gallery-editor-chip").length, 0,
+      "plus aucune pastille : tout est au neutre");
+    AppGallery.closeEditor();
+    await settle(4);
+  }
+
+  window.confirm = savedConfirm;
+}
+
+/* ══ 23. P-UI3a : masques DESSINÉS SUR l'image affichée (overlay follower
+ *        du viewport + barre flottante des outils) ═══════════════════════
+ * Contrôles négatifs par mutation (harnais hors dépôt) :
+ *   S1 le zoom/pan ne fonctionne pas dans le masque (canDrag toujours false) → § 23 ROUGE ;
+ *   S2 la preview ne suit pas l'affichage réel (follower non enregistré)    → § 23 ROUGE ;
+ *   S3 overlay collé à (0,0) au lieu du letterbox (dérive dx×(1−s))          → § 23 ROUGE ;
+ *   S4 coordonnées divisées deux fois par le zoom (screenToImage)          → § 23 ROUGE ;
+ *   S5 un zoom déclenche un rendu                                          → § 23 ROUGE ;
+ *   S6 un bouton devient inerte (pinceau/gomme sans handler)              → § 23 ROUGE ;
+ *   S7 surface de dessin de nouveau séparée (aperçu masqué)               → § 15/23 ROUGE ;
+ *   S8 un id DOM non déclaré dans ADDED_IDS                              → test_gallery_layout ROUGE.
+ */
+console.log("23. P-UI3a : overlay follower du viewport, letterbox, barre flottante");
+{
+  state.editorPreviewDebounceMs = 5;
+  state.editorWorkerFactory = null;   // repli synchrone (déterministe)
+  state.editor.worker = null;
+  state.editor.workerBroken = false;
+
+  // ── Géométrie du viewport (jsdom n'a pas de layout) ────────────────────
+  const vpEl = byId("gallery-editor-viewport");
+  const imgEl = byId("gallery-editor-image");
+  const vpRect = { left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600, x: 0, y: 0, toJSON() {} };
+  vpEl.getBoundingClientRect = () => vpRect;
+  Object.defineProperty(vpEl, "clientWidth", { configurable: true, get: () => 800 });
+  Object.defineProperty(vpEl, "clientHeight", { configurable: true, get: () => 600 });
+  Object.defineProperty(imgEl, "offsetWidth", { configurable: true, get: () => 800 });
+  Object.defineProperty(imgEl, "offsetHeight", { configurable: true, get: () => 600 });
+  Object.defineProperty(imgEl, "offsetLeft", { configurable: true, get: () => 0 });
+  Object.defineProperty(imgEl, "offsetTop", { configurable: true, get: () => 0 });
+
+  // ── Banc : espionne addFollower / removeFollower autour de la VRAIE brique ──
+  const realVp23 = window.HolafViewport;
+  const follow = { created: [], add: [], remove: [], destroyed: 0 };
+  const maskWrap = byId("gallery-editor-mask-wrap");
+  let vp23 = null;
+  window.HolafViewport = {
+    version: realVp23.version,
+    create(container, opts) {
+      const inst = realVp23.create(container, opts);
+      follow.created.push({ container, opts });
+      const origAdd = inst.addFollower.bind(inst);
+      inst.addFollower = function (el) { follow.add.push(el); return origAdd(el); };
+      const origRemove = inst.removeFollower.bind(inst);
+      inst.removeFollower = function (el) { follow.remove.push(el); return origRemove(el); };
+      const origDestroy = inst.destroy.bind(inst);
+      inst.destroy = function () { follow.destroyed += 1; return origDestroy(); };
+      vp23 = inst;
+      return inst;
+    },
+  };
+
+  AppGallery.openEditor(state.collection.at(0));
+  await settle(16);
+  ok(follow.created.length === 1 && !!vp23, "viewport créé pour la session de dessin");
+
+  // Source d'aperçu 16×16 (gris 100) : dimensionne le masque.
+  const SRC = 16;
+  const srcRgba = new Uint8ClampedArray(SRC * SRC * 4);
+  for (let i = 0; i < SRC * SRC; i++) {
+    srcRgba[i * 4] = 100; srcRgba[i * 4 + 1] = 100; srcRgba[i * 4 + 2] = 100; srcRgba[i * 4 + 3] = 255;
+  }
+  state.editor.source = { status: "ready", w: SRC, h: SRC, scale: 1, error: "", reduced: null, rgba: srcRgba };
+  state.editor.sourceRev = (state.editor.sourceRev || 0) + 1;
+  state.editor.masks = {};
+  state.editor.draft = AppGallery.editorEmptyDraft();
+  state.editor.activeMaskId = null;
+  state.editor.dirty = false;
+  state.editor.maskTool = { size: 4, erase: false };
+  AppGallery.renderEditor();
+  await settle(6);
+
+  // ── (a) Section MASQUES repliée par défaut, barre flottante montée ─────
+  eq(state.editor.masksOpen, false, "la section MASQUES est repliée par défaut");
+  const rail = byId("gallery-editor-masks");
+  eq(rail.querySelector(".gallery-editor-masks-body").classList.contains("hidden"), true,
+    "son corps est masqué (display:none) tant qu'elle est repliée");
+  eq(rail.querySelector("[data-masks-toggle]").getAttribute("aria-expanded"), "false",
+    "aria-expanded à false");
+  const bar = byId("gallery-editor-mask-bar");
+  ok(!!bar.closest(".gallery-editor-stage"), "barre flottante dans .gallery-editor-stage");
+  eq(bar.closest("#gallery-editor-side"), null, "la barre flottante n'est PAS dans le rail");
+  eq(bar.closest("#gallery-editor-viewport"), null, "la barre flottante n'est pas dans le follower (jamais zoomée)");
+  ok(bar.classList.contains("hidden"), "barre masquée sans masque actif");
+  eq(maskWrap.parentNode, vpEl, "le follower vit DANS la boîte du viewport (même boîte que l'image)");
+
+  // ── (b) Création d'un masque : addFollower + barre flottante ────────────
+  const addBtn23 = () => rail.querySelector('[data-mask-add="1"]');
+  ok(!!addBtn23(), "bouton « Nouveau masque » présent dans le rail");
+  addBtn23().dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  await settle(6);
+  const maskId = state.editor.activeMaskId;
+  ok(!!maskId, "un masque est créé et activé");
+  const mask = state.editor.masks[maskId];
+  eq(mask.w, SRC, "limitation documentée : le masque est créé à la taille de la source d'aperçu");
+  eq(mask.h, SRC, "hauteur du masque = source d'aperçu (indépendante du zoom)");
+  ok(follow.add.indexOf(maskWrap) !== -1, "S2 : #gallery-editor-mask-wrap est enregistré comme FOLLOWER");
+  ok(!maskWrap.classList.contains("hidden"), "overlay de masque visible");
+  ok(!vpEl.classList.contains("hidden"), "S7 : l'aperçu reste affiché dessous (pas de surface exclusive)");
+  ok(!bar.classList.contains("hidden"), "barre flottante visible pour le masque actif");
+  ok(bar.querySelector("[data-mask-active-name]").textContent.indexOf(maskId) !== -1,
+    "la barre porte le nom du masque actif : " + bar.querySelector("[data-mask-active-name]").textContent);
+  eq(rail.querySelectorAll("[data-mask-tool]").length, 0, "aucun outil de dessin dans le rail (pas de doublon)");
+  eq(rail.querySelectorAll("input[data-mask-size]").length, 0, "aucun curseur de taille dans le rail");
+  eq(bar.querySelectorAll("[data-mask-tool]").length, 2, "pinceau + gomme dans la barre flottante");
+  ok(!!bar.querySelector("input[data-mask-size]"), "curseur de taille dans la barre flottante");
+
+  // ── (c) Les boutons de la barre AGISSENT (S6 : aucun bouton inerte) ────
+  const barBtn = (t) => bar.querySelector('[data-mask-tool="' + t + '"]');
+  ok(/gomme/i.test(barBtn("erase").title) && /pinceau/i.test(barBtn("brush").title),
+    "chaque outil de la barre porte un title explicite");
+  barBtn("erase").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  await settle(4);
+  eq(state.editor.maskTool.erase, true, "S6 : le bouton Gomme de la barre agit");
+  eq(barBtn("erase").getAttribute("aria-pressed"), "true", "aria-pressed suit l'outil actif");
+  barBtn("brush").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  await settle(4);
+  eq(state.editor.maskTool.erase, false, "S6 : le bouton Pinceau de la barre agit");
+  const sizeBar = bar.querySelector("input[data-mask-size]");
+  sizeBar.value = "4";
+  sizeBar.dispatchEvent(new window.Event("input", { bubbles: true }));
+  eq(state.editor.maskTool.size, 4, "le curseur de taille de la barre agit");
+  ok(!barBtn("brush").disabled && !barBtn("erase").disabled,
+    "aucun outil désactivé sans explication (jamais de bouton mort)");
+
+  // ── (d) Le follower suit le transform de l'image (même string) ──────────
+  const canvas23 = byId("gallery-editor-mask-canvas");
+  vp23.setScale(1);
+  const tf1 = imgEl.style.transform || "";
+  ok(/scale\(/.test(tf1), "le viewport applique un transform à l'image : " + tf1);
+  eq(maskWrap.style.transform, tf1, "S2 : le follower reçoit le MÊME transform que l'image (fit)");
+  vp23.setScale(2);
+  const tf2 = imgEl.style.transform || "";
+  ok(/scale\(2\)/.test(tf2), "setScale(2) : zoom appliqué à l'image : " + tf2);
+  eq(maskWrap.style.transform, tf2,
+    "S2 : MÊME style.transform que img#gallery-editor-image après vp.setScale(2)");
+
+  // ── (e) Letterbox : le canvas est posé DANS l'image, pas à (0,0) (S3) ───
+  vp23.setScale(1);
+  const L1 = AppGallery.editorMaskLayout();
+  ok(!!L1, "galleryEditorMaskLayout() rend la boîte du canvas dans le follower");
+  // 800×600 conteneur, image 16×16 en contain : 600×600 centrée → dx = 100, dy = 0.
+  eq(Math.round(L1.x), 100, "letterbox : dx = 100 (image centrée horizontalement)");
+  eq(Math.round(L1.y), 0, "letterbox : dy = 0");
+  eq(Math.round(L1.width), 600, "letterbox : largeur affichée 600");
+  eq(Math.round(L1.height), 600, "letterbox : hauteur affichée 600");
+  eq(canvas23.style.left, "100px", "S3 : canvas posé à left:dx (pas à 0)");
+  eq(canvas23.style.top, "0px", "canvas posé à top:dy");
+  eq(canvas23.style.width, "600px", "canvas large de la zone affichée");
+  eq(canvas23.style.height, "600px", "canvas haut de la zone affichée");
+  vp23.setScale(2);
+  eq(canvas23.style.left, "100px", "S3 : la boîte du canvas ne dérive PAS au zoom (dx×(1−s))") ;
+  eq(canvas23.style.width, "600px", "la boîte du canvas est invariante sous zoom");
+  // Géométrie SIMULÉE : s = 2 avec pan (tx, ty) non nuls.
+  const origRect = vp23.getImageRect.bind(vp23);
+  const origTr = vp23.getTransform.bind(vp23);
+  vp23.getImageRect = () => ({ x: 130, y: 170, width: 400, height: 300 });
+  vp23.getTransform = () => ({ scale: 2, tx: 30, ty: -10 });
+  AppGallery.editorMaskRelayout();
+  eq(canvas23.style.left, "50px", "s=2 : dx = (130 − 30) / 2 = 50");
+  eq(canvas23.style.top, "90px", "s=2 : dy = (170 + 10) / 2 = 90");
+  eq(canvas23.style.width, "200px", "s=2 : largeur = 400 / 2 = 200");
+  eq(canvas23.style.height, "150px", "s=2 : hauteur = 300 / 2 = 150");
+  vp23.getImageRect = origRect;
+  vp23.getTransform = origTr;
+
+  // ── (f) Peinture à zoom 2 : rect TRANSFORMÉ, coordonnées justes (S4) ────
+  vp23.setScale(2);
+  canvas23.getBoundingClientRect = () => ({
+    left: 100, top: 50, width: 32, height: 32, right: 132, bottom: 82, x: 100, y: 50, toJSON() {},
+  });
+  const EvCtor23 = window.PointerEvent || window.MouseEvent;
+  const mev23 = (type, x, y) => new EvCtor23(type, { bubbles: true, clientX: x, clientY: y });
+  const downT = window.PointerEvent ? "pointerdown" : "mousedown";
+  const moveT = window.PointerEvent ? "pointermove" : "mousemove";
+  const upT = window.PointerEvent ? "pointerup" : "mouseup";
+  const rendersBeforePaint = state.editor.liveRenders;
+  canvas23.dispatchEvent(mev23(downT, 104, 54));
+  await settle(2);
+  canvas23.dispatchEvent(mev23(upT, 104, 54));
+  await settle(4);
+  const p0 = state.editor.lastMaskPaint && state.editor.lastMaskPaint.points[0];
+  ok(!!p0, "un tracé a été enregistré");
+  eq(p0.x, 2, "S4 : clientX 104 → (104 − 100) × 16 / 32 = 2 (pas de double division par le zoom)");
+  eq(p0.y, 2, "S4 : clientY 54 → (54 − 50) × 16 / 32 = 2");
+  eq(mask.gray[2 * SRC + 2], 255, "pixel du masque (2,2) peint au zoom 2");
+  eq(mask.gray[0], 0, "pixel (0,0) intact : les coordonnées ne sont pas divisées deux fois");
+  eq(mask.gray[15 * SRC + 15], 0, "pixel éloigné intact");
+  ok(state.editor.liveRenders - rendersBeforePaint >= 0,
+    "la peinture suit son propre chemin (rendu d'aperçu débouncé)");
+
+  // ── (g) canDrag : le canvas bloque le pan, le reste non (S1) ───────────
+  const cd = AppGallery.editorCanDrag;
+  eq(cd({ target: canvas23 }), false, "S1 : canDrag refuse le pan depuis le canvas du masque actif");
+  eq(cd({ target: imgEl }), true, "canDrag autorise le pan depuis l'image affichée");
+  eq(cd({ target: maskWrap }), true,
+    "canDrag autorise le pan depuis la bande letterbox du follower (transparente)");
+  eq(cd({ target: bar }), false, "canDrag refuse le pan depuis la barre flottante");
+  eq(cd({ target: barBtn("brush") }), false, "canDrag refuse le pan depuis un bouton de la barre");
+  eq(cd({ target: byId("gallery-editor-banner") }), false, "canDrag refuse le pan depuis le bandeau");
+  eq(typeof follow.created[0].opts.canDrag, "function", "l'option canDrag est bien passée à la brique");
+  eq(follow.created[0].opts.canDrag({ target: canvas23 }), false,
+    "S1 : la fonction passée à HolafViewport refuse le pan sur le canvas");
+  eq(follow.created[0].opts.canDrag({ target: imgEl }), true,
+    "S1 : … et l'autorise partout ailleurs (le pan reste utilisable)");
+  // Sans masque actif, le canvas ne bloque plus rien.
+  const savedActive = state.editor.activeMaskId;
+  state.editor.activeMaskId = null;
+  eq(cd({ target: canvas23 }), true, "sans masque actif, le canvas ne bloque pas le pan");
+  state.editor.activeMaskId = savedActive;
+
+  // ── (h) Molette en mode masque : zoom, follower synchro, AUCUN rendu (S5) ─
+  state.editor.liveRenders = 0;
+  const makeWheel23 = (deltaY, clientX, clientY) => {
+    const ev = typeof window.WheelEvent === "function"
+      ? new window.WheelEvent("wheel", { deltaY, clientX, clientY, bubbles: true, cancelable: true })
+      : new window.Event("wheel", { bubbles: true, cancelable: true });
+    if (ev.deltaY === undefined) ev.deltaY = deltaY;
+    if (ev.clientX === undefined) ev.clientX = clientX;
+    if (ev.clientY === undefined) ev.clientY = clientY;
+    return ev;
+  };
+  const sBefore = vp23.getScale();
+  for (let i = 0; i < 6; i++) vpEl.dispatchEvent(makeWheel23(-100, 400, 300));
+  ok(vp23.getScale() > sBefore * 1.5,
+    "S1 : la molette zoome ENCORE en mode masque (" + sBefore + " → " + vp23.getScale() + ")");
+  eq(maskWrap.style.transform, imgEl.style.transform,
+    "S2 : après zoom, le follower porte toujours le MÊME transform que l'image");
+  await sleep(30); await settle(6);
+  eq(state.editor.liveRenders, 0, "S5 : zoomer en mode masque ne déclenche AUCUN rendu d'aperçu");
+  eq(state.editor.masks[maskId].w, SRC, "le masque ne change pas de résolution au zoom");
+
+  // ── (i) Retrait du masque : follower détaché, barre masquée ─────────────
+  rail.querySelector('[data-mask-remove="' + maskId + '"]')
+    .dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  await settle(6);
+  eq(state.editor.activeMaskId, null, "plus de masque actif");
+  ok(follow.remove.indexOf(maskWrap) !== -1, "le follower est DÉTACHÉ quand le masque disparaît");
+  ok(maskWrap.classList.contains("hidden"), "overlay masqué");
+  ok(bar.classList.contains("hidden"), "barre flottante masquée");
+
+  // ── (j) Fermeture : removeFollower + destroy ───────────────────────────
+  addBtn23().dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  await settle(6);
+  ok(!!state.editor.activeMaskId, "un masque est de nouveau actif");
+  const removeBefore = follow.remove.length;
+  AppGallery.closeEditor(true);
+  await settle(6);
+  ok(follow.remove.slice(removeBefore).indexOf(maskWrap) !== -1,
+    "S2 : removeFollower appelé à la fermeture de l'éditeur");
+  ok(follow.destroyed >= 1, "le viewport est détruit à la fermeture");
+  ok(maskWrap.classList.contains("hidden"), "overlay masqué à la fermeture");
+  ok(bar.classList.contains("hidden"), "barre flottante masquée à la fermeture");
+  eq(maskWrap.style.transform || "", "", "le follower est rendu au repos (transform effacé)");
+
+  // ── (k) galleryBindMaskCanvas reste IDEMPOTENT si le canvas est recréé ──
+  AppGallery.openEditor(state.collection.at(0));
+  await settle(16);
+  state.editor.source = { status: "ready", w: SRC, h: SRC, scale: 1, error: "", reduced: null, rgba: srcRgba };
+  state.editor.sourceRev = (state.editor.sourceRev || 0) + 1;
+  state.editor.masks = {};
+  state.editor.draft = AppGallery.editorEmptyDraft();
+  state.editor.maskTool = { size: 4, erase: false };
+  AppGallery.editorAddMask();
+  await settle(4);
+  const id2 = state.editor.activeMaskId;
+  ok(!!id2, "second masque créé");
+  const oldCanvas = byId("gallery-editor-mask-canvas");
+  const fresh = oldCanvas.cloneNode(false);   // nouvel ÉLÉMENT : drapeau neuf
+  oldCanvas.parentNode.replaceChild(fresh, oldCanvas);
+  AppGallery.renderEditor();
+  AppGallery.renderEditor();   // deux rendus : ne doit PAS doubler les écouteurs
+  await settle(4);
+  eq(fresh.__galleryMaskBound, true, "le nouveau canvas est lié");
+  fresh.getBoundingClientRect = () => ({ left: 0, top: 0, width: 16, height: 16, right: 16, bottom: 16, x: 0, y: 0, toJSON() {} });
+  const gray2 = state.editor.masks[id2].gray;
+  fresh.dispatchEvent(mev23(downT, 4, 4));
+  fresh.dispatchEvent(mev23(moveT, 8, 4));
+  fresh.dispatchEvent(mev23(upT, 8, 4));
+  await settle(4);
+  eq(state.editor.lastMaskPaint.points.length, 2,
+    "écouteurs liés UNE SEULE fois sur le canvas recréé (appui + mouvement)");
+  eq(gray2[4 * SRC + 4], 255, "le tracé peint le masque actif (pinceau)");
+  AppGallery.closeEditor(true);
+  await settle(4);
+  window.HolafViewport = realVp23;   // retire l'espion du viewport
+}
+
+console.log("\n\u2705 test_gallery_editor (P3c + P3e + P-UI1 + P-UI2 + P-UI3a) : " + n + " assertions PASSENT");

@@ -917,52 +917,76 @@
     }
     .gallery-editor-state--error { color: #e11d48; }
     .gallery-editor-body { flex: 1; display: flex; min-height: 0; }
+    /* Stage = zone vue PLEIN ESPACE (le panneau reste pleine largeur) :
+       conteneur POSITIONNÉ du viewport (exigence HolafViewport). */
     .gallery-editor-stage {
+      position: relative;
       flex: 1;
       min-width: 0;
       min-height: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 14px;
       background: var(--bg-body);
-      overflow: auto;
+      overflow: hidden;
     }
-    .gallery-editor-preview {
+    /* VIEWPORT : HolafViewport applique le transform à l'<img> (content). */
+    .gallery-editor-viewport {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      cursor: grab;
+      touch-action: none;
+    }
+    .gallery-editor-viewport.hidden { display: none; }
+    .gallery-editor-viewport.is-dragging { cursor: grabbing; }
+    .gallery-editor-image {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      transform-origin: 0 0;
+      -webkit-user-drag: none;
+      user-select: none;
+    }
+    /* BANDEAU non bloquant : messages d'état serveur + « Réessayer ». */
+    .gallery-editor-banner {
+      position: absolute;
+      left: 50%;
+      top: 12px;
+      transform: translateX(-50%);
+      max-width: calc(100% - 24px);
       display: flex;
-      flex-direction: column;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: center;
       gap: 8px;
-      max-width: 100%;
-      max-height: 100%;
-    }
-    .gallery-editor-img {
-      max-width: 100%;
-      max-height: calc(100vh - 220px);
-      object-fit: contain;
-      background: var(--bg-body);
+      padding: 6px 12px;
       border: 1px solid var(--border);
-      border-radius: 8px;
-      -webkit-user-drag: none;
+      border-radius: 9999px;
+      background: rgba(0, 0, 0, 0.62);
+      color: var(--text-primary);
+      font-size: 11px;
+      z-index: 2;
+      pointer-events: auto;
     }
+    .gallery-editor-banner.hidden { display: none; }
+    .gallery-editor-banner .gallery-editor-retry { align-self: center; }
+    /* Note bas-gauche : état de l'aperçu LOCAL (non enregistré / réduit). */
+    .gallery-editor-live-note {
+      position: absolute;
+      left: 12px;
+      bottom: 10px;
+      margin: 0;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: rgba(0, 0, 0, 0.55);
+      font-size: 11px;
+      color: var(--text-secondary);
+      pointer-events: none;
+      z-index: 2;
+    }
+    .gallery-editor-live-note:empty { display: none; }
+    .gallery-editor-live-note--error { color: #e11d48; }
     .gallery-editor-preview-note { font-size: 11px; color: var(--text-secondary); margin: 0; }
     .gallery-editor-preview-note--error { color: #e11d48; }
-    .gallery-editor-live-wrap {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 8px;
-      max-width: 100%;
-    }
-    .gallery-editor-live-wrap.hidden { display: none; }
-    .gallery-editor-live {
-      max-width: 100%;
-      max-height: calc(100vh - 220px);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      background: var(--bg-body);
-    }
     .gallery-editor-slider-row {
       display: flex;
       align-items: center;
@@ -994,46 +1018,103 @@
     }
     .gallery-editor-action:disabled { opacity: 0.5; cursor: not-allowed; }
 
-    /* Masques au pinceau (P3c) : l'image d'origine sert de fond, le canvas
-       superpose la zone peinte (rouge semi-transparent). */
+    /* Masques au pinceau (P-UI3a) : l'overlay est un FOLLOWER du viewport
+       (même boîte de repos et même transform que l'image affichée) — il la
+       SURMONTE sans la masquer. Transparent hors du canvas, il ne vole pas
+       les évènements au pan de l'image ; seul le canvas les reçoit. */
     .gallery-editor-mask-wrap {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 8px;
-      max-width: 100%;
-    }
-    .gallery-editor-mask-wrap.hidden { display: none; }
-    .gallery-editor-mask-surface {
-      position: relative;
-      display: inline-block;
-      max-width: 100%;
-      line-height: 0;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      overflow: hidden;
-    }
-    .gallery-editor-mask-bg {
-      display: block;
-      max-width: 100%;
-      max-height: calc(100vh - 240px);
-      -webkit-user-drag: none;
-      user-select: none;
-    }
-    .gallery-editor-mask-canvas {
       position: absolute;
       inset: 0;
+      z-index: 1;
+      pointer-events: none;
+    }
+    .gallery-editor-mask-wrap.hidden { display: none; }
+    /* Le canvas est posé au LETTERBOX de l'image par le JS (left/top/width/
+       height en px, repère local du follower) : les valeurs ci-dessous ne sont
+       qu'un repli quand la géométrie du viewport n'est pas disponible. */
+    .gallery-editor-mask-canvas {
+      position: absolute;
+      left: 0;
+      top: 0;
       width: 100%;
       height: 100%;
       cursor: crosshair;
       touch-action: none;
+      pointer-events: auto;
     }
+    /* BARRE FLOTTANTE des outils de masque : haut-centre du stage, au-dessus du
+       viewport (jamais zoomée — elle vit HORS du follower). */
+    .gallery-editor-mask-bar {
+      position: absolute;
+      top: 8px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 2;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      max-width: calc(100% - 24px);
+      padding: 5px 10px;
+      border: 1px solid var(--border);
+      border-radius: 9999px;
+      background: rgba(0, 0, 0, 0.62);
+      color: var(--text-primary);
+      font-size: 11px;
+      pointer-events: auto;
+    }
+    .gallery-editor-mask-bar.hidden { display: none; }
+    /* Quand la barre flottante est là, le bandeau d'état descend d'un cran :
+       les deux messages restent lisibles (aucune superposition). */
+    .gallery-editor-stage.has-mask-bar .gallery-editor-banner { top: 46px; }
+    .gallery-editor-mask-bar-name {
+      max-width: 160px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 600;
+    }
+    /* Note du masque : bas-gauche du stage, au-dessus de la note d'aperçu. */
+    .gallery-editor-mask-note {
+      position: absolute;
+      left: 12px;
+      bottom: 34px;
+      margin: 0;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: rgba(0, 0, 0, 0.55);
+      font-size: 11px;
+      color: var(--text-secondary);
+      pointer-events: none;
+      z-index: 2;
+    }
+    .gallery-editor-mask-note:empty { display: none; }
     .gallery-editor-masks-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 6px;
+      width: 100%;
+      margin: 0;
+      padding: 4px 2px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
     }
+    .gallery-editor-masks-head:hover { background: var(--bg-body); }
+    .gallery-editor-masks-head:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .gallery-editor-masks-chevron { font-size: 11px; color: var(--text-secondary); }
+    .gallery-editor-masks-body {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .gallery-editor-masks-body.hidden { display: none; }
     .gallery-editor-masks-title {
       margin: 0;
       font-size: 12px;
@@ -1072,8 +1153,7 @@
       color: var(--text-secondary);
     }
     .gallery-editor-side {
-      width: 380px;
-      min-width: 320px;
+      width: 300px;
       flex-shrink: 0;
       border-left: 1px solid var(--border);
       padding: 12px;
@@ -1088,32 +1168,168 @@
     .gallery-editor-controls { display: flex; flex-direction: column; gap: 8px; }
     .gallery-editor-masks,
     .gallery-editor-footer { display: flex; flex-direction: column; gap: 8px; }
+    /* Pied COLLANT : les actions restent atteignables quand le rail défile. */
+    .gallery-editor-footer {
+      position: sticky;
+      bottom: 0;
+      margin-top: auto;
+      padding: 8px 0 2px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-panel-left);
+    }
     .gallery-editor-masks.hidden,
     .gallery-editor-footer.hidden { display: none; }
     .gallery-editor-control {
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 8px 10px;
+      padding: 6px 8px;
       background: var(--input-bg);
       display: flex;
       flex-direction: column;
       gap: 4px;
     }
-    .gallery-editor-control-head {
+    .gallery-editor-control.is-open { border-color: var(--accent); }
+    .gallery-editor-control-header {
       display: flex;
-      align-items: baseline;
-      gap: 6px;
+      align-items: center;
+      gap: 4px;
+    }
+    /* En-tête = BOUTON d'accordéon : pleine largeur, nom FR + pastilles. */
+    button.gallery-editor-control-head {
+      flex: 1 1 auto;
+      width: 100%;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 5px;
       flex-wrap: wrap;
       margin: 0;
+      padding: 2px 2px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
     }
-    .gallery-editor-control-pos {
+    button.gallery-editor-control-head:hover { background: var(--bg-panel-left); }
+    button.gallery-editor-control-head:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+    .gallery-editor-control.is-open button.gallery-editor-control-head { color: var(--accent); }
+    .gallery-editor-control-name { font-size: 12px; font-weight: 600; color: var(--text-primary); }
+    .gallery-editor-control-chips {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    /* Pastille d'une bande NON NEUTRE (les bandes neutres n'en ont pas). */
+    .gallery-editor-chip {
+      display: inline-flex;
+      align-items: center;
+      max-width: 92px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding: 1px 5px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
       font-size: 10px;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
+      line-height: 1.4;
+      font-variant-numeric: tabular-nums;
       color: var(--text-secondary);
     }
-    .gallery-editor-control-name { font-size: 12px; font-weight: 600; color: var(--text-primary); }
-    .gallery-editor-control-id { font-size: 10px; color: var(--text-secondary); }
+    .gallery-editor-chip--on {
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .gallery-editor-control-count {
+      font-size: 10px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-secondary);
+    }
+    .gallery-editor-control-count:empty { display: none; }
+    .gallery-editor-control-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      flex: 0 0 auto;
+    }
+    .gallery-editor-control-actions button {
+      width: 20px;
+      height: 20px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 11px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .gallery-editor-control-actions button:hover:not(:disabled) {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .gallery-editor-control-actions button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .gallery-editor-control-body {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .gallery-editor-control-body.hidden { display: none; }
+    /* PICKER d'ajout : 2 colonnes familles → items. */
+    .gallery-editor-add-control { width: 100%; }
+    .gallery-editor-picker-host.hidden { display: none; }
+    .gallery-editor-picker {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .gallery-editor-picker-families,
+    .gallery-editor-picker-items {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .gallery-editor-picker-family,
+    .gallery-editor-picker-item {
+      padding: 4px 6px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg-panel-left);
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 11px;
+      text-align: left;
+      cursor: pointer;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .gallery-editor-picker-family.is-active {
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .gallery-editor-picker-family:hover,
+    .gallery-editor-picker-item:hover:not([disabled]) { border-color: var(--accent); }
+    .gallery-editor-picker-item[disabled] { opacity: 0.5; cursor: not-allowed; }
+    .gallery-editor-picker-note {
+      margin: 0;
+      font-size: 10px;
+      line-height: 1.4;
+      color: var(--text-secondary);
+    }
     .gallery-editor-control-row {
       margin: 0;
       font-size: 11px;
