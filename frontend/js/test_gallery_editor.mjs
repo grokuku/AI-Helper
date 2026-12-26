@@ -87,6 +87,9 @@
 //   R8  Réinitialiser vide aussi les lignes                    → § 11/22 ROUGE ;
 //   R9  la confirmation de fermeture est supprimée               → § 22 ROUGE ;
 //   R10 deux lignes dépliées à la fois                          → § 22 ROUGE.
+// Visionneuse ÉDITÉE (§ 25) : correctif du dézoom impossible en plein écran.
+//   W3  un wrapper sans boîte (ou un calque dans le flux)        → § 25 ROUGE ;
+//   W4  `ctx.onReady({})` rappelé avant le chargement de l'image → § 25 ROUGE.
 import assert from "node:assert";
 import zlib from "node:zlib";
 import { readFileSync } from "node:fs";
@@ -3290,4 +3293,90 @@ console.log("24. P-UI3b : aperçu sans PNG/blob, masque vide, débounce, repli s
   }
 }
 
-console.log("\n\u2705 test_gallery_editor (P3c + P3e + P-UI1 + P-UI2 + P-UI3a + P-UI3b) : " + n + " assertions PASSENT");
+/* ══ 25. VISIONNEUSE ÉDITÉE : boîte de l'image + ready après chargement ══
+
+   Défaut signalé : « quand j'affiche en plein écran j'ai bien le dessin mais
+   je ne peux pas dézoomer correctement ». Cause racine : la visionneuse
+   enveloppait l'<img class="gallery-lightbox-img"> dans un
+   `div.gallery-lightbox-edited` qui n'avait AUCUNE règle CSS → boîte de taille
+   indéterminée → les `max-width/max-height: 100%` de l'image étaient ignorés
+   (image à sa taille NATURELLE) et HolafViewport (mode « content ») calculait
+   `fitScale = 1` → impossible de dézoomer sous 100 %. S'y ajoutait un
+   `ctx.onReady({})` émis AVANT le chargement de l'image.
+
+   Contrôles négatifs par mutation (harnais hors dépôt) :
+     W3 réintroduire un wrapper sans boîte (ou retirer la règle du calque)
+        → § 25 ROUGE ;
+     W4 rappeler `onReady({})` avant le chargement → § 25 ROUGE. */
+console.log("25. W3/W4 : visionneuse éditée — img sans boîte indéterminée, ready après load");
+{
+  const APP_CSS = readFileSync(join(FRONT, "css", "app.css"), "utf8");
+  // (a) Câblage : plus AUCUN wrapper, et les calques sont HORS FLUX.
+  ok(APP_GALLERY.indexOf("className = 'gallery-lightbox-edited'") === -1
+    && APP_GALLERY.indexOf('className = "gallery-lightbox-edited"') === -1,
+    "W3 : le wrapper `div.gallery-lightbox-edited` (sans aucune règle CSS) a disparu");
+  ok(!/querySelector\(["']\.gallery-lightbox-edited/.test(APP_GALLERY),
+    "W3 : plus aucun sélecteur sur `.gallery-lightbox-edited` dans le code de la galerie");
+  ok(/\.gallery-lightbox-status\s*\{[^}]*position:\s*absolute/.test(APP_CSS),
+    "W3 : le message d'état est un CALQUE hors flux (position: absolute), jamais un frère flex de l'img");
+  ok(/\.gallery-lightbox-retry\s*\{[^}]*position:\s*absolute/.test(APP_CSS),
+    "W3 : le bouton « Réessayer » est aussi hors flux");
+  ok(/\.gallery-lightbox-img\s*\{[^}]*max-width:\s*100%/.test(APP_CSS),
+    "la règle de boîte de l'image est toujours là (max-width/max-height 100%)");
+
+  // (b) Structure DOM réelle : l'img est un ENFANT DIRECT de la surface.
+  // Média 2 = média ÉDITÉ (les sections précédentes ont pu remettre ses
+  // drapeaux à zéro : on repart d'un item explicite, comme le fait la grille).
+  const edited = Object.assign({}, state.collection.at(1), {
+    has_edits: true, has_edition: true, has_project: false, thumb_rev: 3,
+  });
+  previewMode[2] = "ok";
+  const readies = [];
+  const off = state.lightbox.on("ready", (p) => readies.push(p));
+  state.lightboxIndex = -1;
+  await state.lightbox.openZoom(edited);
+  await settle(10);
+  const imgEdited = window.document.querySelector(".gallery-lightbox-img");
+  ok(!!imgEdited, "image rendue présente dans la visionneuse");
+  const surface = imgEdited.parentNode;
+  ok(!!surface && /holaf-lightbox-surface|holaf-lightbox-layer/.test(surface.className || ""),
+    "W3 : l'img est un enfant DIRECT de la surface (boîte définie 100%/100%) : "
+    + (surface && surface.className));
+  ok(!window.document.querySelector(".gallery-lightbox-edited"),
+    "W3 : aucun wrapper `.gallery-lightbox-edited` dans la visionneuse");
+  ok(!!surface.querySelector(".gallery-lightbox-status"),
+    "le message d'état reste présent (calque absolu, hors flux)");
+
+  // (c) W4 : aucune vue « prête » tant que l'image n'a pas RÉELLEMENT chargé.
+  eq(readies.length, 0,
+    "W4 : onReady n'est PAS appelé avant le chargement de l'image (payload d'image seulement au load)");
+  // Le chargement (jsdom ne charge pas les images) : on le simule.
+  Object.defineProperty(imgEdited, "naturalWidth", { value: 800, configurable: true });
+  Object.defineProperty(imgEdited, "naturalHeight", { value: 600, configurable: true });
+  ok(typeof imgEdited.onload === "function", "l'img porte un handler de chargement");
+  imgEdited.onload();
+  await settle(4);
+  ok(readies.length >= 1, "le load signale la vue prête");
+  const last = readies[readies.length - 1];
+  eq(last.payload && last.payload.width, 800, "les dimensions RÉELLES sont transmises (largeur)");
+  eq(last.payload && last.payload.height, 600, "les dimensions RÉELLES sont transmises (hauteur)");
+
+  // (d) Échec du rendu (503) : ready est bien signalé (jamais un spinner éternel).
+  state.lightbox.close();
+  await settle(4);
+  previewMode[2] = "fail";
+  readies.length = 0;
+  state.lightboxIndex = -1;
+  await state.lightbox.openZoom(edited);
+  await settle(10);
+  ok(readies.length >= 1, "échec terminal : la vue est signalée prête (message + Réessayer)");
+  ok(!!window.document.querySelector(".gallery-lightbox-retry"), "Réessayer proposé");
+  ok(!window.document.querySelector(".gallery-lightbox-edited"),
+    "W3 : le bouton est un calque de la surface, pas d'un wrapper");
+  state.lightbox.close();
+  previewMode[2] = "ok";
+  await settle(4);
+  if (typeof off === "function") off();
+}
+
+console.log("\n\u2705 test_gallery_editor (P3c + P3e + P-UI1 + P-UI2 + P-UI3a + P-UI3b + W3/W4) : " + n + " assertions PASSENT");

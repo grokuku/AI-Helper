@@ -620,6 +620,48 @@
       object-fit: contain;
       display: block;
     }
+    /* ÉDITION (miniPaint) dans la VISIONNEUSE : le message d'état et le bouton
+       « Réessayer » sont des CALQUES HORS FLUX (position: absolute, donc
+       invisibles pour la mise en page flex de `.holaf-lightbox-surface`).
+       Ils ne doivent JAMAIS être des FRÈRES FLEX de l'image : HolafViewport
+       mesure la boîte de l'image pour calculer son `fitScale` de départ, et
+       l'ancien wrapper `div.gallery-lightbox-edited` — qui n'avait aucune
+       règle CSS — donnait une boîte de taille indéterminée : les
+       `max-width/max-height: 100%` de l'image étaient ignorés (image rendue à
+       sa taille NATURELLE) et le dézoom sous 100 % devenait impossible. */
+    .gallery-lightbox-status {
+      position: absolute;
+      left: 50%;
+      /* 44 px sous le centre : le spinner de la brique (32 px) reste lisible
+         au-dessus du message au lieu de le recouvrir. */
+      top: calc(50% + 44px);
+      transform: translate(-50%, -50%);
+      max-width: 78%;
+      margin: 0;
+      padding: 8px 14px;
+      border-radius: 8px;
+      background: rgba(0, 0, 0, 0.65);
+      color: #fff;
+      font-size: 14px;
+      line-height: 1.35;
+      text-align: center;
+      pointer-events: none;
+    }
+    .gallery-lightbox-status--error { color: #fecaca; }
+    .gallery-lightbox-retry {
+      position: absolute;
+      left: 50%;
+      bottom: 15%;
+      transform: translateX(-50%);
+      padding: 6px 16px;
+      border: 1px solid rgba(255, 255, 255, 0.4);
+      border-radius: 8px;
+      background: rgba(30, 30, 30, 0.75);
+      color: #fff;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    .gallery-lightbox-retry:hover { background: rgba(60, 60, 60, 0.9); }
     /* Le PANNEAU D'INFOS reste SÉLECTIONNABLE (copie prompt/workflow) : la règle
        user-select:none ne porte que sur #gallery-grid, jamais sur cette zone.
        Règle explicite = garde-fou contre une future règle trop large. */

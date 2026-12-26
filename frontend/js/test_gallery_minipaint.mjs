@@ -26,7 +26,12 @@
 //      édition, active sinon, confirmation (window.confirm) AVANT le DELETE,
 //      `DELETE /api/media/<id>/edition` puis vignette révisée (V4/V5) ;
 //   9. un échec d'enregistrement REJETTE la promesse de `on_save` (U5) et un
-//      blob de type non accepté est refusé AVANT tout appel réseau.
+//      blob de type non accepté est refusé AVANT tout appel réseau ;
+//  10. PROJET À CALQUES (§ 18-22) : la réouverture repart du PROJET JSON
+//      (`GET /project` → `miniPaint.open`, W9), `on_save` envoie l'image ET le
+//      projet (`export({type:'JSON'})`, W5), le plafond projet est appliqué
+//      (W10), le repli `?image=` ne reçoit JAMAIS `/project`, et « Réinitialiser »
+//      efface aussi le projet (W7).
 import assert from "node:assert";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -144,12 +149,12 @@ const CAPS = {
 let items = [
   { id: 1, filename: "originale.png", kind: "image", ext: ".png", size: 100, width: 64, height: 64,
     created_at: "2025-01-01T00:00:00Z", subfolder: "shot1", thumb_available: true,
-    thumb_rev: 0, has_edits: false, has_edition: false, has_workflow: false, has_prompt: false,
-    source_media_id: null },
+    thumb_rev: 0, has_edits: false, has_edition: false, has_project: false,
+    has_workflow: false, has_prompt: false, source_media_id: null },
   { id: 3, filename: "clip.mp4", kind: "video", ext: ".mp4", size: 300, width: 640, height: 360,
     created_at: "2025-01-03T00:00:00Z", subfolder: "shot3", thumb_available: true,
-    thumb_rev: 0, has_edits: false, has_edition: false, has_workflow: false, has_prompt: false,
-    source_media_id: null },
+    thumb_rev: 0, has_edits: false, has_edition: false, has_project: false,
+    has_workflow: false, has_prompt: false, source_media_id: null },
 ];
 
 const IMG = items[0];   // image source (id 1)
@@ -158,6 +163,12 @@ const VID = items[1];   // vidéo (id 3)
 const calls = [];
 let editionMode = "ok";    // 'ok' | 'fail'
 let capsOverride = null;   // objet renvoyé à la place du bloc `minipaint`
+// PROJET À CALQUES : `GET /api/media/<id>/project`.
+let projectMode = "ok";    // 'ok' | 'absent'
+const projectFetchCount = {};
+const projectBlob = () => new window.Blob(
+  [JSON.stringify({ info: { width: 64, height: 64, version: "5.0.1" }, layers: [{ id: 1, name: "Calque 1", type: "image" }], data: [] })],
+  { type: "application/json" });
 
 function makeRes(status, body, blob) {
   return {
@@ -196,6 +207,9 @@ globalThis.fetch = async (url, opts) => {
     it.has_edition = true;
     it.thumb_rev = (it.thumb_rev || 0) + 1;
     it.thumb = "/api/media/" + it.id + "/thumbnail?v=" + it.thumb_rev;
+    // Le serveur efface le projet quand la part est absente.
+    const parts = (body && typeof body.get === "function") ? body : null;
+    it.has_project = !!(parts && parts.get && parts.get("project"));
     return makeRes(200, JSON.parse(JSON.stringify(it)));
   }
   // DELETE /api/media/<id>/edition : réinitialisation (retour à l'original).
@@ -203,9 +217,20 @@ globalThis.fetch = async (url, opts) => {
     const it = itemById(Number(editionWrite[1]));
     it.has_edits = false;
     it.has_edition = false;
+    it.has_project = false;
     it.thumb_rev = (it.thumb_rev || 0) + 1;
     it.thumb = "/api/media/" + it.id + "/thumbnail?v=" + it.thumb_rev;
     return makeRes(200, JSON.parse(JSON.stringify(it)));
+  }
+  // GET /api/media/<id>/project : PROJET À CALQUES miniPaint (JSON).
+  const projectRead = url.match(/\/api\/media\/(\d+)\/project$/);
+  if (projectRead) {
+    const id = parseInt(projectRead[1], 10);
+    projectFetchCount[id] = (projectFetchCount[id] || 0) + 1;
+    if (projectMode === "absent") {
+      return makeRes(404, { error: "Aucun projet à calques", code: "project_absent" });
+    }
+    return makeRes(200, null, projectBlob());
   }
   if (/\/api\/media\/\d+\/preview/.test(url)) {
     return makeRes(200, null, new window.Blob([new Uint8Array([137, 80, 78, 71, 9, 9])], { type: "image/png" }));
@@ -231,9 +256,17 @@ function makeFakeApi() {
   return {
     opened: [],
     on_save: null,
+    exportCalls: [],
     async open(source, options) {
       this.opened.push({ source, options });
       return undefined;
+    },
+    // Contrat 5.0.1 : `export({type:'JSON'})` → Promise<Blob application/json>
+    // (cf. `DocumentFile.encode` : « JSON » est un type de sortie supporté).
+    export(options) {
+      this.exportCalls.push(options);
+      if (exportProjectMode === "fail") return Promise.reject(new Error("export impossible"));
+      return Promise.resolve(projectBlob());
     },
   };
 }
@@ -247,6 +280,8 @@ function newPopupDocument(popup) {
 let popupMode = "ok";        // 'ok' | 'blocked'
 let lastPopup = null;
 const openCalls = [];
+// Comportement de `miniPaint.export({type:'JSON'})` : 'ok' | 'fail'.
+let exportProjectMode = "ok";
 
 window.open = (url, name, features) => {
   openCalls.push({ url, name, features });
@@ -824,6 +859,233 @@ console.log("17. Helpers purs (extension, validation, disponibilités, statut)")
   eq(AppGallery.editionStatusLabel({ has_edits: true, has_edition: false }),
     "Édition enregistrée — l'original est conservé", "statut de l'ancienne édition .edt");
   ok(AppGallery.minipaintWatchMs() >= 0, "période de surveillance exploitable");
+}
+
+/* ══ 18. PROJET À CALQUES : réouverture depuis le projet (mutant W9) ══════
+
+   Défaut signalé : « si je rouvre dans l'éditeur j'ai la modification
+   aplatie ». Cause : `on_save` ne livre que l'IMAGE plate et la source poussée
+   à la réouverture était `/preview` (le rendu plat). Le projet à calques
+   (`miniPaint.export({type:'JSON'})`, conservé en sidecar serveur) est
+   désormais la source PRIORITAIRE.
+
+   Contrôles négatifs par mutation :
+     W9  la source redevient /preview (projet ignoré) → § 18 ROUGE ;
+     W5  le projet n'est pas joint au PUT (part `project` absente) → § 19 ROUGE ;
+     W10 le plafond projet n'est pas appliqué → § 20 ROUGE ;
+     le repli `?image=` reçoit /project → § 21 ROUGE. */
+console.log("18. Réouverture : le PROJET À CALQUES est la source prioritaire (W9)");
+{
+  // Prépare un média qui porte édition ET projet.
+  const it = itemById(1);
+  it.has_edits = true;
+  it.has_edition = true;
+  it.has_project = true;
+  AppGallery.closeTool(true);
+  await settle(4);
+  popupMode = "ok";
+  projectMode = "ok";
+  projectFetchCount[1] = 0;
+  const before = calls.length;
+  eq(AppGallery.openTool(it), true, "openTool ouvre l'éditeur");
+  await settle(24);
+  const api = lastPopup.miniPaint;
+  eq(api.opened.length, 1, "miniPaint.open appelé une fois");
+  const src = api.opened[0].source;
+  ok(!!src, "une source est poussée dans l'outil");
+  // W9 : la source est le PROJET JSON, pas l'image édité plate.
+  eq(src.name, "originale.json", "W9 : la source porte le nom du PROJET (.json) : " + src.name);
+  eq(String(src.type || "").indexOf("json") !== -1, true,
+    "W9 : le type MIME est JSON (miniPaint détecte le JSON dessus) : " + src.type);
+  eq(api.opened[0].options.name, "originale.json",
+    "W9 : le NOM transmis à open() est celui du projet (.json)");
+  eq(projectFetchCount[1], 1, "GET /api/media/1/project demandé une fois");
+  const made = calls.slice(before);
+  eq(made.filter((c) => /\/api\/media\/1\/download/.test(c.url)).length, 0,
+    "W9 : l'original n'est pas téléchargé comme source");
+  // Le contenu poussé est bien le JSON du projet (pas une image).
+  const txt = await src.text();
+  ok(/"layers"/.test(txt), "W9 : la source contient le JSON du projet (tableau `layers`)");
+
+  // Sans projet : on retombe sur la VERSION ÉDITÉE (/preview) — mutant V7.
+  it.has_project = false;
+  AppGallery.closeTool(true);
+  await settle(4);
+  const before2 = calls.length;
+  eq(AppGallery.openTool(it), true, "openTool ouvre l'éditeur");
+  await settle(24);
+  const made2 = calls.slice(before2);
+  eq(made2.filter((c) => /\/api\/media\/1\/project/.test(c.url)).length, 0,
+    "has_project=false → AUCUNE requête /project (pas de 404 à l'ouverture)");
+  ok(made2.filter((c) => /\/api\/media\/1\/preview/.test(c.url)).length >= 1,
+    "sans projet : la version éditée (/preview) reste la source (V7)");
+  const src2 = lastPopup.miniPaint.opened[0].source;
+  eq(src2.name, "originale.png", "sans projet : nom d'image (extension d'origine)");
+  ok(String(src2.type || "").indexOf("image/") === 0,
+    "sans projet : la source est une IMAGE : " + src2.type);
+  eq(lastPopup.miniPaint.opened[0].options.name, "originale.png",
+    "sans projet : nom d'image transmis à open()");
+
+  // Projet devenu indisponible (404/503) : repli sur l'image, jamais d'échec sec.
+  it.has_project = true;
+  AppGallery.closeTool(true);
+  await settle(4);
+  projectMode = "absent";
+  const before3 = calls.length;
+  eq(AppGallery.openTool(it), true, "openTool ouvre l'éditeur malgré un projet indisponible");
+  await settle(24);
+  const made3 = calls.slice(before3);
+  ok(made3.filter((c) => /\/api\/media\/1\/preview/.test(c.url)).length >= 1,
+    "projet illisible → repli honnête sur la version éditée");
+  eq(state.minipaint.error, "", "aucune erreur affichée : l'éditeur s'ouvre quand même");
+  eq(lastPopup.miniPaint.opened[0].options.name, "originale.png",
+    "repli : nom d'image (pas de .json)");
+  projectMode = "ok";
+  AppGallery.closeTool(true);
+  await settle(4);
+}
+
+/* ══ 19. on_save : l'image ET le projet partent ensemble (mutant W5) ══════ */
+console.log("19. on_save : PUT /edition avec les DEUX parts (data + project) (W5)");
+{
+  const it = itemById(1);
+  it.has_edits = true;
+  it.has_edition = true;
+  it.has_project = true;
+  AppGallery.closeTool(true);
+  await settle(4);
+  popupMode = "ok";
+  exportProjectMode = "ok";
+  eq(AppGallery.openTool(it), true, "openTool ouvre l'éditeur");
+  await settle(24);
+  const api = lastPopup.miniPaint;
+  api.exportCalls.length = 0;
+  const before = calls.length;
+  const res = await api.on_save({ blob: pngBlob(), name: "originale.png" });
+  await settle(16);
+  ok(!!res, "on_save résout");
+  eq(api.exportCalls.length, 1, "W5 : miniPaint.export() demandé une fois");
+  eq(api.exportCalls[0] && api.exportCalls[0].type, "JSON",
+    "W5 : export({type:'JSON'}) — le seul format qui garde les calques (même sortie que « Save as JSON »)");
+  const put = calls.slice(before)
+    .filter((c) => /\/api\/media\/1\/edition$/.test(c.url) && c.method === "PUT")[0];
+  ok(!!put, "PUT /api/media/1/edition émis");
+  const dataPart = put.body.get("data");
+  const projPart = put.body.get("project");
+  ok(!!dataPart, "part `data` (image aplatie) présente");
+  ok(!!projPart, "W5 : part `project` (projet à calques) présente");
+  eq(projPart && projPart.name, "originale.json", "le projet est nommé comme le média, en .json");
+  ok(String(projPart && projPart.type).indexOf("json") !== -1,
+    "le projet part en application/json : " + (projPart && projPart.type));
+  eq(itemById(1).has_project, true, "l'item exposera has_project après l'enregistrement");
+  AppGallery.closeTool(true);
+  await settle(4);
+
+  // Échec de l'export du projet : on n'enregistre RIEN (pas de perte de calques
+  // en silence) et la promesse de on_save est rejetée.
+  exportProjectMode = "fail";
+  eq(AppGallery.openTool(it), true, "openTool ouvre l'éditeur");
+  await settle(24);
+  const api2 = lastPopup.miniPaint;
+  const beforeFail = calls.length;
+  let rejected = null;
+  try { await api2.on_save({ blob: pngBlob(), name: "originale.png" }); }
+  catch (e) { rejected = e; }
+  await settle(8);
+  ok(!!rejected, "U5 : la promesse de on_save est REJETÉE quand le projet n'a pas pu être exporté");
+  ok(/calques/i.test(rejected && rejected.message),
+    "le message explique (projet à calques) : " + (rejected && rejected.message));
+  eq(calls.slice(beforeFail).filter((c) => /\/edition$/.test(c.url)).length, 0,
+    "aucun PUT : l'ancien projet n'est pas effacé par un enregistrement incomplet");
+  exportProjectMode = "ok";
+  AppGallery.closeTool(true);
+  await settle(4);
+}
+
+/* ══ 20. Plafond du projet : refus AVANT l'envoi (mutant W10) ═════════════ */
+console.log("20. Plafond du projet à calques : refus local, message clair (W10)");
+{
+  ok(AppGallery.minipaintProjectMaxBytes === 64 * 1024 * 1024,
+    "plafond client = miroir du serveur (64 Mio)");
+  let err = null;
+  try {
+    AppGallery.minipaintValidateProject({ size: AppGallery.minipaintProjectMaxBytes + 1 });
+  } catch (e) { err = e; }
+  ok(!!err, "W10 : un projet au-dessus du plafond est REFUSÉ");
+  ok(/trop volumineux/i.test(err && err.message) && /calques/i.test(err && err.message),
+    "le message est explicite (projet à calques trop volumineux) : " + (err && err.message));
+  ok(/\d+ Mo/.test(err && err.message), "le plafond est annoncé en Mo : " + (err && err.message));
+  const small = { size: 10 };
+  eq(AppGallery.minipaintValidateProject(small), small,
+    "sous le plafond : le projet est rendu tel quel (aucune exception)");
+  eq(AppGallery.minipaintValidateProject(null), null, "aucun projet → null (rien à envoyer)");
+  eq(AppGallery.minipaintValidateProject({ size: 0 }), null, "projet vide → null");
+  // Intégration : la validation bloque l'upload AVANT tout appel réseau.
+  const it = itemById(1);
+  const before = calls.length;
+  let rejected = null;
+  try {
+    await AppGallery.minipaintUploadEdition({ blob: pngBlob(), name: "originale.png" }, it,
+      { size: AppGallery.minipaintProjectMaxBytes + 1 });
+  } catch (e) { rejected = e; }
+  await settle(4);
+  ok(!!rejected && /trop volumineux/i.test(rejected.message),
+    "W10 : l'upload est refusé avant l'envoi (aucun mégaoctet gaspillé)");
+  eq(calls.slice(before).filter((c) => /\/edition$/.test(c.url)).length, 0,
+    "W10 : aucun PUT émis");
+}
+
+/* ══ 21. Repli ?image= : JAMAIS l'URL /project ═══════════════════════════ */
+console.log("21. Repli ?image= (chemin A) : l'URL du média, jamais /project");
+{
+  // Version éditée SANS révision dans l'URL : le repli ?image= est alors
+  // possible (aucun caractère réservé) — c'est le cas qui prouve que l'URL
+  // transmise est bien l'IMAGE, jamais `/project`.
+  const it = { id: 1, filename: "originale.png", kind: "image", ext: ".png",
+    has_edits: true, has_edition: true, has_project: true, thumb_rev: 0 };
+  const url = AppGallery.minipaintSourceUrl(it);
+  ok(url.indexOf("/project") === -1, "W9 : l'URL du repli ?image= n'est JAMAIS /project : " + url);
+  eq(url, "/api/media/1/preview", "le repli ?image= reste la version éditée (image)");
+  eq(AppGallery.minipaintProjectUrl({ id: 1, has_project: true }), "/api/media/1/project",
+    "l'URL du projet est exposée à part");
+  eq(AppGallery.minipaintProjectUrl({ id: 1, has_project: false }), null,
+    "sans projet : aucune URL (aucun 404)");
+  eq(AppGallery.minipaintProjectUrl({ id: 1 }), null, "has_project absent → null");
+  // Chemin A réel : l'iframe ne reçoit que l'URL d'image.
+  popupMode = "blocked";
+  AppGallery.closeTool(true);
+  await settle(4);
+  eq(AppGallery.openTool(it), true, "repli overlay");
+  await settle(12);
+  removeFakeApi();
+  AppGallery.minipaintOnFrameLoad();
+  await settle(4);
+  const src = String(byId("gallery-minipaint-frame").src);
+  ok(src.indexOf("image=") !== -1, "le repli ?image= est utilisé : " + src);
+  ok(src.indexOf("/project") === -1, "W9 : le repli ?image= ne reçoit JAMAIS /project");
+  AppGallery.closeTool(true);
+  popupMode = "ok";
+  await settle(4);
+}
+
+/* ══ 22. Réinitialiser : le projet est effacé AUSSI (mutant W7) ══════════ */
+console.log("22. Réinitialiser : DELETE /edition efface aussi has_project (W7)");
+{
+  const it = itemById(1);
+  it.has_edits = true;
+  it.has_edition = true;
+  it.has_project = true;
+  await selectItem(1);
+  const before = calls.length;
+  const done = await AppGallery.resetEdits(it);
+  await settle(16);
+  eq(done, true, "réinitialisation effectuée");
+  ok(calls.slice(before).filter((c) => /\/api\/media\/1\/edition$/.test(c.url) && c.method === "DELETE")
+    .length >= 1, "DELETE /api/media/1/edition émis");
+  eq(itemById(1).has_project, false,
+    "W7 : le projet à calques est oublié côté client (la réouverture repart de l'original)");
+  AppGallery.closeTool(true);
+  await settle(4);
 }
 
 console.log("\n\u2705 test_gallery_minipaint : " + n + " assertions PASSENT");

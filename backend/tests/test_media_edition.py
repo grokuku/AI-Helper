@@ -25,6 +25,7 @@ Modèle verrouillé ici :
 
 import hashlib
 import io
+import os
 from pathlib import Path
 
 import media_render
@@ -569,3 +570,136 @@ def test_capabilities_exposent_toujours_minipaint(client, make_token, env):
     assert r.status_code == 200
     bloc = r.get_json()["minipaint"]
     assert set(bloc) == {"enabled", "url", "lang", "available", "formats"}
+
+
+# ── 9. MINIATURE PÉRIMÉE : clé de cache VERSIONNÉE (mutants W1 / W2) ───────
+#
+# Le défaut signalé : après une édition, la MINIATURE restait celle de
+# l'original (« si je fais un nouveau calque et que je dessine dedans, le dessin
+# n'est pas visible dans la miniature »). Cause racine : la clé du cache local
+# était ``sha1("<id>:<final_path>")`` — la MÊME pour l'original et pour toutes
+# ses éditions. La fraîcheur reposait donc entièrement sur un ``os.remove``
+# silencieux (``contextlib.suppress(OSError)``) : dès qu'il échouait (uid
+# différent, volume read-only…), l'ancienne vignette était SERVIE pour tous les
+# ``?v=N`` (200 + ETag neuf, octets périmés).
+
+def test_w1_cle_de_cache_de_vignette_porte_la_revision():
+    """MUTANT W1 : la clé locale DOIT changer quand ``thumb_rev`` change."""
+    row0 = {"id": 42, "final_path": "media/u/pic.png", "user_id": "u",
+            "thumb_rev": 0}
+    p0 = media_module._thumbnail_cache_path(row0, 256)
+    p1 = media_module._thumbnail_cache_path({**row0, "thumb_rev": 1}, 256)
+    p1b = media_module._thumbnail_cache_path({**row0, "thumb_rev": 1}, 256)
+    p2 = media_module._thumbnail_cache_path({**row0, "thumb_rev": 2}, 256)
+    assert p0 != p1, "W1 : la même clé pour l'original et l'édition → vignette périmée servie"
+    assert p1 != p2, "W1 : deux révisions doivent désigner deux fichiers"
+    assert p1 == p1b, "la clé reste stable pour une révision donnée"
+    # Rétro-compatibilité : à la révision 0, le nom HISTORIQUE est conservé
+    # (aucun fichier de cache existant n'est orphelin après la mise à jour).
+    assert os.path.basename(p0).endswith("_256.jpg")
+    assert os.path.basename(p1).endswith("_256_r1.jpg")
+
+
+def test_w1_purge_en_echec_ne_sert_pas_une_vignette_perimee(
+    client, make_token, env, monkeypatch, caplog
+):
+    """MUTANT W1 + W2 : purge qui ÉCHOUE → loguée ET vignette fraîche servie.
+
+    On rend ``os.remove`` inopérant sur le dossier de cache (comme un volume
+    read-only ou un uid différent) : l'ancien code servait alors l'image de
+    l'ORIGINAL indéfiniment. Ici, comme la révision fait partie du NOM du
+    fichier, un fichier NEUF est écrit et la vignette reflète l'édition.
+    """
+    import logging
+
+    headers = _headers(make_token, "ed-w1")
+    mid = _upload_raw(client, headers, _png((12, 34, 56)), filename="w1")
+    r0 = client.get(f"/api/media/{mid}/thumbnail?size=256", headers=headers)
+    assert r0.status_code == 200, r0.get_data(as_text=True)
+    thumb_original = r0.data
+
+    cache_dir = os.path.join(str(env["tmp"]), "thumbs")
+    real_remove = os.remove
+
+    def refuse_remove(path, *a, **kw):
+        # Seul le CACHE de vignettes est verrouillé : le reste (temporaires de
+        # génération) doit continuer de fonctionner.
+        if str(path).startswith(cache_dir):
+            raise OSError(30, "Read-only file system", str(path))
+        return real_remove(path, *a, **kw)
+
+    monkeypatch.setattr(media_module.os, "remove", refuse_remove)
+
+    with caplog.at_level(logging.WARNING, logger="routes.media"):
+        r = _put_edition(client, headers, mid, _png((240, 240, 20)))
+    assert r.status_code == 200, r.get_data(as_text=True)
+    # Le dossier de cache reste verrouillé (aucune purge possible) : c'est
+    # TOUT l'intérêt du test — la vignette doit être fraîche quand même.
+
+    # W2 : l'échec de purge n'est PAS avalé en silence.
+    assert "purge du cache de vignette échouée" in caplog.text, (
+        "W2 : l'échec de suppression doit être journalisé (contextlib.suppress "
+        "rendait la panne totalement muette)"
+    )
+
+    # W1 : la vignette suit l'édition malgré la purge en échec.
+    r1 = client.get(f"/api/media/{mid}/thumbnail?size=256", headers=headers)
+    assert r1.status_code == 200, r1.get_data(as_text=True)
+    assert r1.headers["ETag"] != r0.headers["ETag"], "l'ETag doit changer"
+    assert r1.data != thumb_original, (
+        "W1 : la vignette doit venir de la version ÉDITÉE, pas du cache périmé"
+    )
+    edition = _edition_row(mid)
+    source = str(env["tmp"] / "w1_source.png")
+    assert env["storage"].download(edition["storage_path"], source)
+    attendu = str(env["tmp"] / "w1_attendue.jpg")
+    assert media_module._generate_thumbnail("image", source, attendu, 256)
+    assert r1.data == Path(attendu).read_bytes()
+
+
+def test_filet_de_securite_vignette_anterieure_a_l_edition(client, make_token, env):
+    """Filet : un fichier de cache plus ANCIEN que ``updated_at`` est régénéré.
+
+    Défense en profondeur : même si le nom du fichier n'avait pas changé (fichier
+    écrit AVANT l'introduction de la révision, ou purge ET nom inchangés), une
+    vignette antérieure à la dernière écriture de l'édition n'est jamais servie.
+    """
+    headers = _headers(make_token, "ed-stale")
+    mid = _upload_raw(client, headers, _png((12, 34, 56)), filename="stale")
+    assert client.get(f"/api/media/{mid}/thumbnail?size=256", headers=headers).status_code == 200
+    assert _put_edition(client, headers, mid, _png((240, 240, 20))).status_code == 200
+    row = _row(mid)
+    # La vignette de la révision courante, écrite MAINTENANT…
+    r = client.get(f"/api/media/{mid}/thumbnail?size=256", headers=headers)
+    assert r.status_code == 200
+    frais = r.data
+    cache_path = media_module._thumbnail_cache_path(row, 256)
+    assert Path(cache_path).exists()
+    # … redevient PÉRIMÉE si on la vieillit (édition postérieure au fichier).
+    os.utime(cache_path, (1, 1))
+    r2 = client.get(f"/api/media/{mid}/thumbnail?size=256", headers=headers)
+    assert r2.status_code == 200
+    assert r2.data == frais
+    assert os.path.getmtime(cache_path) > 1, "le fichier local doit avoir été régénéré"
+
+
+def test_purge_des_vignettes_retire_toutes_les_revisions(client, make_token, env):
+    """Le ramasse-miettes couvre TOUTES les révisions, pas seulement la courante."""
+    headers = _headers(make_token, "ed-gc")
+    mid = _upload_raw(client, headers, _png(), filename="gc")
+    row = _row(mid)
+    # Dossier de cache de l'utilisateur.
+    cache_dir = os.path.dirname(media_module._thumbnail_cache_path(row, 256))
+    key = media_module._thumb_cache_key(row)
+    os.makedirs(cache_dir, exist_ok=True)
+    anciennes = [os.path.join(cache_dir, f"{key}_{size}_r{n}.jpg")
+                 for size in media_module.THUMB_SIZES for n in (1, 2)]
+    for p in anciennes:
+        Path(p).write_bytes(b"\xff\xd8\xff\xe0old")
+    # Un temporaire d'écriture en cours ne doit PAS être emporté.
+    temp = os.path.join(cache_dir, f"{key}_256_r3.jpg.tmp-abcdef.jpg")
+    Path(temp).write_bytes(b"\xff\xd8\xff\xe0tmp")
+    media_module._purge_thumb_cache_files(row)
+    for p in anciennes:
+        assert not Path(p).exists(), f"résidu de révision : {p}"
+    assert Path(temp).exists(), "un temporaire d'écriture ne doit jamais être purgé"

@@ -11,6 +11,12 @@ Flow (calqué sur ``routes/files.py``) :
   4. GET  /api/media/<id>/download → sert le média (propriétaire ou admin)
   4bis. GET /api/media/<id>/export   → sert une IMAGE reconvertie à la volée
                                       (PNG/JPG/WEBP/TIFF + ?quality=), sans cache
+  4ter. GET /api/media/<id>/preview  → aperçu AFFICHÉ (version éditée > rendu .edt >
+                                      original), toujours ``no-store``
+  4quater. PUT|DELETE /api/media/<id>/edition → VERSION ÉDITÉE (miniPaint) + PROJET
+                                      À CALQUES optionnel (sidecar JSON)
+  4quinquies. GET /api/media/<id>/project → PROJET À CALQUES miniPaint (JSON,
+                                      ``no-store``, 404 ``project_absent``)
   5. GET  /api/media/<id>/thumbnail → vignette (cache LOCAL persistant + navigateur)
   6. GET  /api/media/<id>/metadata → dimensions/durée/codec + prompt/workflow
   7. GET  /api/media               → liste paginée + filtres/tri (galerie)
@@ -179,6 +185,22 @@ EDIT_MASK_BYTES_MAX = image_edits.CONTROL_LIMITS["maxMaskBytes"]
 EDIT_MASKS_TOTAL_MAX = EDIT_MASK_BYTES_MAX * image_edits.CONTROL_LIMITS["maxMasks"]
 EDIT_MASK_SIDE_MAX = image_edits.CONTROL_LIMITS["maxMaskSide"]
 _EDIT_MASK_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+# ── PROJET À CALQUES miniPaint (sidecar JSON de la version éditée) ────
+# Le fichier édité (``edit/<base>_edited.<ext>``) est un rendu PLAT : une fois
+# enregistré, les calques sont perdus. Le PROJET miniPaint (export JSON de
+# ``miniPaint.export({type:'JSON'})``) est donc conservé à côté, dans le même
+# dossier ``edit/`` : ``edit/<base>_project.json``. Il permet de ROUVRIR
+# l'éditeur avec ses calques intacts (priorité projet > version éditée >
+# original) — l'original du média reste, lui, toujours intact.
+#
+# Plafond DÉDIÉ : un projet de calques pèse ≈ 1,33 × pixels × nombre de calques
+# (données d'image encodées en base64) — 12 Mpx ≈ 16 Mio par calque. La borne
+# est donc distincte de celle des médias (50 Go par défaut) : un projet
+# démesuré est refusé (413 ``edition_project_too_large``) plutôt que de gonfler
+# le stockage en silence.
+EDITION_PROJECT_DEFAULT_MAX = 64 * 1024 * 1024
+EDITION_PROJECT_EXT = ".json"
 
 # ── Tags média ────────────────────────────────────────────────────────
 # Un tag est une chaîne courte, normalisée (trim + espaces réduits), bornée
@@ -356,6 +378,22 @@ def _normalize_ext(ext):
     if ext and not ext.startswith("."):
         ext = "." + ext
     return ext
+
+
+def _get_edition_project_max():
+    """Taille maximale d'un PROJET À CALQUES miniPaint (octets).
+
+    Surchargeable par l'env ``AIH_EDITION_PROJECT_MAX`` (entier > 0), sinon
+    ``EDITION_PROJECT_DEFAULT_MAX`` (64 Mio). Valeur illisible/négative →
+    défaut (jamais de plafond nul ni négatif, qui refuserait tout).
+    """
+    try:
+        n = int(os.environ.get("AIH_EDITION_PROJECT_MAX", "0"))
+        if n > 0:
+            return n
+    except (TypeError, ValueError):
+        pass
+    return EDITION_PROJECT_DEFAULT_MAX
 
 
 def _validate_ext(kind, ext):
@@ -821,12 +859,19 @@ def _media_json(row, tag_rows=None):
     l'URL change, donc le navigateur redemande l'image au lieu de resservir
     l'ancienne version « immutable » de son cache. À ``thumb_rev = 0`` (jamais
     régénéré) l'URL est EXACTEMENT celle d'avant (aucun ``?v=``).
+
+    ``has_project`` dit si un PROJET À CALQUES miniPaint est conservé pour ce
+    média (``GET /api/media/<id>/project``) : c'est lui qui rend les calques à
+    la réouverture de l'éditeur, là où ``/preview`` ne sert que l'image plate.
     """
     media_id = row["id"]
     if tag_rows is None:
         tag_rows = _media_tags_rows(media_id)
     tags, tags_detail = _tags_payload(tag_rows)
     filename = f"{row['filename']}{row['ext']}" if row["filename"] else ""
+    # VERSION ÉDITÉE : lue UNE fois (même requête que ``has_edition``), et
+    # seulement quand ``has_edits`` est vrai — aucun coût sur le chemin nominal.
+    edition = _edition_row(media_id) if _media_has_edits(row) else None
     return {
         "id": media_id,
         "path": row["final_path"] or "",
@@ -848,7 +893,11 @@ def _media_json(row, tag_rows=None):
         # poussé comme source de la ré-édition ; l'original reste intact.
         # Requête supplémentaire UNIQUEMENT quand ``has_edits`` est vrai (cas
         # rare) : aucun coût sur le chemin nominal de la liste.
-        "has_edition": _has_edition(media_id) if _media_has_edits(row) else False,
+        "has_edition": edition is not None,
+        # PROJET À CALQUES miniPaint conservé (``GET /api/media/<id>/project``) :
+        # l'UI ne le demande que s'il existe (aucun 404 à l'ouverture), et c'est
+        # lui qui rend les calques à la ré-édition (sinon : rendu plat).
+        "has_project": bool(_edition_project_path(edition)),
         "kind": row["kind"],
         # Durée (ms) si ffprobe l'a renseignée (vidéo/audio), sinon None :
         # sert au visuel « vidéo » de repli (▶ + durée) côté UI.
@@ -1035,18 +1084,51 @@ def _thumb_cache_dir():
     return os.path.join(str(BASE_DIR), ".cache", "thumbnails")
 
 
-def _thumbnail_cache_path(row, size):
-    """Chemin ABSOLU LOCAL de la vignette (clé canonique stable).
+# Forme du NOM d'un fichier de vignette en cache : ``<sha1 24 hex>_<taille>``
+# puis, seulement à partir de la révision 1, ``_r<rev>`` (les fichiers écrits
+# avant l'introduction de la révision gardent leur nom historique, sans ``_r``).
+# Sert au ramasse-miettes : il ne doit JAMAIS confondre un temporaire
+# d'écriture (``…_r3.jpg.tmp-ab12cd.jpg``) avec une vignette publiée.
+_THUMB_CACHE_NAME_RE = re.compile(r"^(?P<key>[0-9a-f]{24})_(?P<size>\d+)(?:_r(?P<rev>\d+))?\.jpg$")
 
-    ``<cache>/<user>/<sha1(id:final_path)>_<size>.jpg`` — l'id et le
-    ``final_path`` garantissent l'unicité et l'invalidation naturelle si le
-    média change de chemin ; la taille fait partie de la clé (une variante par
-    couple média/taille). Le fichier vit en LOCAL (voir ``_thumb_cache_dir``),
-    jamais dans le storage : le lire ne coûte aucun accès SFTP.
+
+def _thumb_cache_key(row):
+    """Empreinte STABLE d'un média pour le cache local (``id`` + ``final_path``).
+
+    Couvre l'identité du média et son emplacement : si le fichier change de
+    chemin, la clé change (donc le fichier de cache aussi). Ne contient
+    VOLONTAIREMENT PAS la révision : celle-ci vit dans le NOM du fichier, à
+    côté de la clé (voir ``_thumbnail_cache_path``).
     """
-    key = hashlib.sha1(f"{row['id']}:{row['final_path'] or ''}".encode()).hexdigest()[:24]
+    return hashlib.sha1(
+        f"{row['id']}:{row['final_path'] or ''}".encode()
+    ).hexdigest()[:24]
+
+
+def _thumbnail_cache_path(row, size):
+    """Chemin ABSOLU LOCAL de la vignette — VERSIONNÉ par ``thumb_rev``.
+
+    ``<cache>/<user>/<sha1(id:final_path)>_<size>.jpg`` tant que la révision
+    vaut ``0`` (nom HISTORIQUE, à l'octet près) puis
+    ``…_<size>_r<rev>.jpg`` dès la première régénération.
+
+    POURQUOI la révision dans le NOM : la clé locale était auparavant la MÊME
+    pour l'original et pour toutes ses éditions (``sha1("<id>:<final_path>")``
+    ne bouge jamais). La fraîcheur reposait donc UNIQUEMENT sur la suppression
+    des fichiers par ``_invalidate_media_edits`` — un ``os.remove`` qui peut
+    échouer (uid différent, volume en lecture seule, montage réseau) et
+    laissait alors l'ancienne vignette SERVIE indéfiniment : la route
+    ``/thumbnail`` répondait 200 avec un ETag neuf et des octets périmés, pour
+    tous les ``?v=N``. Avec la révision dans le nom, un bump de ``thumb_rev``
+    désigne TOUJOURS un fichier neuf : la purge n'est plus qu'un
+    RAMASSE-MIETTES des anciennes révisions.
+    """
+    key = _thumb_cache_key(row)
+    rev = _thumb_rev(row)
+    suffix = f"_r{rev}" if rev else ""
     return os.path.join(
-        _thumb_cache_dir(), _sanitize_user_id(row['user_id']), f"{key}_{size}.jpg"
+        _thumb_cache_dir(), _sanitize_user_id(row['user_id']),
+        f"{key}_{size}{suffix}.jpg",
     )
 
 
@@ -1084,11 +1166,57 @@ def _thumb_url(row):
 def _thumb_cache_paths(row):
     """Chemins ABSOLUS LOCAUX des vignettes d'un média, TOUTES tailles.
 
-    Une entrée de cache par valeur de ``THUMB_SIZES`` (128/256/512) : la
-    régénération doit les retirer TOUTES, sinon une taille jamais redemandée
-    resservirait une image périmée depuis le disque local.
+    Chemins de la RÉVISION COURANTE de la ligne ``row`` (une entrée par valeur
+    de ``THUMB_SIZES`` : 128/256/512). Pour retirer AUSSI les révisions
+    antérieures, voir ``_purge_thumb_cache_files``.
     """
     return [_thumbnail_cache_path(row, size) for size in THUMB_SIZES]
+
+
+def _thumb_cache_variants(row, size):
+    """Fichiers de cache EXISTANTS d'un couple (média, taille), toutes révisions.
+
+    Couvre le nom historique (``<clé>_<taille>.jpg``) ET les noms versionnés
+    (``<clé>_<taille>_r<N>.jpg``) : un fichier écrit avant l'introduction de la
+    révision ne doit pas survivre à côté du nouveau. Les temporaires d'écriture
+    (``….tmp-xxxx.jpg``) ne correspondent pas au motif et sont laissés en paix
+    (une requête concurrente peut être en train d'écrire).
+    """
+    cache_dir = os.path.join(_thumb_cache_dir(), _sanitize_user_id(row['user_id']))
+    key = _thumb_cache_key(row)
+    found = []
+    try:
+        names = os.listdir(cache_dir)
+    except OSError:
+        return found
+    for name in names:
+        m = _THUMB_CACHE_NAME_RE.match(name)
+        if m and m.group('key') == key and m.group('size') == str(size):
+            found.append(os.path.join(cache_dir, name))
+    return found
+
+
+def _purge_thumb_cache_files(row):
+    """Retire du cache LOCAL les vignettes d'un média : toutes tailles, TOUTES révisions.
+
+    RAMASSE-MIETTES : la fraîcheur ne dépend plus de cette purge (la révision
+    fait partie du nom du fichier, donc un bump de ``thumb_rev`` désigne un
+    fichier neuf), mais un résidu disque doit rester diagnosticable — chaque
+    échec est journalisé (``logging.warning``), jamais avalé en silence.
+
+    Retourne la liste des chemins effectivement supprimés.
+    """
+    removed = []
+    for size in THUMB_SIZES:
+        for path in _thumb_cache_variants(row, size):
+            try:
+                os.remove(path)
+                removed.append(path)
+            except OSError as e:
+                logging.warning(
+                    "[media] purge du cache de vignette échouée (%s) : %s", path, e
+                )
+    return removed
 
 
 def _thumbnail_etag(row, size):
@@ -1187,6 +1315,47 @@ def _is_valid_jpeg(path):
         return False
 
 
+def _edition_updated_epoch(edition):
+    """Epoch UTC (secondes) de ``media_editions.updated_at``, ou ``None``.
+
+    SQLite ``CURRENT_TIMESTAMP`` rend « YYYY-MM-DD HH:MM:SS » **en UTC**, à la
+    seconde : la valeur est donc interprétée en UTC (jamais en heure locale).
+    Tolérant : ligne absente, colonne manquante (base non migrée) ou valeur
+    illisible → ``None`` (aucune comparaison possible, donc aucune péremption
+    déclarée à tort).
+    """
+    if edition is None:
+        return None
+    raw = str(_row_get(edition, 'updated_at', '') or '').strip()
+    if not raw:
+        return None
+    raw = raw.replace('T', ' ')[:19]
+    try:
+        stamp = datetime.strptime(raw, '%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        return None
+    return stamp.replace(tzinfo=timezone.utc).timestamp()
+
+
+def _thumb_cache_is_stale(thumb_path, edition):
+    """La vignette locale est-elle ANTÉRIEURE à la dernière édition du média ?
+
+    FILET DE SÉCURITÉ (le nom du fichier porte déjà la révision) : même si la
+    purge du cache avait échoué ET si le nom n'avait pas changé (fichier écrit
+    avant l'introduction de la révision), une vignette plus ancienne que
+    ``media_editions.updated_at`` ne doit JAMAIS être servie — elle est réputée
+    périmée et régénérée. Coût : un ``stat`` (aucun accès storage).
+    """
+    updated = _edition_updated_epoch(edition)
+    if updated is None:
+        return False
+    try:
+        mtime = os.path.getmtime(thumb_path)
+    except OSError:
+        return True
+    return mtime < updated
+
+
 def _ensure_thumbnail_file(row, size, thumb_path):
     """Prépare la vignette LOCALE (cache local → génération depuis le storage).
 
@@ -1212,20 +1381,36 @@ def _ensure_thumbnail_file(row, size, thumb_path):
     Aucune donnée sensible n'est journalisée (id + type + disponibilité des
     outils uniquement).
     """
+    # 0) Ligne d'édition lue UNE FOIS : elle sert au filet de sécurité de
+    #    fraîcheur (étape 1, ``updated_at`` vs mtime du cache) ET au choix de la
+    #    source de la vignette (étape 3bis).
+    edition = _edition_row(row["id"])
+
     # 1) Cache LOCAL déjà présent et VALIDE → servir directement (ZÉRO accès
     #    storage). Un fichier de taille > 0 mais NON-JPEG est une entrée
     #    corrompue ou un ancien marqueur d'échec mémorisé : on l'écarte et on
     #    régénère (auto-guérison, sans intervention manuelle).
+    #    FILET DE SÉCURITÉ : une vignette ANTÉRIEURE à la dernière écriture de
+    #    la version éditée est périmée (le nom du fichier porte la révision,
+    #    mais si la purge ET le nom avaient échoué, elle serait resservie).
     try:
         if os.path.isfile(thumb_path) and os.path.getsize(thumb_path) > 0:
-            if _is_valid_jpeg(thumb_path):
+            if not _is_valid_jpeg(thumb_path):
+                logging.warning(
+                    "[media] vignette de cache invalide (non-JPEG) — régénération : %s",
+                    thumb_path,
+                )
+                with contextlib.suppress(OSError):
+                    os.remove(thumb_path)
+            elif _thumb_cache_is_stale(thumb_path, edition):
+                logging.warning(
+                    "[media] vignette de cache antérieure à l'édition — régénération : %s",
+                    thumb_path,
+                )
+                with contextlib.suppress(OSError):
+                    os.remove(thumb_path)
+            else:
                 return thumb_path, None
-            logging.warning(
-                "[media] vignette de cache invalide (non-JPEG) — régénération : %s",
-                thumb_path,
-            )
-            with contextlib.suppress(OSError):
-                os.remove(thumb_path)
     except OSError:
         pass
 
@@ -1264,13 +1449,17 @@ def _ensure_thumbnail_file(row, size, thumb_path):
     storage = get_storage()
     src_rendered = None
     src_tmp = None
-    edition = _edition_row(row["id"])
     if edition is not None:
         src_tmp = os.path.join(
             TEMP_DIR,
             f"tedit_{row['id']}_{secrets.token_hex(4)}{edition['ext'] or ''}",
         )
         if not storage.download(edition["storage_path"], src_tmp):
+            # Le temporaire peut exister PARTIELLEMENT (téléchargement
+            # interrompu) : il est retiré ici, comme sur le chemin nominal.
+            with contextlib.suppress(OSError):
+                os.remove(src_tmp)
+            src_tmp = None
             with contextlib.suppress(OSError):
                 os.remove(tmp_out)
             logging.warning(
@@ -1303,6 +1492,11 @@ def _ensure_thumbnail_file(row, size, thumb_path):
     if src_rendered is None and src_tmp is None:
         src_tmp = os.path.join(TEMP_DIR, f"tsrc_{row['id']}{row['ext'] or ''}")
         if not storage.download(row["final_path"], src_tmp):
+            # Même garde que pour la version éditée : un temporaire partiel ne
+            # doit pas rester sur le disque local du backend.
+            with contextlib.suppress(OSError):
+                os.remove(src_tmp)
+            src_tmp = None
             with contextlib.suppress(OSError):
                 os.remove(tmp_out)
             logging.warning(
@@ -1975,14 +2169,23 @@ def _delete_edit_masks(storage, row, files):
 def _invalidate_media_edits(row):
     """Invalide le cache LOCAL de vignette après un changement d'édition.
 
-    La clé du cache local (``sha1('<id>:<final_path>')``) NE CONTIENT PAS
-    ``thumb_rev`` : incrémenter la révision ne suffit pas, il faut AUSSI
-    retirer les TROIS fichiers locaux (128/256/512), sinon l'ancienne vignette
-    resterait servie depuis le disque.
+    Depuis que le NOM du fichier de cache porte la révision
+    (``…_<taille>_r<rev>.jpg``), un bump de ``thumb_rev`` désigne de lui-même
+    un fichier NEUF : cette purge est un RAMASSE-MIETTES des révisions
+    antérieures (toutes tailles), plus le mécanisme de fraîcheur.
+
+    Un échec de suppression est JOURNALISÉ (``logging.warning``) et ne fait
+    jamais échouer la requête : il ne peut plus servir une vignette périmée,
+    mais un résidu disque doit rester diagnosticable (``contextlib.suppress``
+    rendait l'échec totalement muet).
     """
-    for path in _thumb_cache_paths(row):
-        with contextlib.suppress(OSError):
-            os.remove(path)
+    try:
+        _purge_thumb_cache_files(row)
+    except Exception:
+        logging.warning(
+            "[media] invalidation du cache de vignette échouée id=%s",
+            _row_get(row, 'id'), exc_info=True,
+        )
 
 
 # ── VERSION ÉDITÉE (édition rasterisée par l'outil externe miniPaint) ────────
@@ -2024,6 +2227,18 @@ def _has_edition(media_id):
     return _edition_row(media_id) is not None
 
 
+def _edition_project_path(edition):
+    """Chemin STORAGE du PROJET À CALQUES d'une ligne d'édition (``''`` si aucun).
+
+    Tolérant : ligne absente, colonne manquante (base non migrée) → ``''``, ce
+    qui signifie « aucun projet conservé ». Jamais d'exception : cette valeur
+    est lue sur le chemin d'affichage (``_media_json``).
+    """
+    if edition is None:
+        return ''
+    return str(_row_get(edition, 'project_path', '') or '')
+
+
 def _edition_file_ref(row, ext):
     """Référence relative de la version éditée : ``edit/<base>_edited.<ext>``.
 
@@ -2051,13 +2266,87 @@ def _edition_remote_path(row, ext):
 def _delete_edition_file(storage, edition):
     """Supprime du storage le fichier d'une version éditée (best-effort)."""
     path = (edition["storage_path"] if edition else "") or ""
+    return _delete_storage_path(storage, path, what="version éditée")
+
+
+def _delete_storage_path(storage, path, *, what="fichier"):
+    """Supprime un fichier du storage (best-effort, échec journalisé).
+
+    Retourne ``True`` seulement si le storage confirme la suppression. Un chemin
+    vide ne fait rien et rend ``False`` (rien à supprimer, ce n'est pas un
+    échec).
+    """
     if not path:
         return False
     try:
         return bool(storage.delete(path))
     except Exception:
-        logging.warning("[media] suppression de la version éditée échouée : %s", path)
+        logging.warning("[media] suppression de %s échouée : %s", what, path)
         return False
+
+
+def _edition_project_ref(row):
+    """Référence relative du PROJET miniPaint : ``edit/<base>_project.json``.
+
+    Même dossier ``edit/`` et même base que le fichier édité, avec un suffixe
+    distinct (``_project.json``) : aucun risque de collision avec
+    ``_edited.<ext>`` ni avec un masque (``_mask_<id>.png``).
+    """
+    base = _sanitize_filename(row["filename"] or f"media-{row['id']}")
+    return f"{EDIT_DIR_NAME}/{base}_project{EDITION_PROJECT_EXT}"
+
+
+def _edition_project_remote_path(row):
+    """Chemin STORAGE (relatif) du projet miniPaint de CE média.
+
+    Même confinement que ``_edition_remote_path`` : le fichier reste sous
+    ``<dossier du média>/edit/``. Lève ``ValueError`` si le chemin construit
+    n'est pas un relatif sain.
+    """
+    ref = _edition_project_ref(row)
+    media_dir = os.path.dirname(row["final_path"] or "")
+    rel = f"{media_dir}/{ref}" if media_dir else ref
+    _assert_safe_relpath(rel)
+    return rel
+
+
+def _serve_storage_blob(row, storage_path, *, ext, as_attachment,
+                        download_name, mimetype=None):
+    """Sert un fichier du storage (fichier temporaire éphémère, jamais durable).
+
+    Retourne la réponse Flask, ou ``None`` si le fichier est illisible depuis le
+    storage (l'appelant décide alors de l'erreur). Aucune copie durable : le
+    temporaire vit dans ``TEMP_DIR`` pour la durée de la réponse et est supprimé
+    à la fermeture (``call_on_close``), comme ``/download``. Toute réponse est
+    ``no-store`` (donnée utilisateur, jamais mise en cache).
+    """
+    storage = get_storage()
+    local_tmp = os.path.join(
+        TEMP_DIR, f"sv_{row['id']}_{secrets.token_hex(6)}{ext}"
+    )
+
+    def _cleanup_local_tmp():
+        with contextlib.suppress(Exception):
+            os.remove(local_tmp)
+
+    if not storage_path or not storage.download(storage_path, local_tmp):
+        _cleanup_local_tmp()
+        return None
+    try:
+        response = send_file(
+            local_tmp,
+            as_attachment=as_attachment,
+            download_name=download_name,
+            mimetype=mimetype or _MIME_BY_EXT.get(ext, "application/octet-stream"),
+            conditional=False,
+            max_age=0,
+        )
+    except Exception:
+        _cleanup_local_tmp()
+        raise
+    response.headers["Cache-Control"] = EXPORT_CACHE_CONTROL
+    response.call_on_close(_cleanup_local_tmp)
+    return response
 
 
 def _serve_edition(row, edition, *, as_attachment, download_name):
@@ -2068,34 +2357,12 @@ def _serve_edition(row, edition, *, as_attachment, download_name):
     temporaire vit dans ``TEMP_DIR`` pour la durée de la réponse et est supprimé
     à la fermeture (``call_on_close``), comme ``/download``.
     """
-    storage = get_storage()
-    ext = edition["ext"] or ""
-    local_tmp = os.path.join(
-        TEMP_DIR, f"ed_{row['id']}_{secrets.token_hex(6)}{ext}"
+    return _serve_storage_blob(
+        row, (edition["storage_path"] if edition else "") or "",
+        ext=(edition["ext"] if edition else "") or "",
+        as_attachment=as_attachment,
+        download_name=download_name,
     )
-
-    def _cleanup_local_tmp():
-        with contextlib.suppress(Exception):
-            os.remove(local_tmp)
-
-    if not storage.download(edition["storage_path"], local_tmp):
-        _cleanup_local_tmp()
-        return None
-    try:
-        response = send_file(
-            local_tmp,
-            as_attachment=as_attachment,
-            download_name=download_name,
-            mimetype=_MIME_BY_EXT.get(ext, "application/octet-stream"),
-            conditional=False,
-            max_age=0,
-        )
-    except Exception:
-        _cleanup_local_tmp()
-        raise
-    response.headers["Cache-Control"] = EXPORT_CACHE_CONTROL
-    response.call_on_close(_cleanup_local_tmp)
-    return response
 
 
 def _parse_bulk_ids(data):
@@ -2139,9 +2406,8 @@ def _purge_media_row(row):
     if row["final_path"]:
         with contextlib.suppress(Exception):
             removed_file = bool(storage.delete(row["final_path"]))
-    for size in THUMB_SIZES:
-        with contextlib.suppress(OSError):
-            os.remove(_thumbnail_cache_path(row, size))
+    # Toutes les tailles ET toutes les révisions (ramasse-miettes journalisé).
+    _purge_thumb_cache_files(row)
     # ALBUMS PUBLICS : retirer ce média des albums qui le référencent (manifest
     # réécrit, fichiers d'album supprimés) AVANT la suppression de la ligne — la
     # FK CASCADE effacerait sinon les liens sans permettre de réécrire le
@@ -2176,7 +2442,13 @@ def _purge_media_row(row):
     # ``media_editions`` disparaissent avec le média — aucun orphelin possible,
     # ni sur le storage ni en base (FK sans cascade).
     with contextlib.suppress(Exception):
-        _delete_edition_file(storage, _edition_row(row["id"]))
+        edition_row = _edition_row(row["id"])
+        _delete_edition_file(storage, edition_row)
+        # PROJET À CALQUES (sidecar JSON) : même sort que le fichier édité.
+        _delete_storage_path(
+            storage, _edition_project_path(edition_row),
+            what="projet à calques",
+        )
     conn = get_db()
     try:
         # SUPPRESSION DES TAGS : EXPLICITE (la cascade demandée vit ICI). Elle
@@ -3994,11 +4266,11 @@ def media_thumbnails_regenerate():
 
     Body : ``{"ids": [1,2,…]}`` **ou** ``{"all": true}`` (exclusif).
 
-    Effet par média : les fichiers de cache LOCAL des **trois** tailles
-    (``_thumb_cache_paths`` → 128/256/512) sont SUPPRIMÉS, et
-    ``media_files.thumb_rev`` est INCRÉMENTÉ. Aucune image n'est produite ici
-    (opération rapide, sans lecture du storage) : le prochain GET de la vignette
-    la régénère comme d'habitude (``_ensure_thumbnail_file``).
+    Effet par média : les fichiers de cache LOCAL des **trois** tailles et de
+    **toutes les révisions** (``_purge_thumb_cache_files`` → 128/256/512) sont
+    SUPPRIMÉS, et ``media_files.thumb_rev`` est INCRÉMENTÉ. Aucune image n'est
+    produite ici (opération rapide, sans lecture du storage) : le prochain GET
+    de la vignette la régénère comme d'habitude (``_ensure_thumbnail_file``).
 
     ⚠️ Pourquoi une RÉVISION (``thumb_rev``) et pas une simple suppression ?
     L'ETag était ``sha1("thumb:v1:‹id›:‹size›:‹final_path›")`` et l'URL
@@ -4085,11 +4357,11 @@ def media_thumbnails_regenerate():
                 candidates.append(row)
 
         for row in candidates:
-            # Toutes les TAILLES : une taille oubliée resservirait une image
-            # périmée depuis le disque local sans jamais repasser par ici.
-            for path in _thumb_cache_paths(row):
-                with contextlib.suppress(OSError):
-                    os.remove(path)
+            # Toutes les TAILLES et toutes les RÉVISIONS : la révision
+            # incrémentée ci-dessous désigne déjà un fichier neuf (le nom du
+            # cache la porte), la purge n'est qu'un ramasse-miettes — elle
+            # évite qu'un vieux fichier traîne sur le disque local.
+            _purge_thumb_cache_files(row)
             conn.execute(
                 "UPDATE media_files SET thumb_rev = thumb_rev + 1 WHERE id = ?",
                 (row['id'],),
@@ -4508,18 +4780,27 @@ def media_edition_put(media_id):
         médias arbitraires (vidéos de plusieurs Go, reprise possible).
       - ``ext`` (optionnel) : ``.png`` | ``.jpg`` | ``.jpeg`` | ``.webp`` —
         à défaut, déduite du nom du fichier envoyé puis du type MIME.
+      - ``project`` (fichier JSON, OPTIONNEL) : le PROJET À CALQUES miniPaint
+        (``miniPaint.export({type:'JSON'})``). Conservé tel quel sur le
+        storage dans ``edit/<base>_project.json`` → rouvrir l'éditeur repart
+        des CALQUES, pas du rendu aplati. ABSENT sur une ré-édition → l'ancien
+        projet est EFFACÉ (sinon il ne correspondrait plus au rendu).
 
     Validations (message FR + code stable, jamais un fichier douteux accepté) :
 
       - 400 ``edition_missing_file`` : aucun fichier ``data`` ;
       - 400 ``edition_ext_invalid`` : extension hors ``_EXT_BY_KIND['image']`` ;
       - 400 ``edition_invalid_image`` : Pillow n'arrive pas à lire l'image ;
+      - 400 ``edition_project_invalid`` : la part ``project`` n'est pas un JSON
+        de projet miniPaint (objet avec un tableau ``layers``) ;
       - 413 ``edition_too_large`` : au-delà de ``_get_max_media_size()`` ;
+      - 413 ``edition_project_too_large`` : projet au-delà de
+        ``_get_edition_project_max()`` (64 Mio par défaut) ;
       - 400 ``edition_not_image`` : le média n'est pas une image ;
       - 401/403/404 : les gardes habituelles (``_media_owner_guard``).
 
     Réponse : ``_media_json`` de la ligne média à jour (``has_edits``,
-    ``has_edition``, ``thumb_rev``, ``thumb``).
+    ``has_edition``, ``has_project``, ``thumb_rev``, ``thumb``).
     """
     guard = _login_required()
     if guard:
@@ -4557,9 +4838,76 @@ def media_edition_put(media_id):
             'edition_ext_invalid',
         )
 
+    # ── PROJET À CALQUES (part « project », optionnelle) ───────────────────
+    # Validé AVANT toute écriture sur le storage : un projet illisible est
+    # refusé sans avoir touché à la version éditée existante.
+    project_upload = request.files.get('project')
+    project_tmp = ''
+    project_written = 0
+    if project_upload is not None:
+        project_max = _get_edition_project_max()
+        project_tmp = os.path.join(
+            TEMP_DIR, f"edp_{media_id}_{secrets.token_hex(6)}{EDITION_PROJECT_EXT}"
+        )
+        try:
+            with open(project_tmp, 'wb') as fh:
+                while True:
+                    buf = project_upload.stream.read(262144)
+                    if not buf:
+                        break
+                    project_written += len(buf)
+                    if project_written > project_max:
+                        raise ValueError('too_large')
+                    fh.write(buf)
+        except ValueError:
+            with contextlib.suppress(OSError):
+                os.remove(project_tmp)
+            return _edits_error(
+                f"Projet à calques trop volumineux (max "
+                f"{max(project_max // (1024 ** 2), 1)} Mo)",
+                'edition_project_too_large',
+                413,
+            )
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.remove(project_tmp)
+            logging.exception(
+                "[media] lecture du projet à calques échouée id=%s", media_id
+            )
+            return _edits_error(
+                "Lecture du projet à calques impossible", 'edition_storage_failed', 500
+            )
+        # Validation STRUCTURELLE : miniPaint 5.0.1 refuse d'ouvrir un JSON
+        # sans ``info`` ni tableau ``layers`` (« Wrong source: it is not an
+        # image, and not a JSON file of miniPaint »). On refuse donc ici un
+        # sidecar qui ne pourrait jamais être rouvert.
+        try:
+            with open(project_tmp, encoding='utf-8') as fh:
+                project_doc = json.load(fh)
+        except (ValueError, UnicodeDecodeError):
+            project_doc = None
+        if not isinstance(project_doc, dict) or not isinstance(
+            project_doc.get('layers'), list
+        ):
+            with contextlib.suppress(OSError):
+                os.remove(project_tmp)
+            return _edits_error(
+                "Le fichier « project » n'est pas un projet à calques miniPaint "
+                "lisible (JSON avec un tableau « layers »)",
+                'edition_project_invalid',
+            )
+
     max_size = _get_max_media_size()
     tmp = os.path.join(TEMP_DIR, f"edw_{media_id}_{secrets.token_hex(6)}{ext}")
     written = 0
+
+    def _drop_tmp():
+        """Efface TOUS les temporaires locaux de la requête (image ET projet)."""
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        if project_tmp:
+            with contextlib.suppress(OSError):
+                os.remove(project_tmp)
     try:
         with open(tmp, 'wb') as fh:
             while True:
@@ -4571,24 +4919,18 @@ def media_edition_put(media_id):
                     raise ValueError('too_large')
                 fh.write(buf)
     except ValueError:
-        with contextlib.suppress(OSError):
-            os.remove(tmp)
+        _drop_tmp()
         return _edits_error(
             f"Image trop volumineuse (max {max_size // (1024 ** 3)} GB)",
             'edition_too_large',
             413,
         )
     except Exception:
-        with contextlib.suppress(OSError):
-            os.remove(tmp)
+        _drop_tmp()
         logging.exception("[media] lecture de la version éditée échouée id=%s", media_id)
         return _edits_error(
             "Lecture du fichier envoyé impossible", 'edition_storage_failed', 500
         )
-
-    def _drop_tmp():
-        with contextlib.suppress(OSError):
-            os.remove(tmp)
 
     if written == 0:
         _drop_tmp()
@@ -4627,16 +4969,45 @@ def media_edition_put(media_id):
             500,
         )
 
+    # PROJET À CALQUES : écrit APRÈS le rendu (le rendu est l'artefact
+    # principal ; un projet seul ne s'affiche nulle part). Chemin FIXE par média
+    # (``edit/<base>_project.json``) : réécrire le projet d'une ré-édition ne
+    # laisse aucun orphelin.
+    project_remote = ''
+    if project_tmp:
+        try:
+            project_remote = _edition_project_remote_path(row)
+        except ValueError:
+            _drop_tmp()
+            return _edits_error(
+                'Chemin de stockage invalide pour le projet à calques',
+                'edition_storage_failed', 500,
+            )
+        if not storage.upload(project_tmp, project_remote):
+            project_remote = ''
+            _drop_tmp()
+            return _edits_error(
+                "Écriture du projet à calques sur le stockage impossible",
+                'edition_storage_failed', 500,
+            )
+    _drop_tmp()
+
     try:
         conn = get_db()
         try:
+            # ABSENT à cette ré-édition → ``project_path`` revient à ``''`` :
+            # l'ancien projet est oublié (et son fichier effacé plus bas), sans
+            # quoi il ne correspondrait plus au rendu enregistré.
             conn.execute(
-                "INSERT INTO media_editions (media_id, user_id, storage_path, ext, rev, updated_at) "
-                "VALUES (?, ?, ?, ?, 1, CURRENT_TIMESTAMP) "
+                "INSERT INTO media_editions (media_id, user_id, storage_path, ext, rev, "
+                "updated_at, project_path, project_bytes) "
+                "VALUES (?, ?, ?, ?, 1, CURRENT_TIMESTAMP, ?, ?) "
                 "ON CONFLICT(media_id) DO UPDATE SET user_id = excluded.user_id, "
                 "storage_path = excluded.storage_path, ext = excluded.ext, "
-                "rev = media_editions.rev + 1, updated_at = CURRENT_TIMESTAMP",
-                (media_id, user_id, remote_path, ext),
+                "rev = media_editions.rev + 1, updated_at = CURRENT_TIMESTAMP, "
+                "project_path = excluded.project_path, "
+                "project_bytes = excluded.project_bytes",
+                (media_id, user_id, remote_path, ext, project_remote, project_written),
             )
             conn.execute(
                 "UPDATE media_files SET has_edits = 1, thumb_rev = thumb_rev + 1 "
@@ -4660,10 +5031,18 @@ def media_edition_put(media_id):
     if (old is not None and (old['storage_path'] or '') != remote_path):
         _delete_edition_file(storage, old)
 
+    # PROJET périmé : soit la ré-édition n'en porte PLUS (part absente → le
+    # projet ne correspondrait plus au rendu), soit il a changé de chemin (nom
+    # du média modifié). Dans les deux cas le fichier du storage est effacé.
+    old_project = _edition_project_path(old)
+    if old_project and old_project != project_remote:
+        _delete_storage_path(storage, old_project, what="projet à calques")
+
     _invalidate_media_edits(row)
     logging.info(
-        "[media] version éditée enregistrée id=%s → %s (%s octets) user=%s",
-        media_id, remote_path, written, user_id,
+        "[media] version éditée enregistrée id=%s → %s (%s octets, projet=%s) user=%s",
+        media_id, remote_path, written,
+        f"{project_written} octets" if project_remote else 'aucun', user_id,
     )
     return jsonify(_media_json(frow))
 
@@ -4672,12 +5051,13 @@ def media_edition_put(media_id):
 def media_edition_delete(media_id):
     """« Réinitialiser les modifications » : retour à l'ORIGINAL.
 
-    Supprime le FICHIER de la version éditée du storage ET sa ligne
-    ``media_editions``, remet ``media_files.has_edits`` (``1`` seulement s'il
-    reste une édition ``.edt``, sinon ``0``), incrémente ``thumb_rev`` et retire
-    les trois vignettes du cache LOCAL. L'original du média n'a JAMAIS été
-    touché : après ce DELETE, vignette, ``/preview``, ``/export`` et
-    ``/download`` servent de nouveau l'original, à l'octet près.
+    Supprime le FICHIER de la version éditée du storage, son PROJET À CALQUES
+    (``edit/<base>_project.json`` s'il existe) ET sa ligne ``media_editions``,
+    remet ``media_files.has_edits`` (``1`` seulement s'il reste une édition
+    ``.edt``, sinon ``0``), incrémente ``thumb_rev`` et retire les vignettes du
+    cache LOCAL. L'original du média n'a JAMAIS été touché : après ce DELETE,
+    vignette, ``/preview``, ``/export`` et ``/download`` servent de nouveau
+    l'original, à l'octet près.
 
     404 ``edition_absent`` s'il n'y a aucune version éditée (idempotence non
     simulée : l'UI ne propose l'action que si ``has_edits``). Réponse :
@@ -4705,6 +5085,13 @@ def media_edition_delete(media_id):
 
     storage = get_storage()
     removed = _delete_edition_file(storage, edition)
+    # PROJET À CALQUES : il appartient à la version éditée — le supprimer ici
+    # évite un orphelin sur le storage (et un GET /project qui servirait un
+    # projet dont le rendu n'existe plus).
+    project_path = _edition_project_path(edition)
+    removed_project = _delete_storage_path(
+        storage, project_path, what="projet à calques"
+    )
 
     conn = get_db()
     try:
@@ -4726,15 +5113,76 @@ def media_edition_delete(media_id):
     finally:
         conn.close()
 
-    # Le cache LOCAL de vignette est indexé par (id, final_path) SANS
-    # ``thumb_rev`` : sans cette purge, l'ancienne vignette éditée resterait
-    # servie depuis le disque malgré la nouvelle révision.
+    # La clé du cache LOCAL porte désormais la révision : cette purge est un
+    # ramasse-miettes des vignettes des révisions antérieures.
     _invalidate_media_edits(row)
     logging.info(
-        "[media] version éditée supprimée id=%s (fichier=%s) user=%s",
-        media_id, 'oui' if removed else 'déjà absent', user_id,
+        "[media] version éditée supprimée id=%s (fichier=%s, projet=%s) user=%s",
+        media_id, 'oui' if removed else 'déjà absent',
+        'oui' if removed_project else 'déjà absent', user_id,
     )
     return jsonify(_media_json(frow))
+
+
+@app.route('/api/media/<int:media_id>/project', methods=['GET'])
+def media_edition_project(media_id):
+    """Sert le PROJET À CALQUES miniPaint du média (JSON, ``no-store``).
+
+    C'est le sidecar ``edit/<base>_project.json`` enregistré avec la version
+    éditée (part ``project`` du ``PUT /edition``). Il sert de SOURCE à la
+    réouverture de l'éditeur : ``miniPaint.open(<blob .json>, {name})`` rend
+    les CALQUES, là où ``/preview`` ne rend que l'image aplatie. L'original du
+    média n'est jamais concerné.
+
+    Réponses :
+
+      * 200 → le JSON, ``Content-Type: application/json``,
+        ``Cache-Control: no-store`` (donnée utilisateur, comme ``/preview``) ;
+      * 404 ``project_absent`` → aucune version éditée, ou une version éditée
+        sans projet (édition antérieure à cette fonctionnalité, ou enregistrée
+        sans la part ``project``) ;
+      * 503 ``project_unavailable`` → le fichier est référencé en base mais
+        illisible depuis le stockage (jamais un 200 vide) ;
+      * 401/403/404 → les gardes habituelles (``_media_owner_guard``).
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    user_id = _get_current_user_id()
+
+    row = _fetch_media(media_id)
+    err = _media_owner_guard(row, user_id)
+    if err:
+        return err
+
+    edition = _edition_row(media_id)
+    project_path = _edition_project_path(edition)
+    if edition is None or not project_path:
+        resp = jsonify({
+            'error': "Aucun projet à calques n'est enregistré pour ce média.",
+            'code': 'project_absent',
+        })
+        resp.status_code = 404
+        resp.headers['Cache-Control'] = EXPORT_CACHE_CONTROL
+        return resp
+
+    served = _serve_storage_blob(
+        row, project_path,
+        ext=EDITION_PROJECT_EXT,
+        as_attachment=False,
+        download_name=(row['filename'] or f"media-{media_id}")
+        + EDITION_PROJECT_EXT,
+        mimetype='application/json',
+    )
+    if served is not None:
+        return served
+    resp = jsonify({
+        'error': "Le projet à calques est illisible depuis le stockage.",
+        'code': 'project_unavailable',
+    })
+    resp.status_code = 503
+    resp.headers['Cache-Control'] = EXPORT_CACHE_CONTROL
+    return resp
 
 
 @app.route('/api/media/<int:media_id>/metadata', methods=['GET'])

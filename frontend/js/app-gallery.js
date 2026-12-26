@@ -6655,6 +6655,16 @@ function galleryCloseEditor(force) {
 /** Taille maximale acceptée côté client (miroir du plafond serveur : 2 GiB). */
 var GALLERY_MINIPAINT_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
+/**
+ * Plafond du PROJET À CALQUES (miroir de `AIH_EDITION_PROJECT_MAX` : 64 Mio).
+ *
+ * Un projet de calques pèse ≈ 1,33 × pixels × nombre de calques (données
+ * d'image encodées en base64) : 12 Mpx ≈ 16 Mio par calque. Au-delà, le serveur
+ * répond 413 `edition_project_too_large` — on refuse AVANT d'envoyer des
+ * dizaines de mégaoctets pour rien, avec le même message.
+ */
+var GALLERY_MINIPAINT_PROJECT_MAX_BYTES = 64 * 1024 * 1024;
+
 /** Types MIME acceptés → extension (miroir de `_EXT_BY_KIND['image']`). */
 var GALLERY_MINIPAINT_EXT_BY_TYPE = {
   'image/png': '.png',
@@ -7109,13 +7119,38 @@ function galleryMinipaintSourceUrl(item) {
   return galleryDownloadUrl(item);
 }
 
+/**
+ * URL du PROJET À CALQUES miniPaint (`GET /api/media/<id>/project`).
+ *
+ * `null` quand le média n'en porte pas (`has_project` faux) : on n'émet alors
+ * AUCUNE requête (jamais de 404 à l'ouverture de l'éditeur).
+ *
+ * ⚠️ Cette URL n'est JAMAIS utilisée pour le repli `?image=<url>` (chemin A,
+ * qui attend une IMAGE) : seul le chemin B (`miniPaint.open`) la consomme.
+ */
+function galleryMinipaintProjectUrl(item) {
+  if (!item || item.id === undefined || item.id === null) return null;
+  if (!item.has_project) return null;
+  return galleryApiBase() + '/media/' + encodeURIComponent(item.id) + '/project';
+}
+
 /** GET d'une URL → Blob (200 seulement : 202/503 ne sont PAS des images). */
-function galleryMinipaintFetchBlob(url) {
+function galleryMinipaintFetchBlob(url, expectType) {
   return fetch(url, { credentials: 'same-origin' }).then(function (res) {
     if (res.status !== 200) {
       throw new Error('Téléchargement du média impossible (HTTP ' + res.status + ').');
     }
-    return res.blob();
+    return res.blob().then(function (blob) {
+      // Le TYPE du Blob est ce que miniPaint inspecte pour choisir le chemin
+      // JSON (`application/json` → « JSON file of miniPaint ») : on ne dépend
+      // pas du type renvoyé par le serveur (proxy, no-store, etc.).
+      if (expectType && blob && blob.type !== expectType
+          && typeof window.Blob === 'function') {
+        try { return new window.Blob([blob], { type: expectType }); }
+        catch (e) { return blob; }
+      }
+      return blob;
+    });
   });
 }
 
@@ -7124,14 +7159,24 @@ function galleryMinipaintFetchBlob(url) {
  * session compris) et l'habille en `File` dont l'EXTENSION correspond au type
  * réel des octets (miniPaint déduit le format de sortie de l'extension du nom).
  *
- * MUTANT V7 : si le média porte une version éditée, la source est la VERSION
- * ÉDITÉE (`/preview`) — pas l'original.
+ * ORDRE DE PRIORITÉ (mutant W9) :
+ *   1. PROJET À CALQUES (`GET /project` → `application/json`) — la ré-édition
+ *      repart des CALQUES, pas de l'image aplatie ;
+ *   2. VERSION ÉDITÉE (`/preview`) — mutant V7 : jamais l'original quand une
+ *      édition existe ;
+ *   3. ORIGINAL (`/download`).
+ *
+ * Un échec du téléchargement du projet (404 entre-temps, 503…) ne bloque pas
+ * l'ouverture : on retombe sur la version éditée, puis sur l'original, plutôt
+ * que d'afficher une erreur sèche.
  */
 function galleryMinipaintFetchSource(item) {
   var original = galleryDownloadUrl(item);
   var edited = (item && item.kind === 'image' && item.has_edits)
     ? galleryPreviewUrl(item) : '';
-  var chain = edited
+  var project = (item && item.kind === 'image')
+    ? galleryMinipaintProjectUrl(item) : null;
+  var fallbackImage = edited
     ? galleryMinipaintFetchBlob(edited).then(function (blob) { return blob; },
       function () {
         // /preview peut répondre 202/503 (édition .edt en cours de rendu) :
@@ -7139,13 +7184,29 @@ function galleryMinipaintFetchSource(item) {
         return galleryMinipaintFetchBlob(original);
       })
     : galleryMinipaintFetchBlob(original);
-  return chain.then(function (blob) {
+  var chain = project
+    ? galleryMinipaintFetchBlob(project, 'application/json').then(function (blob) {
+      // Marqueur de « c'est un projet » : le nom du File porte .json et le type
+      // application/json — miniPaint 5.0.1 détecte le JSON sur l'un OU l'autre.
+      return { blob: blob, project: true };
+    }, function () {
+      return fallbackImage.then(function (blob) { return { blob: blob, project: false }; });
+    })
+    : fallbackImage.then(function (blob) { return { blob: blob, project: false }; });
+  return chain.then(function (got) {
+    var blob = got.blob;
     var name = (item && item.filename) ? String(item.filename) : 'image.png';
-    var ext = (blob && blob.type) ? galleryMinipaintExtForType(blob.type) : null;
-    if (ext) {
-      var base = name.replace(/\.[A-Za-z0-9]+$/, '');
-      name = (base || 'image') + ext;
+    var stem = name.replace(/\.[A-Za-z0-9]+$/, '') || 'image';
+    if (got.project) {
+      name = stem + '.json';
+      if (typeof window.File === 'function') {
+        try { return new window.File([blob], name, { type: 'application/json' }); }
+        catch (e) { /* repli : un Blob suffit à miniPaint.open */ }
+      }
+      return blob;
     }
+    var ext = (blob && blob.type) ? galleryMinipaintExtForType(blob.type) : null;
+    if (ext) name = stem + ext;
     try {
       if (typeof window.File === 'function') {
         return new window.File([blob], name, { type: blob.type || 'image/png' });
@@ -7166,7 +7227,12 @@ function galleryMinipaintPushImage(api, item) {
   galleryMinipaintFetchSource(item).then(function (source) {
     var mp = galleryState.minipaint;
     if (!mp || !mp.open || !mp.item || String(mp.item.id) !== String(id)) return null;
-    return Promise.resolve(api.open(source, { name: String(item.filename || 'image.png') })).then(function () {
+    // Le NOM du fichier source fait foi : `.json` pour un projet à calques
+    // (miniPaint choisit alors `FileOpen.load_json`), l'extension de l'image
+    // sinon.
+    var name = (source && source.name)
+      ? String(source.name) : String(item.filename || 'image.png');
+    return Promise.resolve(api.open(source, { name: name })).then(function () {
       var cur = galleryState.minipaint;
       if (!cur || !cur.open || !cur.item || String(cur.item.id) !== String(id)) return;
       cur.loading = false;
@@ -7210,6 +7276,72 @@ function galleryMinipaintValidate(file) {
 }
 
 /**
+ * API miniPaint de la SESSION d'édition en cours (fenêtre OU overlay iframe).
+ *
+ * Sert à l'export du projet à calques au moment où `on_save` est appelé :
+ * `on_save` ne reçoit que l'IMAGE aplatie.
+ */
+function galleryMinipaintSessionApi() {
+  var mp = galleryState.minipaint;
+  if (!mp) return null;
+  if (mp.mode === 'fenetre' && mp.win) return galleryMinipaintApiFrom(mp.win);
+  return galleryMinipaintApi();
+}
+
+/**
+ * Exporte le PROJET À CALQUES de la session : `miniPaint.export({type:'JSON'})`
+ * (contrat 5.0.1 : `DocumentFile.encode('JSON')` → Blob `application/json`).
+ *
+ * Rend une promesse résolue à `Blob` ou `null` :
+ *   - `null` quand l'API n'expose PAS `export` (paquet plus ancien) : on
+ *     enregistre l'image seule, sans faire échouer le retour de l'outil ;
+ *   - REJET quand `export` existe mais échoue : on n'enregistre RIEN plutôt
+ *     que de perdre les calques en silence (le PUT aurait effacé l'ancien
+ *     projet, qui ne correspondrait plus au nouveau rendu).
+ */
+function galleryMinipaintExportProject(api) {
+  if (!api || typeof api.export !== 'function') return Promise.resolve(null);
+  var out;
+  try {
+    out = api.export({ type: 'JSON' });
+  } catch (e) {
+    return Promise.reject(new Error(
+      "Le projet à calques n'a pas pu être exporté (" + ((e && e.message) ? e.message : e)
+      + ") : l'image n'a pas été enregistrée."
+    ));
+  }
+  return Promise.resolve(out).then(function (blob) {
+    if (!blob || !(blob.size > 0)) return null;
+    return blob;
+  }, function (e) {
+    throw new Error(
+      "Le projet à calques n'a pas pu être exporté (" + ((e && e.message) ? e.message : e)
+      + ") : l'image n'a pas été enregistrée."
+    );
+  });
+}
+
+/**
+ * Valide le projet à calques avant l'envoi (miroir du plafond serveur).
+ *
+ * Rend le Blob (ou `null` s'il n'y a rien à envoyer). LÈVE un message clair
+ * au-delà de `GALLERY_MINIPAINT_PROJECT_MAX_BYTES` : le serveur répondrait 413
+ * `edition_project_too_large` APRÈS avoir reçu des dizaines de mégaoctets.
+ */
+function galleryMinipaintValidateProject(project) {
+  if (!project || !(project.size > 0)) return null;
+  if (project.size > GALLERY_MINIPAINT_PROJECT_MAX_BYTES) {
+    throw new Error(
+      'Projet à calques trop volumineux (max '
+      + Math.max(Math.floor(GALLERY_MINIPAINT_PROJECT_MAX_BYTES / (1024 * 1024)), 1)
+      + " Mo) : l'image n'a pas été enregistrée. Supprimez ou fusionnez des calques, "
+      + 'puis réessayez.'
+    );
+  }
+  return project;
+}
+
+/**
  * Enregistre la VERSION ÉDITÉE du média : `PUT /api/media/<id>/edition`
  * (multipart, un seul envoi).
  *
@@ -7218,20 +7350,30 @@ function galleryMinipaintValidate(file) {
  * fichier de l'original (le serveur écrit `edit/<base>_edited.<ext>` et met à
  * jour `has_edits`/`has_edition`/`thumb_rev`).
  */
-function galleryMinipaintUploadEdition(file, item) {
+function galleryMinipaintUploadEdition(file, item, project) {
   var v;
   try { v = galleryMinipaintValidate(file); }
   catch (e) { return Promise.reject(e); }
   if (!item || item.id === undefined || item.id === null) {
     return Promise.reject(new Error('Aucun média à mettre à jour.'));
   }
+  var proj = null;
+  try { proj = galleryMinipaintValidateProject(project); }
+  catch (e2) { return Promise.reject(e2); }
   var base = galleryApiBase();
   var url = base + '/media/' + encodeURIComponent(item.id) + '/edition';
   var stem = String(item.filename || 'image').replace(/\.[A-Za-z0-9]+$/, '') || 'image';
   var fd = new FormData();
   fd.append('ext', v.ext);
   fd.append('data', v.blob, stem + v.ext);
-  galleryState.lastRequest = { method: 'PUT', url: url, body: { ext: v.ext, size: v.blob.size } };
+  // PROJET À CALQUES (part OPTIONNELLE) : présent = conservé pour la
+  // réouverture ; ABSENT = le serveur EFFACE l'ancien (il ne correspondrait
+  // plus au rendu enregistré).
+  if (proj) fd.append('project', proj, stem + '.json');
+  galleryState.lastRequest = {
+    method: 'PUT', url: url,
+    body: { ext: v.ext, size: v.blob.size, project_size: proj ? proj.size : 0 },
+  };
   return fetch(url, { method: 'PUT', credentials: 'same-origin', body: fd }).then(function (res) {
     return galleryJson(res).then(function (data) {
       if (!res.ok || !data || data.error) {
@@ -7288,9 +7430,16 @@ function galleryMinipaintOnSave(file) {
   if (mp) mp.saving = true;
   galleryMinipaintSetState('Enregistrement…');
   galleryMinipaintSetSpinner(true);
+  // PROJET À CALQUES : l'outil ne livre que l'IMAGE aplatie via `on_save` — le
+  // projet est demandé séparément (`export({type:'JSON'})`) sur la MÊME API,
+  // puis joint au PUT : sans lui, rouvrir l'éditeur repartirait de l'image
+  // plate et les calques seraient perdus.
   var upload;
   try {
-    upload = galleryMinipaintUploadEdition(file, item);
+    upload = galleryMinipaintExportProject(galleryMinipaintSessionApi())
+      .then(function (project) {
+        return galleryMinipaintUploadEdition(file, item, project);
+      });
   } catch (e) {
     upload = Promise.reject(e);
   }
@@ -7374,6 +7523,9 @@ function galleryDeleteEdition(item) {
       thumb: data.thumb,
       has_edits: (data.has_edits !== undefined) ? !!data.has_edits : false,
       has_edition: false,
+      // Le DELETE efface AUSSI le projet à calques : la réouverture repartira
+      // de l'original, jamais d'un projet orphelin.
+      has_project: (data && data.has_project !== undefined) ? !!data.has_project : false,
     });
     galleryRefreshToolActionForCurrent();
     galleryToast("Modifications réinitialisées : l'image d'origine est de nouveau affichée.", 'success');
@@ -8720,6 +8872,10 @@ function galleryApplyItemEditState(item, data) {
     // réponses du modèle « version éditée » — sinon on laisse l'état local.
     has_edition: (data && data.has_edition !== undefined)
       ? !!data.has_edition : !!item.has_edition,
+    // PROJET À CALQUES conservé : ``has_project`` dit si la réouverture peut
+    // repartir des calques (GET /project) plutôt que du rendu plat (/preview).
+    has_project: (data && data.has_project !== undefined)
+      ? !!data.has_project : !!item.has_project,
   };
   var refs = [item];
   if (target && target !== item) refs.push(target);
@@ -8727,6 +8883,7 @@ function galleryApplyItemEditState(item, data) {
     refs[i].thumb_rev = row.thumb_rev;
     refs[i].has_edits = row.has_edits;
     refs[i].has_edition = row.has_edition;
+    refs[i].has_project = row.has_project;
     if (row.thumb) refs[i].thumb = row.thumb;
   }
   var cache = galleryState.thumbCache;
@@ -11008,12 +11165,25 @@ function galleryRenderEditorPreview() {
  *   - 202 → état « rendu en cours » + RÉESSAI BORNÉ (jamais un spinner éternel,
  *           au-delà : message + bouton « Réessayer » fonctionnel) ;
  *   - 503 → message d'erreur renvoyé par le serveur + « Réessayer ».
- * `onReady` est appelé dès qu'un contenu est affiché (spinner levé).
+ *
+ * MUTANT W3 (boîte de l'image) : l'<img> est un ENFANT DIRECT de
+ * `ctx.container` (`.holaf-lightbox-surface` : `width/height: 100%`,
+ * `position: relative`, `display: flex` centré) — EXACTEMENT comme le chemin
+ * NON édité (`galleryRenderMedia`). L'ancien wrapper `div.gallery-lightbox-edited`
+ * n'avait AUCUNE règle CSS : sa boîte était indéterminée, donc les
+ * `max-width/max-height: 100%` de l'image étaient ignorés (image rendue à sa
+ * taille NATURELLE) et HolafViewport, créé en mode « content », calculait
+ * `fitScale = 1` → impossible de DÉZOOMER sous 100 %. Le message d'état et
+ * « Réessayer » sont désormais des CALQUES HORS FLUX (`position: absolute`,
+ * cf. `frontend/css/app.css`), qui ne participent jamais à la boîte de l'image.
+ *
+ * `onReady` n'est JAMAIS appelé avant le chargement de l'image (mutant W4) :
+ * c'est l'`onload` de l'img qui signale `{width, height}`, comme le chemin non
+ * édité ; les états transitoires (202/503) le signalent explicitement en
+ * `{}` pour lever le spinner de la brique.
  */
 function galleryLightboxRenderEdited(ctx, item) {
   var container = ctx.container;
-  var shell = document.createElement('div');
-  shell.className = 'gallery-lightbox-edited';
   var status = document.createElement('p');
   status.className = 'gallery-lightbox-status';
   status.setAttribute('role', 'status');
@@ -11023,15 +11193,16 @@ function galleryLightboxRenderEdited(ctx, item) {
   img.draggable = false;
   img.alt = item.filename || '';
   img.style.display = 'none';
-  shell.appendChild(status);
-  shell.appendChild(img);
-  container.appendChild(shell);
+  container.appendChild(img);
+  container.appendChild(status);
 
   var destroyed = false;
   var timer = null;
   var token = 0;
   var retries = 0;
   var urlFromBlob = false;
+  // Dernier bouton « Réessayer » posé (calque hors flux) : retiré au destroy.
+  var retryEl = null;
 
   function setStatus(text, isError) {
     status.textContent = text;
@@ -11049,9 +11220,11 @@ function galleryLightboxRenderEdited(ctx, item) {
       e.stopPropagation();
       if (destroyed) return;
       if (btn.parentNode) btn.parentNode.removeChild(btn);
+      retryEl = null;
       retries = 0;
       attempt();
     });
+    retryEl = btn;
     return btn;
   }
 
@@ -11060,9 +11233,10 @@ function galleryLightboxRenderEdited(ctx, item) {
     if (timer) { clearTimeout(timer); timer = null; }
     token += 1;
     var myToken = token;
-    // Signale la vue PRÊTE dès qu'un contenu est affiché : l'attente n'est
-    // jamais un spinner éternel.
-    ctx.onReady({});
+    // PAS d'`onReady()` ici (mutant W4) : la vue n'est déclarée prête que
+    // lorsque l'image est RÉELLEMENT chargée (ou sur un échec terminal).
+    // Appeler `onReady({})` avant le chargement initialisait la vue sans les
+    // dimensions de l'image — mêmes symptômes que le wrapper sans boîte.
     setStatus(retries > 0
       ? ("Rendu de l'édition en cours… (tentative " + retries + ' sur '
          + GALLERY_PREVIEW_MAX_RETRY + ')')
@@ -11083,6 +11257,7 @@ function galleryLightboxRenderEdited(ctx, item) {
           if (destroyed) return;
           img.style.display = 'none';
           setStatus("L'aperçu édité n'a pas pu être affiché.", true);
+          ctx.onReady({});
         };
         img.src = r.url;
         urlFromBlob = !!r.fromBlob;
@@ -11100,12 +11275,16 @@ function galleryLightboxRenderEdited(ctx, item) {
           if (timer && typeof timer.unref === 'function') timer.unref();
         } else {
           setStatus('Le rendu prend plus de temps que prévu.', true);
-          shell.appendChild(retryButton());
+          container.appendChild(retryButton());
+          // Échec TERMINAL : la vue est prête (le spinner de la brique tombe,
+          // le message reste) — jamais un spinner éternel.
+          ctx.onReady({});
         }
         return;
       }
       setStatus(r.error || "Le rendu de l'édition a échoué.", true);
-      shell.appendChild(retryButton());
+      container.appendChild(retryButton());
+      ctx.onReady({});
     });
   }
 
@@ -11121,7 +11300,10 @@ function galleryLightboxRenderEdited(ctx, item) {
       img.onerror = null;
       if (urlFromBlob && img.src) galleryPreviewRevokeUrl(img.src);
       img.removeAttribute('src');
-      if (shell.parentNode) shell.parentNode.removeChild(shell);
+      if (img.parentNode) img.parentNode.removeChild(img);
+      if (status.parentNode) status.parentNode.removeChild(status);
+      if (retryEl && retryEl.parentNode) retryEl.parentNode.removeChild(retryEl);
+      retryEl = null;
     },
   };
 }
@@ -11174,6 +11356,10 @@ window.AppGallery = {
   minipaintValidate: galleryMinipaintValidate,
   minipaintExtForType: galleryMinipaintExtForType,
   minipaintSourceUrl: galleryMinipaintSourceUrl,
+  minipaintProjectUrl: galleryMinipaintProjectUrl,
+  minipaintExportProject: galleryMinipaintExportProject,
+  minipaintValidateProject: galleryMinipaintValidateProject,
+  minipaintProjectMaxBytes: GALLERY_MINIPAINT_PROJECT_MAX_BYTES,
   minipaintFetchSource: galleryMinipaintFetchSource,
   minipaintSaveHook: galleryMinipaintSaveHook,
   minipaintOpenWindow: galleryMinipaintOpenWindow,

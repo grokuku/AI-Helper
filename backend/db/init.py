@@ -951,6 +951,12 @@ def _create_post_migration_tables(conn):
     # référence ``edit/…``) : il est figé à l'écriture, donc robuste même si le
     # nom du média change ensuite. ``ext`` porte l'extension réelle du fichier
     # éditée (le type MIME et la conversion d'export en dépendent).
+    #
+    # ``project_path`` / ``project_bytes`` : PROJECT À CALQUES miniPaint
+    # (sidecar ``edit/<base>_project.json``) — le fichier édité est un rendu
+    # PLAT, le projet garde les calques pour rouvrir l'éditeur. Chaîne vide et
+    # 0 quand aucun projet n'est conservé (toutes les éditions antérieures à
+    # cette migration, et les éditions enregistrées sans projet).
     # FK ``media_id`` SANS cascade : la purge EXPLICITE passe par
     # ``_purge_media_row`` (même garde-fou que ``media_tags``/``media_edits``).
     conn.execute("""
@@ -961,6 +967,8 @@ def _create_post_migration_tables(conn):
             ext TEXT NOT NULL DEFAULT '',
             rev INTEGER NOT NULL DEFAULT 1,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            project_path TEXT NOT NULL DEFAULT '',
+            project_bytes INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY (media_id) REFERENCES media_files(id)
         )
     """)
@@ -1058,6 +1066,36 @@ def _migrate_media_files(conn):
     ):
         if col not in cols:
             conn.execute(f"ALTER TABLE media_files ADD COLUMN {col} {ddl}")
+
+
+def _migrate_media_editions(conn):
+    """Migrations pour ``media_editions`` (VERSION ÉDITÉE miniPaint).
+
+    La table est créée dans ``_create_post_migration_tables`` ; cette migration
+    ajoute, de façon IDEMPOTENTE (garde via ``PRAGMA table_info``), les colonnes
+    du PROJET À CALQUES miniPaint — même pattern que ``_migrate_media_files``.
+
+    * ``project_path`` : chemin STORAGE (relatif) du projet JSON
+      (``edit/<base>_project.json``) ; chaîne vide = aucun projet conservé
+      (c'est le cas de toutes les éditions écrites avant cette migration).
+    * ``project_bytes`` : taille du fichier projet en octets (0 si absent) —
+      exposée pour l'UI et le diagnostic.
+
+    Args:
+        conn (sqlite3.Connection): La connexion SQLite active.
+    """
+    table = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'media_editions'"
+    ).fetchone()
+    if not table:
+        return
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(media_editions)").fetchall()]
+    for col, ddl in (
+        ("project_path", "TEXT NOT NULL DEFAULT ''"),
+        ("project_bytes", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE media_editions ADD COLUMN {col} {ddl}")
 
 
 def _migrate_albums(conn):
@@ -1473,6 +1511,7 @@ def _init_db():
     _migrate_shared_workflows(conn)
     _migrate_file_uploads(conn)
     _migrate_media_files(conn)
+    _migrate_media_editions(conn)
     _migrate_albums(conn)
 
     # 5. Index
