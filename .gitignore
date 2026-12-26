@@ -31,6 +31,8 @@ venv/
 dist/
 build/
 __tmp_import.md
+# Exception : le bundle vendoré de miniPaint (versionné, sert le serveur)
+!minipaint_vendor/*/dist/
 
 # ── External sources (analysis only) ───────────────────
 /comfyui-frontend-src/
