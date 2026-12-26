@@ -843,6 +843,12 @@ def _media_json(row, tag_rows=None):
         "has_workflow": bool(row["has_workflow"]),
         # Édition attachée (``.edt`` v2) : indicateur booléen pour l'UI.
         "has_edits": _media_has_edits(row),
+        # VERSION ÉDITÉE (miniPaint, table ``media_editions``) : un FICHIER
+        # édité est attaché au média — servi par ``/preview`` et ``/export``,
+        # poussé comme source de la ré-édition ; l'original reste intact.
+        # Requête supplémentaire UNIQUEMENT quand ``has_edits`` est vrai (cas
+        # rare) : aucun coût sur le chemin nominal de la liste.
+        "has_edition": _has_edition(media_id) if _media_has_edits(row) else False,
         "kind": row["kind"],
         # Durée (ms) si ffprobe l'a renseignée (vidéo/audio), sinon None :
         # sert au visuel « vidéo » de repli (▶ + durée) côté UI.
@@ -1251,13 +1257,34 @@ def _ensure_thumbnail_file(row, size, thumb_path):
         )
         return None, "no_tools"
 
-    # 3bis) ÉDITION : le rendu est fait HORS REQUÊTE (``media_render``). S'il
-    # est prêt, la vignette est générée depuis le PNG rendu (déjà
-    # EXIF-transposé puis édité — même ordre que le pack, resize APRÈS) ;
-    # sinon on répond un état HONNÊTE (pending/error), jamais une vignette de
-    # l'original qui ferait croire que l'édition n'existe pas.
+    # 3bis) VERSION ÉDITÉE (miniPaint, table ``media_editions``) : PRIORITÉ
+    # absolue pour la vignette — c'est l'image que la galerie montre. Le
+    # fichier édité est un rendu FINI (aucun état « pending » possible) : il
+    # est téléchargé du storage et sert de source à la vignette.
+    storage = get_storage()
     src_rendered = None
-    if _media_has_edits(row):
+    src_tmp = None
+    edition = _edition_row(row["id"])
+    if edition is not None:
+        src_tmp = os.path.join(
+            TEMP_DIR,
+            f"tedit_{row['id']}_{secrets.token_hex(4)}{edition['ext'] or ''}",
+        )
+        if not storage.download(edition["storage_path"], src_tmp):
+            with contextlib.suppress(OSError):
+                os.remove(tmp_out)
+            logging.warning(
+                "[media] vignette id=%s : version éditée illisible depuis le "
+                "storage (%s)", row["id"], edition["storage_path"],
+            )
+            return None, "source_unavailable"
+    # 3ter) ÉDITION ``.edt`` : le rendu est fait HORS REQUÊTE
+    # (``media_render``). S'il est prêt, la vignette est générée depuis le PNG
+    # rendu (déjà EXIF-transposé puis édité — même ordre que le pack, resize
+    # APRÈS) ; sinon on répond un état HONNÊTE (pending/error), jamais une
+    # vignette de l'original qui ferait croire que l'édition n'existe pas.
+    # Jamais atteint quand une version éditée existe (priorité ci-dessus).
+    elif _media_has_edits(row):
         erow = _edits_row(row["id"])
         if erow is not None:
             status, rendered_path = media_render.ensure_rendered(row, erow)
@@ -1271,11 +1298,9 @@ def _ensure_thumbnail_file(row, size, thumb_path):
                 return None, "render_failed"
             src_rendered = rendered_path
 
-    # 4) Générer depuis le média source (téléchargé du storage) — ou depuis le
-    #    rendu édité en cache local quand le média porte une édition.
-    storage = get_storage()
-    src_tmp = None
-    if src_rendered is None:
+    # 4) Générer depuis le média source (téléchargé du storage) — ou depuis la
+    #    version éditée / le rendu édité quand le média en porte une.
+    if src_rendered is None and src_tmp is None:
         src_tmp = os.path.join(TEMP_DIR, f"tsrc_{row['id']}{row['ext'] or ''}")
         if not storage.download(row["final_path"], src_tmp):
             with contextlib.suppress(OSError):
@@ -1959,6 +1984,120 @@ def _invalidate_media_edits(row):
         with contextlib.suppress(OSError):
             os.remove(path)
 
+
+# ── VERSION ÉDITÉE (édition rasterisée par l'outil externe miniPaint) ────────
+#
+# Modèle : l'ORIGINAL n'est JAMAIS écrasé (``media_files.final_path`` et son
+# fichier restent intacts). La version éditée est un FICHIER à part, rangé sur
+# le storage dans le dossier ``edit/`` VOISIN du média — même convention que
+# les masques PNG (``edit/<base>_mask_<id>.png``) — et suivie par une ligne
+# ``media_editions`` (``media_id`` clé primaire, ``storage_path``,
+# ``ext``, ``rev``). ``media_files.has_edits`` = 1 et ``thumb_rev`` +1 à chaque
+# changement : la vignette et l'aperçu suivent.
+#
+# PRIORITÉ D'AFFICHAGE (vignette, ``/preview``, ``/export``, ré-édition) :
+#   version éditée (``media_editions``)  >  rendu ``.edt`` (``media_edits``)
+#   >  original (``/download``, toujours lui).
+# ``/download`` RESTE l'original, octet pour octet.
+
+def _edition_row(media_id):
+    """Ligne ``media_editions`` d'un média (ou ``None``).
+
+    C'est la SOURCE DE VÉRITÉ de la version éditée : ``media_files.has_edits``
+    n'en est que l'indicateur dénormalisé (lu par l'UI sans jointure).
+    Tolérant : une base non migrée (table absente) rend ``None`` plutôt qu'une
+    erreur 500.
+    """
+    conn = get_db()
+    try:
+        return conn.execute(
+            "SELECT * FROM media_editions WHERE media_id = ?", (media_id,)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _has_edition(media_id):
+    """Le média porte-t-il une version éditée ? (booléen, jamais d'erreur)."""
+    return _edition_row(media_id) is not None
+
+
+def _edition_file_ref(row, ext):
+    """Référence relative de la version éditée : ``edit/<base>_edited.<ext>``.
+
+    Convention IDENTIQUE aux masques (``_edits_mask_file_ref``) : le fichier
+    vit dans le dossier ``edit/`` voisin du média sur le storage.
+    """
+    base = _sanitize_filename(row["filename"] or f"media-{row['id']}")
+    return f"{EDIT_DIR_NAME}/{base}_edited{ext}"
+
+
+def _edition_remote_path(row, ext):
+    """Chemin STORAGE (relatif) de la version éditée de CE média.
+
+    Même règle de confinement que ``_edits_mask_remote_path`` : le fichier
+    reste sous ``<dossier du média>/edit/``. Lève ``ValueError`` si le chemin
+    construit n'est pas un relatif sain.
+    """
+    ref = _edition_file_ref(row, ext)
+    media_dir = os.path.dirname(row["final_path"] or "")
+    rel = f"{media_dir}/{ref}" if media_dir else ref
+    _assert_safe_relpath(rel)
+    return rel
+
+
+def _delete_edition_file(storage, edition):
+    """Supprime du storage le fichier d'une version éditée (best-effort)."""
+    path = (edition["storage_path"] if edition else "") or ""
+    if not path:
+        return False
+    try:
+        return bool(storage.delete(path))
+    except Exception:
+        logging.warning("[media] suppression de la version éditée échouée : %s", path)
+        return False
+
+
+def _serve_edition(row, edition, *, as_attachment, download_name):
+    """Sert la version éditée depuis le storage (fichier temporaire éphémère).
+
+    Retourne la réponse Flask, ou ``None`` si le fichier est illisible depuis le
+    storage (l'appelant décide alors de l'erreur). Aucune copie durable : le
+    temporaire vit dans ``TEMP_DIR`` pour la durée de la réponse et est supprimé
+    à la fermeture (``call_on_close``), comme ``/download``.
+    """
+    storage = get_storage()
+    ext = edition["ext"] or ""
+    local_tmp = os.path.join(
+        TEMP_DIR, f"ed_{row['id']}_{secrets.token_hex(6)}{ext}"
+    )
+
+    def _cleanup_local_tmp():
+        with contextlib.suppress(Exception):
+            os.remove(local_tmp)
+
+    if not storage.download(edition["storage_path"], local_tmp):
+        _cleanup_local_tmp()
+        return None
+    try:
+        response = send_file(
+            local_tmp,
+            as_attachment=as_attachment,
+            download_name=download_name,
+            mimetype=_MIME_BY_EXT.get(ext, "application/octet-stream"),
+            conditional=False,
+            max_age=0,
+        )
+    except Exception:
+        _cleanup_local_tmp()
+        raise
+    response.headers["Cache-Control"] = EXPORT_CACHE_CONTROL
+    response.call_on_close(_cleanup_local_tmp)
+    return response
+
+
 def _parse_bulk_ids(data):
     """Valide ``{ids: [...]}`` → liste d'entiers uniques (ou ``None`` si invalide).
 
@@ -2033,6 +2172,11 @@ def _purge_media_row(row):
             _delete_edit_masks(storage, row, edit_files)
     except Exception:
         logging.exception("[media] nettoyage des masques d'édition échoué pour id=%s", row["id"])
+    # VERSION ÉDITÉE (miniPaint) : le fichier du storage ET la ligne
+    # ``media_editions`` disparaissent avec le média — aucun orphelin possible,
+    # ni sur le storage ni en base (FK sans cascade).
+    with contextlib.suppress(Exception):
+        _delete_edition_file(storage, _edition_row(row["id"]))
     conn = get_db()
     try:
         # SUPPRESSION DES TAGS : EXPLICITE (la cascade demandée vit ICI). Elle
@@ -2044,6 +2188,7 @@ def _purge_media_row(row):
         conn.execute("DELETE FROM media_tags WHERE media_id = ?", (row["id"],))
         # ÉDITION : même garde-fou (FK ``media_edits.media_id`` sans cascade).
         conn.execute("DELETE FROM media_edits WHERE media_id = ?", (row["id"],))
+        conn.execute("DELETE FROM media_editions WHERE media_id = ?", (row["id"],))
         # MÉDIAS DÉRIVÉS (éditions miniPaint) : ils SURVIVENT à la purge de
         # leur source (aucune FK, colonne simple). On coupe seulement le lien
         # pour ne jamais laisser une référence pendante vers un id disparu.
@@ -3460,11 +3605,13 @@ def media_export(media_id):
     la présence n'est pas garantie — cf. le bug WAV/MP3 du pack. L'UI télécharge
     donc les vidéos/audios dans leur format d'origine, sans conversion.
 
-    Compromis coût/qualité : conversion **À LA VOLÉE depuis l'ORIGINAL**, jamais
-    depuis le cache de vignettes (qui plafonne à 512 px et ré-encode en JPEG
-    q=82 : l'utiliser dégraderait l'export). Aucun nouveau cache n'est créé ;
-    le fichier converti vit dans ``TEMP_DIR`` pour la durée de la réponse et est
-    supprimé à la fermeture (``call_on_close``), comme ``/download``.
+    Compromis coût/qualité : conversion **À LA VOLÉE** depuis la VERSION
+    ÉDITÉE quand le média en porte une (``media_editions`` : c'est l'image que
+    la galerie montre), sinon depuis le rendu ``.edt``, sinon depuis l'ORIGINAL —
+    jamais depuis le cache de vignettes (qui plafonne à 512 px et ré-encode en
+    JPEG q=82 : l'utiliser dégraderait l'export). Aucun nouveau cache n'est
+    créé ; le fichier converti vit dans ``TEMP_DIR`` pour la durée de la réponse
+    et est supprimé à la fermeture (``call_on_close``), comme ``/download``.
 
     MÉTADONNÉES : un export converti NE CONSERVE PAS l'EXIF/ICC ni un quelconque
     bloc texte (Pillow réécrit l'image, sans copie des métadonnées). Ce n'est
@@ -3535,12 +3682,43 @@ def media_export(media_id):
             503,
         )
 
-    # ÉDITION : rendu HORS REQUÊTE (``media_render``). S'il est prêt, l'export
-    # part du PNG rendu (déjà EXIF-transposé puis édité = sortie EXACTE de
-    # ``image_edits.render``, 0 LSB) ; sinon 202 ``render_pending`` /
-    # 503 ``render_failed`` — jamais un fichier qui ferait croire au contraire.
+    storage = get_storage()
+    token = secrets.token_hex(6)
+    src_tmp = os.path.join(TEMP_DIR, f"exp_src_{media_id}_{token}{row['ext'] or ''}")
+    out_ext = _EXPORT_EXT[fmt]
+    out_tmp = os.path.join(TEMP_DIR, f"exp_out_{media_id}_{token}{out_ext}")
+
+    def _cleanup_export_tmp():
+        for path in (src_tmp, out_tmp):
+            with contextlib.suppress(Exception):
+                os.remove(path)
+
+    # SOURCE DE L'EXPORT, par ordre de priorité :
+    #   1. VERSION ÉDITÉE (miniPaint, ``media_editions``) — c'est ce que
+    #      l'utilisateur voit dans la galerie ;
+    #   2. rendu ``.edt`` (``media_render``) : rendu HORS REQUÊTE, s'il est prêt
+    #      l'export part du PNG rendu (déjà EXIF-transposé puis édité = sortie
+    #      EXACTE de ``image_edits.render``, 0 LSB) ; sinon 202
+    #      ``render_pending`` / 503 ``render_failed`` — jamais un fichier qui
+    #      ferait croire au contraire ;
+    #   3. original (téléchargé du storage).
     rendered_ready = None
-    if _media_has_edits(row):
+    edition = _edition_row(media_id)
+    if edition is not None:
+        # Le chemin de la version éditée remplace celui de l'original : c'est
+        # lui que ``_cleanup_export_tmp`` supprimera.
+        src_tmp = os.path.join(
+            TEMP_DIR, f"exp_ed_{media_id}_{token}{edition['ext'] or ''}"
+        )
+        if not storage.download(edition['storage_path'], src_tmp):
+            _cleanup_export_tmp()
+            return _export_error(
+                "La version éditée est illisible depuis le stockage",
+                'source_unavailable',
+                500,
+            )
+        rendered_ready = src_tmp
+    elif _media_has_edits(row):
         erow = _edits_row(media_id)
         if erow is not None:
             render_status, rendered_path = media_render.ensure_rendered(row, erow)
@@ -3557,17 +3735,6 @@ def media_export(media_id):
                     503,
                 )
             rendered_ready = rendered_path
-
-    storage = get_storage()
-    token = secrets.token_hex(6)
-    src_tmp = os.path.join(TEMP_DIR, f"exp_src_{media_id}_{token}{row['ext'] or ''}")
-    out_ext = _EXPORT_EXT[fmt]
-    out_tmp = os.path.join(TEMP_DIR, f"exp_out_{media_id}_{token}{out_ext}")
-
-    def _cleanup_export_tmp():
-        for path in (src_tmp, out_tmp):
-            with contextlib.suppress(Exception):
-                os.remove(path)
 
     if rendered_ready is not None:
         try:
@@ -3626,15 +3793,22 @@ def media_preview(media_id):
     """Aperçu de l'image ÉDITÉE (pour la lightbox), sans casser /download.
 
     La lightbox web affichait l'ORIGINAL (``/download``) : une édition
-    n'apparaissait jamais en grand. Cette route dédiée sert :
+    n'apparaissait jamais en grand. Cette route dédiée sert, dans CET ORDRE DE
+    PRIORITÉ :
 
-      * média SANS édition (ou non-image) → l'original, mêmes règles que
-        ``/download`` (délégation : contrat inchangé) ;
-      * média ÉDITÉ → le PNG rendu (``media_render``, cache local, sortie
-        exacte de ``image_edits.render``) avec ``Cache-Control: no-store`` ;
-      * rendu en cours → **202** ``{"code": "render_pending", "status":
-        "pending", ...}`` (état HONNÊTE : le client sait que ça arrive) ;
-      * rendu en échec → **503** ``{"code": "render_failed", ...}``.
+      1. média portant une VERSION ÉDITÉE (``media_editions``, édition
+         miniPaint) → le FICHIER édité, **200** ``Cache-Control: no-store``,
+         servi sans passer par le worker ``media_render`` (le fichier EST le
+         rendu). Fichier illisible sur le storage → **503**
+         ``edition_unavailable`` (jamais l'original : il ferait croire que
+         l'édition n'existe pas) ;
+      2. média ÉDITÉ par l'ancien ``.edt`` (``media_edits``) → le PNG rendu
+         (``media_render``, cache local, sortie exacte de
+         ``image_edits.render``) avec ``Cache-Control: no-store`` ; rendu en
+         cours → **202** ``{"code": "render_pending", ...}``, échec → **503**
+         ``{"code": "render_failed", ...}`` ;
+      3. média SANS édition (ou non-image) → l'original, mêmes règles que
+         ``/download`` (délégation : contrat inchangé).
 
     Aucune écriture, aucun paramètre : GET pur utilisable dans un ``<img>``.
     """
@@ -3648,6 +3822,27 @@ def media_preview(media_id):
     if err:
         return err
 
+    # 1) VERSION ÉDITÉE (miniPaint) : priorité absolue.
+    edition = _edition_row(media_id)
+    if row['kind'] == 'image' and edition is not None:
+        served = _serve_edition(
+            row, edition, as_attachment=False,
+            download_name=(row['filename'] or f"media-{media_id}")
+            + (edition['ext'] or ''),
+        )
+        if served is not None:
+            return served
+        resp = jsonify({
+            'code': 'edition_unavailable',
+            'status': 'error',
+            'rev': int(edition['rev'] or 0),
+            'error': "La version éditée est illisible depuis le stockage.",
+        })
+        resp.status_code = 503
+        resp.headers['Cache-Control'] = EXPORT_CACHE_CONTROL
+        return resp
+
+    # 2) Édition ``.edt`` (ancien éditeur, toujours servi) puis original.
     erow = _edits_row(media_id)
     if row['kind'] != 'image' or erow is None or not _media_has_edits(row):
         # Pas d'édition : l'aperçu EST l'original (contrat /download inchangé).
@@ -4257,10 +4452,15 @@ def media_edits_delete(media_id):
         conn = get_db()
         try:
             conn.execute("DELETE FROM media_edits WHERE media_id = ?", (media_id,))
+            # ``has_edits`` ne tombe à 0 que s'il ne reste AUCUNE version
+            # éditée (``media_editions``, outil externe miniPaint) : les deux
+            # éditions peuvent coexister et la version éditée a la priorité
+            # d'affichage — l'effacer par erreur ferait réapparaître l'original
+            # dans la galerie.
             conn.execute(
-                "UPDATE media_files SET has_edits = 0, thumb_rev = thumb_rev + 1 "
+                "UPDATE media_files SET has_edits = ?, thumb_rev = thumb_rev + 1 "
                 "WHERE id = ?",
-                (media_id,),
+                (1 if _has_edition(media_id) else 0, media_id),
             )
             conn.commit()
             frow = conn.execute(
@@ -4272,14 +4472,269 @@ def media_edits_delete(media_id):
         _invalidate_media_edits(row)
         media_render.invalidate(media_id, row)
     removed = _delete_edit_masks(storage, row, files)
+    has_edits_left = _has_edition(media_id) if deleted else _media_has_edits(row)
     return jsonify({
         'ok': True,
         'deleted': deleted,
         'masks_removed': removed,
-        'has_edits': False if deleted else _media_has_edits(row),
+        'has_edits': has_edits_left,
         'thumb_rev': _thumb_rev(frow),
         'thumb': _thumb_url(frow),
     })
+
+
+@app.route('/api/media/<int:media_id>/edition', methods=['PUT', 'POST'])
+def media_edition_put(media_id):
+    """Enregistre la VERSION ÉDITÉE d'un média (outil externe miniPaint).
+
+    C'est la SEULE écriture de l'édition miniPaint. Elle NE CRÉE PAS de
+    nouveau média : elle attache un FICHIER édité au média EXISTANT.
+
+    * l'ORIGINAL n'est JAMAIS écrasé — ``media_files.final_path``, son fichier,
+      sa taille et son ``filename`` restent intacts (``/download`` sert
+      toujours l'original) ;
+    * le fichier édité vit sur le storage à côté du média :
+      ``edit/<base>_edited.<ext>`` (même dossier ``edit/`` que les masques) ;
+    * la ligne ``media_editions`` est créée/remplacée (``rev`` +1),
+      ``media_files.has_edits = 1``, ``thumb_rev`` +1 et les TROIS vignettes
+      du cache LOCAL sont retirées → la vignette, ``/preview`` et ``/export``
+      suivent immédiatement.
+
+    Body ``multipart/form-data`` :
+
+      - ``data`` (fichier image, OBLIGATOIRE) : le rendu de l'outil (PNG, JPG
+        ou WEBP). Un seul envoi : l'édition est UNE image, pas un envoi
+        d'archive ; le flux chunké ``init/chunk/complete`` reste dédié aux
+        médias arbitraires (vidéos de plusieurs Go, reprise possible).
+      - ``ext`` (optionnel) : ``.png`` | ``.jpg`` | ``.jpeg`` | ``.webp`` —
+        à défaut, déduite du nom du fichier envoyé puis du type MIME.
+
+    Validations (message FR + code stable, jamais un fichier douteux accepté) :
+
+      - 400 ``edition_missing_file`` : aucun fichier ``data`` ;
+      - 400 ``edition_ext_invalid`` : extension hors ``_EXT_BY_KIND['image']`` ;
+      - 400 ``edition_invalid_image`` : Pillow n'arrive pas à lire l'image ;
+      - 413 ``edition_too_large`` : au-delà de ``_get_max_media_size()`` ;
+      - 400 ``edition_not_image`` : le média n'est pas une image ;
+      - 401/403/404 : les gardes habituelles (``_media_owner_guard``).
+
+    Réponse : ``_media_json`` de la ligne média à jour (``has_edits``,
+    ``has_edition``, ``thumb_rev``, ``thumb``).
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    user_id = _get_current_user_id()
+
+    row = _fetch_media(media_id)
+    err = _media_owner_guard(row, user_id)
+    if err:
+        return err
+    if row['kind'] != 'image':
+        return _edits_error(
+            f"L'édition ne s'applique qu'aux images (média de type '{row['kind']}')",
+            'edition_not_image',
+        )
+
+    if 'data' not in request.files:
+        return _edits_error("Fichier image requis (champ 'data')", 'edition_missing_file')
+    upload = request.files['data']
+
+    # Extension : champ explicite → nom du fichier envoyé → type MIME.
+    ext = _normalize_ext(request.form.get('ext') or '')
+    if not ext:
+        ext = _normalize_ext(os.path.splitext(upload.filename or '')[1])
+    if not ext:
+        mime = (upload.mimetype or '').lower()
+        for cand, m in _MIME_BY_EXT.items():
+            if m == mime and cand in _EXT_BY_KIND['image']:
+                ext = cand
+                break
+    if not _validate_ext('image', ext):
+        return _edits_error(
+            f"extension '{ext or '?'}' invalide pour la version éditée "
+            f"(attendu : {', '.join(sorted(_EXT_BY_KIND['image']))})",
+            'edition_ext_invalid',
+        )
+
+    max_size = _get_max_media_size()
+    tmp = os.path.join(TEMP_DIR, f"edw_{media_id}_{secrets.token_hex(6)}{ext}")
+    written = 0
+    try:
+        with open(tmp, 'wb') as fh:
+            while True:
+                buf = upload.stream.read(262144)
+                if not buf:
+                    break
+                written += len(buf)
+                if written > max_size:
+                    raise ValueError('too_large')
+                fh.write(buf)
+    except ValueError:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        return _edits_error(
+            f"Image trop volumineuse (max {max_size // (1024 ** 3)} GB)",
+            'edition_too_large',
+            413,
+        )
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        logging.exception("[media] lecture de la version éditée échouée id=%s", media_id)
+        return _edits_error(
+            "Lecture du fichier envoyé impossible", 'edition_storage_failed', 500
+        )
+
+    def _drop_tmp():
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+
+    if written == 0:
+        _drop_tmp()
+        return _edits_error("Image vide : rien à enregistrer", 'edition_missing_file')
+
+    # Garde-fou d'intégrité : avec Pillow, un fichier qui n'est pas une image
+    # lisible est refusé AVANT d'écrire sur le storage.
+    if _pillow_available():
+        try:
+            from PIL import Image
+            with Image.open(tmp) as im:
+                im.load()
+                if im.width <= 0 or im.height <= 0:
+                    raise ValueError("dimensions invalides")
+        except Exception:
+            _drop_tmp()
+            return _edits_error(
+                "Le fichier envoyé n'est pas une image lisible", 'edition_invalid_image'
+            )
+
+    try:
+        remote_path = _edition_remote_path(row, ext)
+    except ValueError:
+        _drop_tmp()
+        return _edits_error(
+            'Chemin de stockage invalide pour la version éditée', 'edition_storage_failed', 500
+        )
+
+    storage = get_storage()
+    old = _edition_row(media_id)
+    if not storage.upload(tmp, remote_path):
+        _drop_tmp()
+        return _edits_error(
+            "Écriture de la version éditée sur le stockage impossible",
+            'edition_storage_failed',
+            500,
+        )
+
+    try:
+        conn = get_db()
+        try:
+            conn.execute(
+                "INSERT INTO media_editions (media_id, user_id, storage_path, ext, rev, updated_at) "
+                "VALUES (?, ?, ?, ?, 1, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(media_id) DO UPDATE SET user_id = excluded.user_id, "
+                "storage_path = excluded.storage_path, ext = excluded.ext, "
+                "rev = media_editions.rev + 1, updated_at = CURRENT_TIMESTAMP",
+                (media_id, user_id, remote_path, ext),
+            )
+            conn.execute(
+                "UPDATE media_files SET has_edits = 1, thumb_rev = thumb_rev + 1 "
+                "WHERE id = ?",
+                (media_id,),
+            )
+            conn.commit()
+            frow = conn.execute(
+                "SELECT * FROM media_files WHERE id = ?", (media_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        logging.exception("[media] écriture de la version éditée échouée id=%s", media_id)
+        return _edits_error(
+            "Enregistrement de la version éditée impossible", 'edition_storage_failed', 500
+        )
+
+    # Ancienne version d'une AUTRE extension (ex. ``_edited.png`` puis
+    # ``_edited.jpg``) : son fichier serait orphelin sur le storage.
+    if (old is not None and (old['storage_path'] or '') != remote_path):
+        _delete_edition_file(storage, old)
+
+    _invalidate_media_edits(row)
+    logging.info(
+        "[media] version éditée enregistrée id=%s → %s (%s octets) user=%s",
+        media_id, remote_path, written, user_id,
+    )
+    return jsonify(_media_json(frow))
+
+
+@app.route('/api/media/<int:media_id>/edition', methods=['DELETE'])
+def media_edition_delete(media_id):
+    """« Réinitialiser les modifications » : retour à l'ORIGINAL.
+
+    Supprime le FICHIER de la version éditée du storage ET sa ligne
+    ``media_editions``, remet ``media_files.has_edits`` (``1`` seulement s'il
+    reste une édition ``.edt``, sinon ``0``), incrémente ``thumb_rev`` et retire
+    les trois vignettes du cache LOCAL. L'original du média n'a JAMAIS été
+    touché : après ce DELETE, vignette, ``/preview``, ``/export`` et
+    ``/download`` servent de nouveau l'original, à l'octet près.
+
+    404 ``edition_absent`` s'il n'y a aucune version éditée (idempotence non
+    simulée : l'UI ne propose l'action que si ``has_edits``). Réponse :
+    ``_media_json`` à jour.
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    user_id = _get_current_user_id()
+
+    row = _fetch_media(media_id)
+    err = _media_owner_guard(row, user_id)
+    if err:
+        return err
+
+    edition = _edition_row(media_id)
+    if edition is None:
+        resp = jsonify({
+            'error': "Aucune version éditée à supprimer",
+            'code': 'edition_absent',
+        })
+        resp.status_code = 404
+        resp.headers['Cache-Control'] = EXPORT_CACHE_CONTROL
+        return resp
+
+    storage = get_storage()
+    removed = _delete_edition_file(storage, edition)
+
+    conn = get_db()
+    try:
+        conn.execute("DELETE FROM media_editions WHERE media_id = ?", (media_id,))
+        # ``has_edits`` reflète l'ENSEMBLE des éditions attachées : il ne tombe
+        # à 0 que s'il ne reste AUCUNE ligne ``media_edits`` (.edt).
+        remaining = conn.execute(
+            "SELECT 1 FROM media_edits WHERE media_id = ?", (media_id,)
+        ).fetchone()
+        conn.execute(
+            "UPDATE media_files SET has_edits = ?, thumb_rev = thumb_rev + 1 "
+            "WHERE id = ?",
+            (1 if remaining else 0, media_id),
+        )
+        conn.commit()
+        frow = conn.execute(
+            "SELECT * FROM media_files WHERE id = ?", (media_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+
+    # Le cache LOCAL de vignette est indexé par (id, final_path) SANS
+    # ``thumb_rev`` : sans cette purge, l'ancienne vignette éditée resterait
+    # servie depuis le disque malgré la nouvelle révision.
+    _invalidate_media_edits(row)
+    logging.info(
+        "[media] version éditée supprimée id=%s (fichier=%s) user=%s",
+        media_id, 'oui' if removed else 'déjà absent', user_id,
+    )
+    return jsonify(_media_json(frow))
 
 
 @app.route('/api/media/<int:media_id>/metadata', methods=['GET'])

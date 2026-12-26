@@ -935,6 +935,36 @@ def _create_post_migration_tables(conn):
         )
     """)
 
+    # ── Table Media editions (VERSION ÉDITÉE attachée à UN média) ──
+    # Modèle « version éditée » de l'outil externe miniPaint : le fichier
+    # ÉDITÉ vit sur le STORAGE à côté du média (``edit/<base>_edited.<ext>``,
+    # même dossier ``edit/`` que les masques), l'ORIGINAL n'est JAMAIS écrasé
+    # (``media_files.final_path`` et son fichier restent intacts).
+    #
+    # Différence avec ``media_edits`` (qui porte le document ``.edt`` v2 de
+    # l'ancien éditeur, TOUJOURS géré par ses propres routes) : ici il n'y a
+    # qu'un FICHIER rendu, sans document de réglages. Les deux tables peuvent
+    # coexister ; la version éditée a la PRIORITÉ à l'affichage (vignette,
+    # ``/preview``, ``/export``, ré-édition).
+    #
+    # ``storage_path`` = chemin COMPLET relatif au storage (pas seulement une
+    # référence ``edit/…``) : il est figé à l'écriture, donc robuste même si le
+    # nom du média change ensuite. ``ext`` porte l'extension réelle du fichier
+    # éditée (le type MIME et la conversion d'export en dépendent).
+    # FK ``media_id`` SANS cascade : la purge EXPLICITE passe par
+    # ``_purge_media_row`` (même garde-fou que ``media_tags``/``media_edits``).
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS media_editions (
+            media_id INTEGER PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            storage_path TEXT NOT NULL,
+            ext TEXT NOT NULL DEFAULT '',
+            rev INTEGER NOT NULL DEFAULT 1,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (media_id) REFERENCES media_files(id)
+        )
+    """)
+
 
 def _migrate_shared_workflows(conn):
     """Migration : colonne ``thumbnail`` pour ``shared_workflows``.

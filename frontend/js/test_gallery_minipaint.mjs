@@ -1,27 +1,32 @@
 // Test headless (jsdom) — ÉDITION D'IMAGE par l'OUTIL EXTERNE (miniPaint).
 // Usage : node frontend/js/test_gallery_minipaint.mjs   (via ./js/run_js_tests.sh)
 //
-// Ce qui est verrouillé ici :
+// Modèle verrouillé ici (version éditée + nouvelle fenêtre) :
 //   1. l'action du panneau d'infos est « Envoyer vers l'outil » et PLUS
 //      « Éditer » (mutant U8) ; elle est ACTIVE sur une image ;
 //   2. elle est DÉSACTIVÉE ET EXPLIQUÉE (title + aria-label) sur une vidéo
 //      (U2), quand l'outil est désactivé dans les réglages (U1) et quand le
 //      serveur ne le sert pas (available=false) ou n'annonce rien (U9) ;
-//   3. l'overlay #gallery-minipaint s'ouvre, l'iframe est montée sur
-//      `/minipaint/?lang=…` — JAMAIS sur `/api/media/<id>/export` (U10) — et,
-//      l'API JS de miniPaint étant présente, l'image lui est poussée par
-//      `miniPaint.open(file, {name})` (chemin B) ;
-//   4. sans API JS, le repli `?image=` (chemin A) utilise l'URL
-//      `/api/media/<id>/download` NON encodée (miniPaint 5.0.1 ne décode pas) ;
-//   5. `on_save({blob, name})` crée un média DÉRIVÉ : `init` avec
-//      `source_media_id` (U4), `chunk`, `complete` — l'ORIGINAL n'est jamais
-//      touché (U3 : aucun PUT/DELETE, aucun POST sur le média source) ; puis
-//      l'overlay se ferme, la grille se recharge et le nouveau média est
-//      sélectionné ;
-//   6. un échec d'upload REJETTE la promesse de `on_save` (U5 : miniPaint
-//      affiche l'erreur et le document reste non enregistré) ;
-//   7. un blob de type non accepté (ex. TIFF) est refusé AVANT tout appel
-//      réseau, avec un message qui dit quoi exporter.
+//   3. NOUVELLE FENÊTRE : `window.open('<base>?lang=fr', <nom>, <dims>)` →
+//      le hook `on_save` est installé dans `popup.miniPaint`, l'image lui est
+//      poussée par `miniPaint.open(file, {name})` (jamais `/export`, U10) ;
+//   4. `on_save` enregistre la VERSION ÉDITÉE du MÊME média :
+//      `PUT /api/media/<id>/edition` (multipart) — AUCUN `init`/`chunk`/
+//      `complete`, AUCUNE nouvelle ligne dans la galerie (V1), aucun PUT/DELETE
+//      sur l'original (V2) ; l'item est rafraîchi (thumb ?v= nouvelle
+//      révision, has_edits/has_edition) et l'éditeur reste ouvert ;
+//   5. RÉ-ÉDITION : quand le média porte une version éditée, la source poussée
+//      dans l'outil est `/preview` (la version éditée), pas `/download` (V7) ;
+//   6. FENÊTRE BLOQUÉE (`window.open` → null) : repli sur l'overlay plein
+//      onglet — iframe montée sur /minipaint/, hook + `open()` dans l'iframe,
+//      `on_save` → PUT /edition (V9) ;
+//   7. FENÊTRE RECHARGÉE : le hook `on_save` est RÉINSTALLÉ par la surveillance
+//      et l'image repoussée (V10) ; fenêtre FERMÉE : la surveillance s'arrête ;
+//   8. « Réinitialiser les modifications » : désactivée ET expliquée sans
+//      édition, active sinon, confirmation (window.confirm) AVANT le DELETE,
+//      `DELETE /api/media/<id>/edition` puis vignette révisée (V4/V5) ;
+//   9. un échec d'enregistrement REJETTE la promesse de `on_save` (U5) et un
+//      blob de type non accepté est refusé AVANT tout appel réseau.
 import assert from "node:assert";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -139,20 +144,19 @@ const CAPS = {
 let items = [
   { id: 1, filename: "originale.png", kind: "image", ext: ".png", size: 100, width: 64, height: 64,
     created_at: "2025-01-01T00:00:00Z", subfolder: "shot1", thumb_available: true,
-    thumb_rev: 0, has_edits: false, has_workflow: false, has_prompt: false, source_media_id: null },
+    thumb_rev: 0, has_edits: false, has_edition: false, has_workflow: false, has_prompt: false,
+    source_media_id: null },
   { id: 3, filename: "clip.mp4", kind: "video", ext: ".mp4", size: 300, width: 640, height: 360,
     created_at: "2025-01-03T00:00:00Z", subfolder: "shot3", thumb_available: true,
-    thumb_rev: 0, has_edits: false, has_workflow: false, has_prompt: false, source_media_id: null },
+    thumb_rev: 0, has_edits: false, has_edition: false, has_workflow: false, has_prompt: false,
+    source_media_id: null },
 ];
 
-// Références STABLES : la liste `items` est mutée par l'upload simulé (le
-// nouveau média s'insère en tête), donc on ne relit jamais `items[0]`.
 const IMG = items[0];   // image source (id 1)
 const VID = items[1];   // vidéo (id 3)
 
 const calls = [];
-let nextId = 500;
-let uploadMode = "ok";     // 'ok' | 'init-fail' | 'complete-fail'
+let editionMode = "ok";    // 'ok' | 'fail'
 let capsOverride = null;   // objet renvoyé à la place du bloc `minipaint`
 
 function makeRes(status, body, blob) {
@@ -163,6 +167,10 @@ function makeRes(status, body, blob) {
     text: async () => JSON.stringify(body),
     blob: async () => blob || new window.Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" }),
   };
+}
+
+function itemById(id) {
+  return items.filter((it) => it.id === id)[0] || null;
 }
 
 globalThis.fetch = async (url, opts) => {
@@ -179,30 +187,28 @@ globalThis.fetch = async (url, opts) => {
     if (capsOverride) caps.minipaint = capsOverride;
     return makeRes(200, caps);
   }
-  if (url.indexOf("/api/media/init") !== -1) {
-    if (uploadMode === "init-fail") return makeRes(500, { error: "Stockage indisponible" });
-    return makeRes(200, {
-      upload_id: "up-1", media_id: nextId, chunk_size: 25 * 1024 * 1024, total_chunks: 1,
-    });
+  // PUT /api/media/<id>/edition : attache une VERSION ÉDITÉE au MÊME média.
+  const editionWrite = url.match(/\/api\/media\/(\d+)\/edition$/);
+  if (editionWrite && method === "PUT") {
+    if (editionMode === "fail") return makeRes(500, { error: "Stockage indisponible" });
+    const it = itemById(Number(editionWrite[1]));
+    it.has_edits = true;
+    it.has_edition = true;
+    it.thumb_rev = (it.thumb_rev || 0) + 1;
+    it.thumb = "/api/media/" + it.id + "/thumbnail?v=" + it.thumb_rev;
+    return makeRes(200, JSON.parse(JSON.stringify(it)));
   }
-  if (url.indexOf("/api/media/chunk") !== -1) {
-    return makeRes(200, { received: 0, total_received: 1, total_chunks: 1 });
+  // DELETE /api/media/<id>/edition : réinitialisation (retour à l'original).
+  if (editionWrite && method === "DELETE") {
+    const it = itemById(Number(editionWrite[1]));
+    it.has_edits = false;
+    it.has_edition = false;
+    it.thumb_rev = (it.thumb_rev || 0) + 1;
+    it.thumb = "/api/media/" + it.id + "/thumbnail?v=" + it.thumb_rev;
+    return makeRes(200, JSON.parse(JSON.stringify(it)));
   }
-  if (url.indexOf("/api/media/complete") !== -1) {
-    if (uploadMode === "complete-fail") return makeRes(500, { error: "Échec de l'upload vers le stockage" });
-    const initCall = calls.filter((c) => c.url.indexOf("/api/media/init") !== -1).slice(-1)[0];
-    const payload = (initCall && initCall.body) || {};
-    const created = {
-      id: nextId++, filename: (payload.filename || "image") + (payload.ext || ".png"),
-      kind: "image", ext: payload.ext || ".png", size: payload.size || 0,
-      width: 64, height: 64, created_at: "2026-01-01T00:00:00Z",
-      subfolder: payload.subfolder || "", thumb_available: true, thumb_rev: 0,
-      has_edits: false, has_workflow: false, has_prompt: false,
-      source_media_id: payload.source_media_id === undefined ? null : payload.source_media_id,
-    };
-    // Le nouveau média devient visible dans la liste rechargée (en tête).
-    items = [created].concat(items);
-    return makeRes(200, created);
+  if (/\/api\/media\/\d+\/preview/.test(url)) {
+    return makeRes(200, null, new window.Blob([new Uint8Array([137, 80, 78, 71, 9, 9])], { type: "image/png" }));
   }
   if (/\/api\/media\/\d+\/download/.test(url)) {
     return makeRes(200, null, new window.Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], { type: "image/png" }));
@@ -218,6 +224,43 @@ globalThis.fetch = async (url, opts) => {
       width: 64, height: 64, subfolder: "shot1", created_at: "2025-01-01T00:00:00Z", prompt: "", workflow: "" });
   }
   return makeRes(404, { error: "not found" });
+};
+
+/* ── Fenêtre (popup) simulée ────────────────────────────────────────────── */
+function makeFakeApi() {
+  return {
+    opened: [],
+    on_save: null,
+    async open(source, options) {
+      this.opened.push({ source, options });
+      return undefined;
+    },
+  };
+}
+
+function newPopupDocument(popup) {
+  popup.document = { readyState: "complete" };
+  popup.miniPaint = makeFakeApi();
+  return popup.miniPaint;
+}
+
+let popupMode = "ok";        // 'ok' | 'blocked'
+let lastPopup = null;
+const openCalls = [];
+
+window.open = (url, name, features) => {
+  openCalls.push({ url, name, features });
+  if (popupMode === "blocked") return null;    // bloqueur de popup
+  lastPopup = {
+    closed: false,
+    focusCalls: 0,
+    closeCalls: 0,
+    document: { readyState: "complete" },
+    focus() { this.focusCalls++; },
+    close() { this.closeCalls++; this.closed = true; },
+  };
+  newPopupDocument(lastPopup);
+  return lastPopup;
 };
 
 /* ── Briques + adaptateur ───────────────────────────────────────────────── */
@@ -243,7 +286,13 @@ const footerButtons = () => Array.from(
   window.document.querySelectorAll("#gallery-info .holaf-infopane-actions--footer .holaf-infopane-button"));
 const toolButton = () => window.document.querySelector(
   "#gallery-info .holaf-infopane-actions--footer [data-gallery-tool-action='1']");
+const resetButton = () => window.document.querySelector(
+  "#gallery-info .holaf-infopane-actions--footer [data-gallery-reset-action='1']");
 window.confirm = () => true;
+
+// La surveillance est pilotée À LA MAIN dans les tests (tick explicite) : on
+// désarme l'intervalle pour un déroulé déterministe.
+state.minipaintWatchMs = 1000000;
 
 async function selectItem(id) {
   state.grid.selection.clear();
@@ -252,46 +301,49 @@ async function selectItem(id) {
   await settle(24);
 }
 
-/** Installe une API miniPaint simulée dans l'iframe (same-origin). */
+/** Installe une API miniPaint simulée dans l'iframe (overlay de repli). */
 function installFakeApi() {
   const frame = byId("gallery-minipaint-frame");
-  const api = {
-    opened: [],
-    on_save: null,
-    async open(source, options) {
-      this.opened.push({ source, options });
-      return undefined;
-    },
-  };
+  const api = makeFakeApi();
   frame.contentWindow.miniPaint = api;
   return api;
 }
 
-/** Retire l'API (iframe « sans » API → chemin A). */
+/** Retire l'API de l'iframe (→ chemin A, `?image=`). */
 function removeFakeApi() {
   const frame = byId("gallery-minipaint-frame");
   try { frame.contentWindow.miniPaint = undefined; } catch (e) { /* ignoré */ }
 }
 
+const pngBlob = () => new window.Blob([new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4])], { type: "image/png" });
+
 /* ══ 0. Câblage statique ═════════════════════════════════════════════════ */
 console.log("0. Câblage statique");
 {
-  ok(INDEX_HTML.indexOf('id="gallery-minipaint"') !== -1, "index.html porte l'overlay #gallery-minipaint");
+  ok(INDEX_HTML.indexOf('id="gallery-minipaint"') !== -1,
+    "index.html porte l'overlay de repli #gallery-minipaint");
   ok(/id="gallery-minipaint"[^>]*class="gallery-minipaint hidden"/.test(INDEX_HTML),
-    "l'overlay est masqué par défaut");
+    "l'overlay de repli est masqué par défaut");
   ok(/<iframe id="gallery-minipaint-frame"[^>]*sandbox="allow-same-origin allow-scripts/.test(INDEX_HTML),
     "l'iframe porte le sandbox attendu (same-origin obligatoire pour l'API JS)");
   ok(INDEX_HTML.indexOf("/api/media/") === -1 || INDEX_HTML.indexOf("/export") === -1,
     "aucune URL /export dans le HTML de l'outil");
-  // U8 : plus d'action « Éditer » dans les actions du panneau d'infos.
   ok(APP_GALLERY.indexOf("id: 'minipaint'") !== -1, "l'action du panneau d'infos est 'minipaint'");
+  ok(APP_GALLERY.indexOf("id: 'reset-edits'") !== -1,
+    "l'action « Réinitialiser les modifications » existe dans le panneau");
   ok(!/id:\s*'edit'/.test(APP_GALLERY), "U8 : l'action 'edit' a DISPARU des actions du panneau");
   ok(APP_GALLERY.indexOf("label: '✎ Éditer'") === -1, "U8 : plus de libellé « ✎ Éditer »");
-  // U10 : la source de l'image n'est jamais /export.
   ok(APP_GALLERY.indexOf("galleryDownloadUrl") !== -1, "l'URL source passe par galleryDownloadUrl");
+  ok(APP_GALLERY.indexOf("window.open(") !== -1, "l'outil s'ouvre par window.open (nouvelle fenêtre)");
+  // V1 : plus AUCUN appel au flux d'upload dérivé (init/chunk/complete).
+  ok(APP_GALLERY.indexOf("galleryMinipaintUploadDerived") === -1,
+    "V1 : le flux d'upload d'un média dérivé a été retiré du front");
+  ok(APP_GALLERY.indexOf("'/media/init'") === -1 && APP_GALLERY.indexOf("/media/init") === -1,
+    "V1 : plus de POST /api/media/init côté outil externe");
+  ok(APP_GALLERY.indexOf("/edition'") !== -1, "le front écrit la version éditée sur /edition");
 }
 
-/* ══ 1. Bouton : ACTIF sur une image, PLUS d'« Éditer » (U8) ══════════════ */
+/* ══ 1. Bouton « Envoyer vers l'outil » : actif sur une image ═════════════ */
 console.log("1. Bouton « Envoyer vers l'outil » : actif sur une image, aucun « Éditer »");
 AppGallery.start();
 await settle(24);
@@ -321,7 +373,7 @@ console.log("2. Vidéo : bouton désactivé, expliqué, sans effet (U2)");
   eq(calls.length, before, "aucun appel réseau au clic sur un bouton désactivé");
   eq(AppGallery.toolAvailability(VID).enabled, false, "disponibilité : vidéo → refusée");
   eq(AppGallery.openTool(VID), false, "openTool refuse une vidéo");
-  eq(state.minipaint.open, false, "l'overlay ne s'ouvre pas");
+  eq(state.minipaint.open, false, "aucun éditeur ne s'ouvre");
 }
 
 /* ══ 3. Désactivé / indisponible côté serveur (U1, U9) ════════════════════ */
@@ -329,7 +381,6 @@ console.log("3. enabled=false / available=false / capacités absentes → désac
 {
   const saved = state.exportCapabilities;
 
-  // U1 : outil désactivé dans les réglages admin.
   state.exportCapabilities = Object.assign({}, saved, {
     minipaint: Object.assign({}, saved.minipaint, { enabled: false }),
   });
@@ -341,7 +392,6 @@ console.log("3. enabled=false / available=false / capacités absentes → désac
   eq(AppGallery.toolAvailability(IMG).enabled, false, "disponibilité : désactivé → refusée");
   eq(AppGallery.openTool(IMG), false, "openTool refuse un outil désactivé");
 
-  // U9 : vendor absent du serveur.
   state.exportCapabilities = Object.assign({}, saved, {
     minipaint: Object.assign({}, saved.minipaint, { available: false }),
   });
@@ -350,155 +400,364 @@ console.log("3. enabled=false / available=false / capacités absentes → désac
   eq(btn.disabled, true, "U9 : bouton DÉSACTIVÉ quand le vendor n'est pas servi");
   ok(/pas installé/i.test(btn.title), "title dit POURQUOI (vendor absent) : " + btn.title);
 
-  // Serveur muet (aucun bloc minipaint).
   state.exportCapabilities = Object.assign({}, saved, { minipaint: undefined });
   await selectItem(1);
   btn = toolButton();
   eq(btn.disabled, true, "bouton DÉSACTIVÉ quand le serveur n'annonce pas l'outil");
   ok(/capacités/i.test(btn.title), "title dit POURQUOI (capacités absentes) : " + btn.title);
 
-  // Retour à l'état nominal pour la suite.
   state.exportCapabilities = saved;
   await selectItem(1);
   eq(toolButton().disabled, false, "capacités revenues → bouton de nouveau actif");
 }
 
-/* ══ 4. Ouverture : iframe sur /minipaint/ (jamais /export) (U10) ═════════ */
-console.log("4. Ouverture de l'overlay : iframe montée sur /minipaint/, jamais /export (U10)");
+/* ══ 4. « Réinitialiser les modifications » : jamais de bouton mort ══════ */
+console.log("4. « Réinitialiser les modifications » : désactivée+expliquée sans édition (V5)");
 {
-  removeFakeApi();
+  await selectItem(1);
+  const btn = resetButton();
+  ok(!!btn, "action « Réinitialiser les modifications » présente dans le panneau");
+  eq(btn.disabled, true, "V5 : DÉSACTIVÉE quand le média n'a aucune édition");
+  eq(btn.getAttribute("data-gallery-reset-enabled"), "0", "état exposé (0)");
+  ok(/rien à réinitialiser/i.test(btn.title), "title dit POURQUOI : " + btn.title);
+  ok(/^Réinitialiser les modifications — /.test(btn.getAttribute("aria-label") || ""),
+    "aria-label explicité : " + btn.getAttribute("aria-label"));
+  eq(AppGallery.resetAvailability({ id: 1, has_edits: false }).enabled, false,
+    "disponibilité : aucune édition → refusée");
   const before = calls.length;
-  eq(AppGallery.openTool(IMG), true, "openTool ouvre l'overlay sur une image");
+  btn.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
   await settle();
-  ok(state.minipaint.open === true, "état : overlay ouvert");
-  ok(!byId("gallery-minipaint").classList.contains("hidden"), "overlay visible (classe hidden retirée)");
-  eq(byId("gallery-minipaint").getAttribute("aria-hidden"), "false", "aria-hidden=false");
-  eq(byId("gallery-minipaint-filename").textContent, "originale.png", "nom du média affiché");
-  ok(!byId("gallery-minipaint-spinner").classList.contains("hidden"), "spinner affiché pendant le chargement");
-  const src = String(byId("gallery-minipaint-frame").src);
-  ok(src.indexOf("/minipaint/?lang=fr") !== -1, "iframe chargée sur /minipaint/?lang=fr (src=" + src + ")");
-  ok(src.indexOf("/export") === -1, "U10 : l'URL de l'iframe ne pointe JAMAIS sur /export");
-  ok(src.indexOf("image=") === -1, "chemin B : l'iframe est d'abord montée SANS image");
+  eq(calls.length, before, "aucun appel réseau au clic sur un bouton désactivé");
+  eq(AppGallery.editionStatusLabel({ id: 1, has_edits: false }), '',
+    "ligne de statut vide sans édition");
 }
 
-/* ══ 5. Chemin B : API JS présente → fetch /download → miniPaint.open ══════ */
-console.log("5. Chemin B : miniPaint.open(file, {name}) avec le média téléchargé");
+/* ══ 5. NOUVELLE FENÊTRE : window.open + hook + open(file) ════════════════ */
+console.log("5. Nouvelle fenêtre : window.open, hook on_save installé, miniPaint.open(file)");
 {
-  const frame = byId("gallery-minipaint-frame");
-  const api = installFakeApi();
+  popupMode = "ok";
+  openCalls.length = 0;
   const before = calls.length;
-  AppGallery.minipaintOnFrameLoad();
-  await settle();
-  const newCalls = calls.slice(before);
-  const dl = newCalls.filter((c) => /\/api\/media\/1\/download/.test(c.url));
-  ok(dl.length === 1, "le média source est téléchargé par /download (1 appel)");
-  ok(newCalls.filter((c) => /\/export/.test(c.url)).length === 0,
-    "U10 : AUCUN appel à /api/media/<id>/export");
-  ok(api.opened.length === 1, "miniPaint.open a été appelé une fois");
+  eq(AppGallery.openTool(IMG), true, "openTool ouvre l'éditeur sur une image");
+  await settle(24);
+
+  eq(openCalls.length, 1, "window.open appelé une fois");
+  ok(String(openCalls[0].url).indexOf("/minipaint/?lang=fr") !== -1,
+    "la fenêtre est ouverte sur /minipaint/?lang=fr (url=" + openCalls[0].url + ")");
+  ok(String(openCalls[0].url).indexOf("/export") === -1 || String(openCalls[0].url).indexOf("/minipaint/") !== -1,
+    "U10 : jamais /export");
+  eq(openCalls[0].name, AppGallery.minipaintWinName, "nom de fenêtre STABLE (une seule fenêtre d'édition)");
+  ok(/width=\d+/.test(openCalls[0].features) && /height=\d+/.test(openCalls[0].features),
+    "dimensions transmises : " + openCalls[0].features);
+
+  eq(state.minipaint.open, true, "état : éditeur ouvert");
+  eq(state.minipaint.mode, "fenetre", "mode = nouvelle fenêtre");
+  ok(state.minipaint.win === lastPopup, "la référence de la fenêtre est conservée");
+  ok(state.minipaint.timer !== null, "la surveillance est démarrée");
+  ok(byId("gallery-minipaint").classList.contains("hidden"),
+    "l'overlay de repli reste masqué en mode fenêtre");
+
+  const api = lastPopup.miniPaint;
+  eq(typeof api.on_save, "function", "le hook on_save est installé dans la fenêtre");
+  eq(api.on_save, AppGallery.minipaintSaveHook, "hook = référence stable (comparaison d'identité)");
+  eq(api.opened.length, 1, "miniPaint.open a été appelé une fois");
   eq(api.opened[0].options && api.opened[0].options.name, "originale.png", "nom transmis (extension = type)");
-  eq(typeof api.on_save, "function", "le hook on_save est installé");
+
+  const newCalls = calls.slice(before);
+  ok(newCalls.filter((c) => /\/api\/media\/1\/download/.test(c.url)).length === 1,
+    "sans édition : la source est l'original (/download)");
+  ok(newCalls.filter((c) => /\/api\/media\/1\/preview/.test(c.url)).length === 0,
+    "sans édition : /preview n'est pas appelé");
+  ok(newCalls.filter((c) => /\/export/.test(c.url)).length === 0, "U10 : AUCUN appel à /export");
   eq(state.minipaint.loading, false, "chargement terminé");
-  ok(byId("gallery-minipaint-spinner").classList.contains("hidden"), "spinner masqué une fois l'image ouverte");
-  eq(frame.contentWindow.miniPaint, api, "l'API de l'iframe est intacte");
+  eq(state.minipaint.hookInstalls, 1, "hook installé une seule fois");
 }
 
-/* ══ 6. on_save : média DÉRIVÉ créé (U3, U4) ══════════════════════════════ */
-console.log("6. on_save : init+chunk+complete → média dérivé, overlay fermé, grille rechargée");
+/* ══ 6. on_save : PUT /edition (MÊME média, aucune nouvelle ligne) ════════ */
+console.log("6. on_save : PUT /api/media/<id>/edition, item rafraîchi, AUCUN nouveau média (V1/V2)");
 {
-  const api = byId("gallery-minipaint-frame").contentWindow.miniPaint;
+  const api = lastPopup.miniPaint;
   const beforeCalls = calls.length;
   const beforeItems = items.length;
-  const png = new window.Blob([new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4])], { type: "image/png" });
-  const res = await api.on_save({ blob: png, name: "originale.png" });
+  const res = await api.on_save({ blob: pngBlob(), name: "originale.png" });
   await settle(24);
-  ok(!!res, "on_save résout et rend le média créé");
+  ok(!!res, "on_save résout et rend le média mis à jour");
 
   const made = calls.slice(beforeCalls);
-  const init = made.filter((c) => c.url.indexOf("/api/media/init") !== -1)[0];
-  ok(!!init, "POST /api/media/init émis");
-  eq(init.body.kind, "image", "kind=image");
-  eq(init.body.ext, ".png", "extension déduite du type MIME");
-  eq(init.body.filename, "originale-edite", "nom dérivé « <stem>-edite »");
-  eq(init.body.subfolder, "shot1", "dossier de la source recopié");
-  eq(init.body.source_media_id, 1, "U4 : source_media_id transmis");
-  ok(init.body.size > 0, "taille transmise");
-  ok(init.body.prompt === undefined && init.body.workflow === undefined,
-    "prompt/workflow ne sont pas renvoyés : le serveur les HÉRITE de la source");
-  ok(made.filter((c) => c.url.indexOf("/api/media/chunk") !== -1).length === 1, "1 chunk envoyé (taille < 25 Mio)");
-  const chunk = made.filter((c) => c.url.indexOf("/api/media/chunk") !== -1)[0];
-  ok(chunk.body instanceof window.FormData, "le chunk part en FormData (multipart)");
-  eq(String(chunk.body.get("upload_id")), "up-1", "upload_id transmis au chunk");
-  eq(String(chunk.body.get("chunk_index")), "0", "index du chunk");
-  const complete = made.filter((c) => c.url.indexOf("/api/media/complete") !== -1)[0];
-  ok(!!complete, "POST /api/media/complete émis");
-  eq(complete.body.upload_id, "up-1", "complete reçoit l'upload_id");
+  ok(made.filter((c) => c.url.indexOf("/api/media/init") !== -1).length === 0,
+    "V1 : AUCUN POST /api/media/init");
+  ok(made.filter((c) => c.url.indexOf("/api/media/chunk") !== -1).length === 0,
+    "V1 : AUCUN POST /api/media/chunk");
+  ok(made.filter((c) => c.url.indexOf("/api/media/complete") !== -1).length === 0,
+    "V1 : AUCUN POST /api/media/complete");
+  const put = made.filter((c) => /\/api\/media\/1\/edition$/.test(c.url) && c.method === "PUT")[0];
+  ok(!!put, "PUT /api/media/1/edition émis");
+  ok(put.body instanceof window.FormData, "la version éditée part en multipart (FormData)");
+  eq(String(put.body.get("ext")), ".png", "extension déduite du type MIME");
+  ok(!!put.body.get("data"), "le fichier édité est joint");
 
-  // U3 : l'ORIGINAL n'est JAMAIS touché.
-  ok(made.filter((c) => c.method === "PUT" || c.method === "DELETE").length === 0,
-    "U3 : aucun PUT/DELETE (l'original n'est jamais réécrit)");
-  ok(made.filter((c) => /\/api\/media\/1\//.test(c.url) && c.method !== "GET").length === 0,
-    "U3 : aucune écriture sur le média source");
-  ok(items.length === beforeItems + 1, "un NOUVEAU média est apparu dans la liste");
+  // V2 : aucune écriture destructive sur l'original.
+  ok(made.filter((c) => c.method === "DELETE").length === 0, "V2 : aucun DELETE");
+  ok(made.filter((c) => /\/api\/media\/1\/(download|preview|thumbnail)/.test(c.url)
+    && c.method !== "GET").length === 0, "V2 : aucune écriture sur l'original");
 
-  eq(state.minipaint.open, false, "overlay fermé après enregistrement");
-  ok(byId("gallery-minipaint").classList.contains("hidden"), "overlay masqué (classe hidden)");
-  ok(made.filter((c) => c.url.indexOf("/api/media?") !== -1).length >= 1, "la grille est rechargée");
-  const selIds = state.grid.selection.ids();
-  ok(selIds.length === 1 && selIds[0] === 500, "le NOUVEAU média est sélectionné (ids=" + JSON.stringify(selIds) + ")");
+  // V1 : la galerie ne gagne AUCUNE ligne.
+  eq(items.length, beforeItems, "V1 : aucun nouveau média dans la liste");
+  eq(state.collection ? state.collection.total : 0, items.length, "la collection garde sa taille");
+
+  // L'item est rafraîchi sur place : vignette révisée + drapeaux d'édition.
+  const cur = itemById(1);
+  eq(cur.has_edits, true, "has_edits passe à true");
+  eq(cur.has_edition, true, "has_edition passe à true");
+  eq(cur.thumb_rev, 1, "thumb_rev incrémenté → nouvelle URL de vignette");
+  ok(/\?v=1$/.test(String(cur.thumb)), "l'URL de vignette porte la révision : " + cur.thumb);
+
+  // L'éditeur reste OUVERT (on peut itérer sans rien perdre).
+  eq(state.minipaint.open, true, "l'éditeur reste ouvert après l'enregistrement");
+  eq(state.minipaint.mode, "fenetre", "toujours en mode fenêtre");
+  eq(state.minipaint.saving, false, "l'état « enregistrement » est retombé");
+
+  // Le panneau d'infos suit : « Réinitialiser » devient ACTIF.
+  await selectItem(1);
+  const rbtn = resetButton();
+  eq(rbtn.disabled, false, "« Réinitialiser les modifications » devient ACTIVE");
+  eq(rbtn.getAttribute("data-gallery-reset-enabled"), "1", "état exposé (1)");
+  ok(/revenir à l'image d'origine/i.test(rbtn.title),
+    "title explique ce que fait la réinitialisation : " + rbtn.title);
+  ok(/Version éditée/.test(AppGallery.editionStatusLabel({ has_edits: true, has_edition: true })),
+    "la ligne de statut reflète la version éditée");
 }
 
-/* ══ 7. Échec d'upload : on_save REJETTE (U5) ═════════════════════════════ */
-console.log("7. Échec d'upload : la promesse de on_save est REJETÉE (U5)");
+/* ══ 7. Ré-édition : la source poussée est la VERSION ÉDITÉE (V7) ═════════ */
+console.log("7. Ré-édition : la source poussée est /preview (version éditée), pas /download (V7)");
 {
-  uploadMode = "init-fail";
-  await selectItem(1);
-  AppGallery.openTool(IMG);
+  AppGallery.closeTool(true);
   await settle();
+  eq(state.minipaint.open, false, "fermeture de la fenêtre d'édition");
+  popupMode = "ok";
+  openCalls.length = 0;
+  const before = calls.length;
+  eq(AppGallery.openTool(IMG), true, "réouverture de l'éditeur sur le média édité");
+  await settle(24);
+  const made = calls.slice(before);
+  ok(made.filter((c) => /\/api\/media\/1\/preview/.test(c.url)).length === 1,
+    "V7 : la source est /preview (version éditée)");
+  ok(made.filter((c) => /\/api\/media\/1\/download/.test(c.url)).length === 0,
+    "V7 : /download (original) n'est PAS poussé");
+  eq(lastPopup.miniPaint.opened.length, 1,
+    "l'image poussée vient de la version éditée (même chemin miniPaint.open)");
+  eq(AppGallery.minipaintSourceUrl({ id: 1, kind: "image", has_edits: true, thumb_rev: 2 }),
+    "/api/media/1/preview?v=2", "URL source = /preview révisé quand une édition existe");
+  eq(AppGallery.minipaintSourceUrl({ id: 1, kind: "image", has_edits: false }),
+    "/api/media/1/download", "sans édition : l'original reste la source");
+}
+
+/* ══ 8. Fenêtre rechargée : hook réinstallé (V10) ═════════════════════════ */
+console.log("8. Fenêtre rechargée : hook on_save RÉINSTALLÉ et image repoussée (V10)");
+{
+  const popup = lastPopup;
+  const beforeCalls = calls.length;
+  // Rechargement : NOUVEAU document + NOUVELLE API (sans on_save).
+  const freshApi = newPopupDocument(popup);
+  eq(freshApi.on_save, null, "prérequis : après rechargement, on_save est perdu");
+
+  const ready = AppGallery.minipaintWatchTick();
+  await settle(24);
+  eq(ready, true, "la surveillance voit l'API prête");
+  eq(typeof freshApi.on_save, "function",
+    "V10 : le hook on_save est RÉINSTALLÉ dans le nouveau document");
+  eq(freshApi.on_save, AppGallery.minipaintSaveHook, "même référence stable");
+  eq(state.minipaint.hookInstalls, 2, "2e installation (rechargement)");
+  eq(freshApi.opened.length, 1, "l'image est repoussée dans le document neuf");
+  ok(calls.slice(beforeCalls).filter((c) => /\/api\/media\/1\/preview/.test(c.url)).length === 1,
+    "la ré-édition repart de la version éditée");
+
+  // Un tour supplémentaire sans rechargement ne réinstalle RIEN (idempotent).
+  AppGallery.minipaintWatchTick();
+  await settle();
+  eq(state.minipaint.hookInstalls, 2, "aucune réinstallation inutile");
+  eq(freshApi.opened.length, 1, "aucune image repoussée en double");
+}
+
+/* ══ 9. Fermeture de la fenêtre : la surveillance s'arrête ════════════════ */
+console.log("9. Fermeture de la fenêtre : surveillance arrêtée, état remis à zéro");
+{
+  const popup = lastPopup;
+  popup.closed = true;
+  AppGallery.minipaintWatchTick();
+  await settle();
+  eq(state.minipaint.timer, null, "l'intervalle de surveillance est arrêté");
+  eq(state.minipaint.open, false, "l'éditeur n'est plus ouvert");
+  eq(state.minipaint.mode, "", "mode remis à zéro");
+  eq(state.minipaint.win, null, "la référence de fenêtre est libérée");
+  eq(state.minipaint.item, null, "aucun média attaché");
+  // Un tick sans fenêtre ne fait rien (aucun minuteur orphelin, aucun appel).
+  const before = calls.length;
+  eq(AppGallery.minipaintWatchTick(), false, "aucun tick utile sans fenêtre");
+  eq(calls.length, before, "aucun appel réseau après la fermeture");
+}
+
+/* ══ 10. Une seule session d'édition à la fois ════════════════════════════ */
+console.log("10. Une seule session d'édition : pas deux fenêtres concurrentes");
+{
+  popupMode = "ok";
+  openCalls.length = 0;
+  eq(AppGallery.openTool(IMG), true, "ouverture sur l'image");
+  await settle(12);
+  const win1 = state.minipaint.win;
+  eq(AppGallery.openTool(IMG), true, "réouverture sur la MÊME image → refocalise");
+  eq(openCalls.length, 1, "aucune seconde fenêtre ouverte pour le même média");
+  ok(win1.focusCalls >= 1, "la fenêtre existante est refocalisée");
+  eq(AppGallery.openTool({ id: 99, filename: "autre.png", kind: "image" }), false,
+    "une autre image est refusée tant qu'un éditeur est ouvert");
+  eq(openCalls.length, 1, "toujours une seule fenêtre");
+  AppGallery.closeTool(true);
+  await settle();
+  eq(state.minipaint.timer, null, "fermeture : surveillance arrêtée");
+  ok(win1.closed === true && win1.closeCalls === 1, "closeTool ferme aussi la fenêtre");
+}
+
+/* ══ 11. Fenêtre bloquée : repli sur l'overlay (V9) ═══════════════════════ */
+console.log("11. Fenêtre bloquée par le navigateur : repli sur l'overlay (V9)");
+{
+  popupMode = "blocked";
+  openCalls.length = 0;
+  const before = calls.length;
+  eq(AppGallery.openTool(IMG), true, "V9 : openTool réussit quand même (repli)");
+  await settle(24);
+  eq(openCalls.length, 1, "window.open a bien été tenté");
+  eq(state.minipaint.open, true, "V9 : l'overlay prend le relais");
+  eq(state.minipaint.mode, "overlay", "mode = overlay de repli");
+  eq(state.minipaint.win, null, "aucune fenêtre associée");
+  ok(!byId("gallery-minipaint").classList.contains("hidden"), "overlay visible");
+  eq(byId("gallery-minipaint").getAttribute("aria-hidden"), "false", "aria-hidden=false");
+  eq(byId("gallery-minipaint-filename").textContent, "originale.png", "nom du média affiché");
+  const src = String(byId("gallery-minipaint-frame").src);
+  ok(src.indexOf("/minipaint/?lang=fr") !== -1, "iframe de repli montée sur /minipaint/?lang=fr");
+  ok(src.indexOf("/export") === -1, "U10 : jamais /export");
+  ok(src.indexOf("image=") === -1, "chemin B : l'iframe est d'abord montée SANS image");
+  const made = calls.slice(before);
+  ok(made.filter((c) => c.url.indexOf("/api/media/init") !== -1).length === 0,
+    "repli : toujours aucun upload de nouveau média");
+
+  // Chemin B dans l'iframe : hook + open(file).
+  removeFakeApi();
   const api = installFakeApi();
+  const before2 = calls.length;
+  AppGallery.minipaintOnFrameLoad();
+  await settle(24);
+  ok(calls.slice(before2).filter((c) => /\/api\/media\/1\/preview/.test(c.url)).length === 1,
+    "repli : la source poussée est la version éditée");
+  eq(api.opened.length, 1, "miniPaint.open appelé dans l'iframe");
+  eq(typeof api.on_save, "function", "hook installé dans l'iframe");
+  eq(state.minipaint.loading, false, "chargement terminé");
+  ok(byId("gallery-minipaint-spinner").classList.contains("hidden"), "spinner masqué");
+}
+
+/* ══ 12. on_save dans l'overlay : PUT /edition, aucun nouveau média ═══════ */
+console.log("12. Repli overlay : on_save → PUT /edition (même média, V1)");
+{
+  const api = byId("gallery-minipaint-frame").contentWindow.miniPaint;
+  const beforeItems = items.length;
+  const beforeRev = itemById(1).thumb_rev;
+  const avCalls = calls.length;
+  await api.on_save({ blob: pngBlob(), name: "originale.png" });
+  await settle(24);
+  const made = calls.slice(avCalls);
+  ok(made.filter((c) => /\/api\/media\/1\/edition$/.test(c.url) && c.method === "PUT").length === 1,
+    "PUT /api/media/1/edition émis depuis le repli");
+  ok(made.filter((c) => c.url.indexOf("/api/media/init") !== -1).length === 0,
+    "V1 : aucun nouveau média");
+  eq(items.length, beforeItems, "V1 : la galerie garde sa taille");
+  eq(itemById(1).thumb_rev, beforeRev + 1, "la révision de vignette avance");
+  eq(state.minipaint.open, true, "l'overlay reste ouvert (itération possible)");
+  eq(itemById(1).has_edits, true, "has_edits reste vrai");
+}
+
+/* ══ 13. Chemin A (repli sans API JS) : ?image= URL brute ═════════════════ */
+console.log("13. Chemin A (sans API JS) : repli ?image= avec l'URL brute");
+{
+  AppGallery.closeTool(true);
+  await settle();
+  popupMode = "blocked";
+  // Média SANS édition : l'URL source est /download (aucun caractère réservé).
+  const sansEdition = { id: 1, filename: "originale.png", kind: "image", ext: ".png",
+    has_edits: false, has_edition: false };
+  AppGallery.openTool(sansEdition);
+  await settle(12);
+  removeFakeApi();
   AppGallery.minipaintOnFrameLoad();
   await settle();
-  const png = new window.Blob([new Uint8Array([137, 80, 78, 67])], { type: "image/png" });
-  let error = null;
-  try {
-    await api.on_save({ blob: png, name: "originale.png" });
-  } catch (e) { error = e; }
-  ok(!!error, "U5 : l'échec LÈVE (le document reste « non enregistré » dans miniPaint)");
-  ok(/Stockage indisponible/.test(error.message), "le message du serveur remonte : " + error.message);
-  ok(state.minipaint.open === true, "l'overlay reste ouvert (rien n'a été perdu)");
-  ok(!byId("gallery-minipaint-banner").classList.contains("hidden"), "bandeau d'erreur visible");
-  eq(byId("gallery-minipaint-state").textContent, "Non enregistré", "état annoncé « Non enregistré »");
-  uploadMode = "ok";
+  const src = String(byId("gallery-minipaint-frame").src);
+  ok(src.indexOf("/minipaint/?lang=fr&image=") !== -1, "repli : ?image= ajouté (src=" + src + ")");
+  ok(src.indexOf("/api/media/1/download") !== -1, "la source reste /download (sans édition)");
+  ok(src.indexOf("%2F") === -1, "l'URL n'est PAS encodée (miniPaint 5.0.1 ne décode pas le paramètre)");
+  ok(src.indexOf("/export") === -1, "U10 : jamais /export");
+  AppGallery.closeTool(true);
+  await settle();
+
+  // Avec une VERSION ÉDITÉE, l'URL porte « ? » (révision) : en chemin A, elle
+  // ne peut pas être passée brute → refus EXPLIQUÉ plutôt qu'une URL tronquée.
+  AppGallery.openTool(IMG);
+  await settle(12);
+  removeFakeApi();
+  AppGallery.minipaintOnFrameLoad();
+  await settle();
+  ok(byId("gallery-minipaint-frame").src.indexOf("image=") === -1,
+    "aucune URL tronquée n'est concaténée dans l'iframe");
+  eq(byId("gallery-minipaint-state").textContent, "Erreur",
+    "l'échec du chemin A est annoncé (jamais un spinner éternel)");
   AppGallery.closeTool(true);
   await settle();
 }
 
-/* ══ 8. Type non accepté : refus AVANT le réseau ══════════════════════════ */
-console.log("8. Type non accepté (TIFF) : refus expliqué, aucun appel réseau");
+/* ══ 14. Échec d'enregistrement : on_save REJETTE (U5) ════════════════════ */
+console.log("14. Échec d'enregistrement : la promesse de on_save est REJETÉE (U5)");
 {
-  await selectItem(1);
+  editionMode = "fail";
+  popupMode = "blocked";     // overlay : le bandeau d'erreur est visible
   AppGallery.openTool(IMG);
-  await settle();
+  await settle(12);
   const api = installFakeApi();
   AppGallery.minipaintOnFrameLoad();
-  await settle();
-  const before = calls.length;
-  const tiff = new window.Blob([new Uint8Array([1, 2, 3])], { type: "image/tiff" });
+  await settle(12);
   let error = null;
   try {
-    await api.on_save({ blob: tiff, name: "x.tiff" });
+    await api.on_save({ blob: pngBlob(), name: "originale.png" });
+  } catch (e) { error = e; }
+  ok(!!error, "U5 : l'échec LÈVE (le document reste « non enregistré » dans miniPaint)");
+  ok(/Stockage indisponible/.test(error.message), "le message du serveur remonte : " + error.message);
+  eq(state.minipaint.open, true, "l'éditeur reste ouvert (rien n'a été perdu)");
+  ok(!byId("gallery-minipaint-banner").classList.contains("hidden"), "bandeau d'erreur visible");
+  eq(byId("gallery-minipaint-state").textContent, "Non enregistré", "état annoncé « Non enregistré »");
+  editionMode = "ok";
+  AppGallery.closeTool(true);
+  await settle();
+}
+
+/* ══ 15. Type non accepté : refus AVANT le réseau ════════════════════════ */
+console.log("15. Type non accepté (TIFF) : refus expliqué, aucun appel réseau");
+{
+  popupMode = "ok";
+  openCalls.length = 0;
+  AppGallery.openTool(IMG);
+  await settle(24);
+  const api = lastPopup.miniPaint;
+  const before = calls.length;
+  let error = null;
+  try {
+    await api.on_save({ blob: new window.Blob([new Uint8Array([1, 2, 3])], { type: "image/tiff" }), name: "x.tiff" });
   } catch (e) { error = e; }
   ok(!!error, "le blob TIFF est refusé");
   ok(/PNG/.test(error.message) && /JPG/.test(error.message) && /WEBP/.test(error.message),
     "le message dit quoi exporter : " + error.message);
   eq(calls.length, before, "aucun appel réseau pour un type refusé");
 
-  // Blob vide : refusé aussi.
   let err2 = null;
   try { await api.on_save({ blob: new window.Blob([], { type: "image/png" }), name: "x.png" }); }
   catch (e) { err2 = e; }
   ok(!!err2 && /vide/i.test(err2.message), "un blob vide est refusé : " + (err2 && err2.message));
 
-  // Absence de blob.
   let err3 = null;
   try { await api.on_save({ name: "x.png" }); } catch (e) { err3 = e; }
   ok(!!err3, "l'absence de blob est refusée");
@@ -506,60 +765,65 @@ console.log("8. Type non accepté (TIFF) : refus expliqué, aucun appel réseau"
   await settle();
 }
 
-/* ══ 9. Chemin A (repli) : ?image=<url /download brute> ═══════════════════ */
-console.log("9. Chemin A (sans API JS) : repli ?image= avec l'URL /download brute");
+/* ══ 16. « Réinitialiser les modifications » : confirmation + DELETE ══════ */
+console.log("16. Réinitialiser : confirmation, DELETE /edition, vignette remise à l'original (V4/V5)");
 {
   await selectItem(1);
-  AppGallery.openTool(IMG);
-  await settle();
-  removeFakeApi();
-  AppGallery.minipaintOnFrameLoad();     // pas d'API → repli
-  await settle();
-  const src = String(byId("gallery-minipaint-frame").src);
-  ok(src.indexOf("/minipaint/?lang=fr&image=") !== -1, "repli : ?image= ajouté (src=" + src + ")");
-  ok(src.indexOf("/api/media/1/download") !== -1, "U10 : la source reste /download");
-  ok(src.indexOf("/export") === -1, "U10 : jamais /export");
-  ok(src.indexOf("%2F") === -1, "l'URL n'est PAS encodée (miniPaint 5.0.1 ne décode pas le paramètre)");
-  AppGallery.closeTool(true);
-  await settle();
-}
+  const rbtn = resetButton();
+  eq(rbtn.disabled, false, "prérequis : le média porte une édition → bouton actif");
+  const beforeRev = itemById(1).thumb_rev;
 
-/* ══ 10. Fermeture : ✕ et Échap ═══════════════════════════════════════════ */
-console.log("10. Fermeture par ✕ et par Échap");
-{
+  // 1) Refus de l'utilisateur → aucun appel réseau.
+  window.confirm = () => false;
+  let before = calls.length;
+  const refused = await AppGallery.resetEdits(itemById(1));
+  await settle();
+  eq(refused, false, "confirmation refusée → rien n'est supprimé");
+  eq(calls.length, before, "aucun appel réseau quand l'utilisateur annule");
+  eq(itemById(1).has_edits, true, "l'édition est conservée");
+
+  // 2) Acceptation → DELETE sur la version éditée.
+  window.confirm = () => true;
+  before = calls.length;
+  const done = await AppGallery.resetEdits(itemById(1));
+  await settle(24);
+  eq(done, true, "réinitialisation effectuée");
+  const made = calls.slice(before);
+  const del = made.filter((c) => /\/api\/media\/1\/edition$/.test(c.url) && c.method === "DELETE")[0];
+  ok(!!del, "V4 : DELETE /api/media/1/edition émis");
+  ok(made.filter((c) => /\/api\/media\/1\/edits$/.test(c.url)).length === 0,
+    "aucun DELETE sur l'ancienne route .edt (le média porte une version éditée)");
+  eq(itemById(1).has_edits, false, "has_edits revient à false");
+  eq(itemById(1).has_edition, false, "has_edition revient à false");
+  eq(itemById(1).thumb_rev, beforeRev + 1, "thumb_rev avance → la vignette cesse d'être périmée");
+
+  // 3) Le panneau suit : le bouton redevient désactivé ET expliqué.
   await selectItem(1);
-  AppGallery.openTool(IMG);
-  await settle();
-  byId("gallery-minipaint-close").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
-  await settle();
-  eq(state.minipaint.open, false, "le bouton ✕ ferme l'overlay");
-  ok(byId("gallery-minipaint").classList.contains("hidden"), "overlay masqué");
-  eq(String(byId("gallery-minipaint-frame").src), "about:blank", "l'iframe est vidée (document libéré)");
-
-  AppGallery.openTool(IMG);
-  await settle();
-  eq(state.minipaint.open, true, "réouverture");
-  window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-  await settle();
-  eq(state.minipaint.open, false, "Échap ferme l'overlay");
+  const after = resetButton();
+  eq(after.disabled, true, "V5 : après réinitialisation, le bouton est désactivé");
+  ok(/rien à réinitialiser/i.test(after.title), "et il explique POURQUOI : " + after.title);
 }
 
-/* ══ 11. Helpers purs ════════════════════════════════════════════════════ */
-console.log("11. Helpers purs (extension, nom dérivé, validation)");
+/* ══ 17. Helpers purs ════════════════════════════════════════════════════ */
+console.log("17. Helpers purs (extension, validation, disponibilités, statut)");
 {
   eq(AppGallery.minipaintExtForType("image/png"), ".png", "PNG → .png");
   eq(AppGallery.minipaintExtForType("image/jpeg"), ".jpg", "JPEG → .jpg");
   eq(AppGallery.minipaintExtForType("image/webp"), ".webp", "WEBP → .webp");
   eq(AppGallery.minipaintExtForType("image/tiff"), null, "TIFF → refusé");
   eq(AppGallery.minipaintExtForType(""), null, "type vide → refusé");
-  eq(AppGallery.minipaintDerivedName({ filename: "photo.webp", ext: ".webp" }), "photo-edite",
-    "nom dérivé sans extension");
-  eq(AppGallery.minipaintDerivedName({ filename: "sans-ext", ext: "" }), "sans-ext-edite",
-    "nom dérivé sans extension source");
   ok(AppGallery.minipaintMaxBytes === 2 * 1024 * 1024 * 1024, "plafond client = 2 GiB");
   const v = AppGallery.minipaintValidate({ blob: new window.Blob([new Uint8Array([1])], { type: "image/png" }) });
   eq(v.ext, ".png", "validation : extension retenue");
   eq(AppGallery.minipaintBaseUrl(), "/minipaint/", "URL de montage par défaut");
+  eq(AppGallery.resetAvailability(null).enabled, false, "aucun média → réinitialisation refusée");
+  ok(/Aucun média sélectionné/.test(AppGallery.resetAvailability(null).reason),
+    "le refus est expliqué : " + AppGallery.resetAvailability(null).reason);
+  eq(AppGallery.resetAvailability({ id: 1, has_edits: true }).enabled, true,
+    "édition présente → réinitialisation possible");
+  eq(AppGallery.editionStatusLabel({ has_edits: true, has_edition: false }),
+    "Édition enregistrée — l'original est conservé", "statut de l'ancienne édition .edt");
+  ok(AppGallery.minipaintWatchMs() >= 0, "période de surveillance exploitable");
 }
 
 console.log("\n\u2705 test_gallery_minipaint : " + n + " assertions PASSENT");

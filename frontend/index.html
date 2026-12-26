@@ -1383,11 +1383,14 @@
           </div>
         </div>
         <!-- ══ OUTIL EXTERNE : miniPaint (édition d'image) ═════════════════════
-             Overlay PLEIN ONGLET en surimpression de l'onglet Galerie. L'image
-             part dans l'éditeur vendoré (servi sur /minipaint/, HORS frontend/,
-             avec sa propre CSP) ; au retour, un NOUVEAU média dérivé est créé —
-             l'original n'est JAMAIS écrasé. L'iframe est SAME-ORIGIN : c'est
-             une OBLIGATION de miniPaint (son API JS est
+             OVERLAY DE REPLI (plein onglet) de l'éditeur vendoré, servi sur
+             /minipaint/, HORS frontend/ et avec sa propre CSP. Le chemin NOMINAL
+             est une NOUVELLE FENÊTRE (`window.open`) : cet overlay ne sert que
+             si le navigateur la bloque (jamais d'échec sec). Au retour,
+             `on_save` enregistre une VERSION ÉDITÉE du MÊME média (route
+             dédiée `…/edition`) : l'original n'est JAMAIS écrasé et
+             « Réinitialiser les modifications » y revient. L'iframe est
+             SAME-ORIGIN : c'est une OBLIGATION de miniPaint (son API JS est
              `iframe.contentWindow.miniPaint`, il n'y a pas de postMessage),
              d'où `allow-same-origin` dans le sandbox. Le paquet n'est jamais
              modifié : voir minipaint_vendor/5.0.1/manifest.json. -->

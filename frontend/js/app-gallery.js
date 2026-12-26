@@ -574,9 +574,23 @@ function galleryPreviewFields(item) {
     { label: 'Taille', value: galleryFormatBytes(item.size) },
     { label: 'Dossier', value: item.subfolder || '' },
     { label: 'Favori', value: item.favorite ? '★ Oui' : '' },
+    // Ligne de STATUT de l'édition : vide quand le média n'a aucune édition.
+    { label: 'Édition', value: galleryEditionStatusLabel(item) },
     { label: 'Tags', stacked: true, raw: galleryTagsFieldHtml(item.tags_detail), value: '' },
     { label: 'Ajouté le', value: galleryFormatDate(item.created_at) },
   ];
+}
+
+/**
+ * Ligne de statut de l'édition attachée au média (vide s'il n'y en a pas).
+ *
+ * Distingue la VERSION ÉDITÉE (miniPaint, `has_edition`) de l'ancienne édition
+ * `.edt` : dans les deux cas l'original est conservé et `/download` le sert.
+ */
+function galleryEditionStatusLabel(item) {
+  if (!item || !item.has_edits) return '';
+  if (item.has_edition) return 'Version éditée — l\'original est conservé';
+  return 'Édition enregistrée — l\'original est conservé';
 }
 
 /**
@@ -762,11 +776,18 @@ var galleryState = {
   // Dernière disponibilité évaluée pour l'action « Éditer » (observable + hint).
   editHintScheduled: false,
   lastEditAvailability: null,
-  // OUTIL EXTERNE (miniPaint) : overlay plein onglet + disponibilité évaluée
-  // pour le bouton « Envoyer vers l'outil » (observable + hint).
+  // OUTIL EXTERNE (miniPaint) : UNE session d'édition à la fois — nouvelle
+  // fenêtre (mode 'fenetre') ou overlay de repli (mode 'overlay').
   minipaint: {
     open: false,
     item: null,
+    // '' | 'fenetre' (window.open) | 'overlay' (iframe de repli)
+    mode: '',
+    win: null,          // référence window.open quand mode === 'fenetre'
+    doc: null,          // document déjà alimenté (détecte un RECHARGEMENT)
+    pushed: false,      // l'image a-t-elle été poussée dans CE document ?
+    timer: null,        // surveillance (hook on_save + fermeture)
+    hookInstalls: 0,    // observable : nb d'installations du hook on_save
     loading: false,
     saving: false,
     error: '',
@@ -775,6 +796,10 @@ var galleryState = {
   },
   toolHintScheduled: false,
   lastToolAvailability: null,
+  // Dernière disponibilité évaluée pour « Réinitialiser les modifications ».
+  lastResetAvailability: null,
+  // Période de surveillance de la fenêtre d'édition (surchargeable en test).
+  minipaintWatchMs: GALLERY_MINIPAINT_WATCH_MS,
   // Délai entre deux tentatives d'aperçu (surchargeable en test headless).
   previewRetryMs: GALLERY_PREVIEW_RETRY_MS,
   // Debounce du rendu CLIENT d'aperçu (surchargeable en test headless).
@@ -1261,13 +1286,15 @@ function galleryInit() {
     html: true,
     actions: [
       // OUTIL EXTERNE (miniPaint) : envoie l'image vers l'éditeur vendoré
-      // (/minipaint/), dans un overlay plein onglet. Remplace l'action
+      // (/minipaint/), dans une NOUVELLE FENÊTRE same-origin (repli : overlay
+      // plein onglet si le navigateur la bloque). Remplace l'action
       // « Éditer » de l'ancien éditeur `.edt` (dormant, plus aucun point
       // d'entrée). JAMAIS retiré : désactivé ET EXPLIQUÉ (title + aria-label
       // posés après rendu) quand l'outil est indisponible — média non-image,
       // outil désactivé dans les réglages, vendor absent du serveur. ACTIF
       // sur une image même si elle n'a jamais été éditée. L'ORIGINAL N'EST
-      // JAMAIS ÉCRASÉ : l'enregistrement crée un média DÉRIVÉ.
+      // JAMAIS ÉCRASÉ : l'enregistrement attache une VERSION ÉDITÉE au MÊME
+      // média (vignette, aperçu et export la suivent).
       // C'est l'action d'INDEX 0 : le hint la retrouve par POSITION dans le
       // pied du panneau puis la marque par attribut (jamais par son texte).
       {
@@ -1279,6 +1306,21 @@ function galleryInit() {
           return av.enabled;
         },
         run: function (item) { return galleryOpenTool(item); },
+      },
+      // RÉINITIALISER LES MODIFICATIONS : supprime la version éditée (ou
+      // l'édition `.edt`) et fait réapparaître l'image d'origine — JAMAIS de
+      // bouton mort : désactivé ET EXPLIQUÉ quand le média ne porte aucune
+      // édition (le serveur répondrait 404 edition_absent).
+      // INDEX 1 : marqué par POSITION, comme l'action de l'outil.
+      {
+        id: 'reset-edits',
+        label: 'Réinitialiser les modifications',
+        isEnabled: function (item) {
+          var av = galleryResetAvailability(item);
+          galleryScheduleResetActionHint(av);
+          return av.enabled;
+        },
+        run: function (item) { return galleryResetEdits(item); },
       },
       {
         id: 'download',
@@ -5410,10 +5452,13 @@ function galleryBindKeyHandler() {
   if (galleryKeyHandler) return;
   galleryKeyHandler = function (e) {
     if (!galleryState.started || galleryLocalMode()) return;
-    // OUTIL EXTERNE (miniPaint) ouvert : Échap ferme l'overlay, tout le reste
-    // des raccourcis de la grille est neutralisé (le clavier appartient à
-    // l'iframe — on ne supprime pas un média pendant qu'on édite).
-    if (galleryState.minipaint && galleryState.minipaint.open) {
+    // OUTIL EXTERNE (miniPaint) ouvert DANS L'OVERLAY de repli : Échap ferme
+    // l'overlay, tout le reste des raccourcis de la grille est neutralisé (le
+    // clavier appartient à l'iframe — on ne supprime pas un média pendant
+    // qu'on édite). En mode NOUVELLE FENÊTRE, le clavier de l'onglet reste
+    // celui de la galerie (l'éditeur a le sien).
+    var mpTool = galleryState.minipaint;
+    if (mpTool && mpTool.open && mpTool.mode === 'overlay') {
       if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         galleryCloseTool();
@@ -5881,6 +5926,13 @@ var GALLERY_TOOL_ACTION_INDEX = 0;
 var GALLERY_TOOL_ACTION_LABEL = "Envoyer vers l'outil";
 
 /**
+ * Index + libellé de l'action « Réinitialiser les modifications » dans le pied
+ * du panneau d'infos (2e action, juste après l'outil externe).
+ */
+var GALLERY_RESET_ACTION_INDEX = 1;
+var GALLERY_RESET_ACTION_LABEL = 'Réinitialiser les modifications';
+
+/**
  * Pose (après rendu de la brique) l'explication d'un bouton « Envoyer vers
  * l'outil » DÉSACTIVÉ : un bouton grisé n'est jamais muet — `title` +
  * `aria-label` disent POURQUOI. Microtâche post-rendu (la brique n'a pas de
@@ -5898,6 +5950,37 @@ function galleryScheduleToolActionHint(av) {
   else Promise.resolve().then(run);
 }
 
+/**
+ * Même mécanisme pour l'action « Réinitialiser les modifications » : un
+ * bouton grisé n'est JAMAIS muet (title + aria-label disent POURQUOI).
+ */
+function galleryScheduleResetActionHint(av) {
+  galleryState.lastResetAvailability = av;
+  if (galleryState.toolHintScheduled) return;
+  galleryState.toolHintScheduled = true;
+  var run = function () {
+    galleryState.toolHintScheduled = false;
+    galleryApplyToolActionHint();
+  };
+  if (typeof queueMicrotask === 'function') queueMicrotask(run);
+  else Promise.resolve().then(run);
+}
+
+/**
+ * Marque un bouton du pied du panneau par POSITION (la brique n'expose aucun
+ * attribut d'id d'action) : état + explication (title/aria-label).
+ */
+function galleryMarkActionButton(btns, index, attr, enabledAttr, label, av) {
+  var b = btns[index] || null;
+  if (!b) return null;
+  var reason = (av && av.reason) ? av.reason : '';
+  b.setAttribute(attr, '1');
+  b.setAttribute(enabledAttr, (av && av.enabled) ? '1' : '0');
+  b.title = reason;
+  b.setAttribute('aria-label', reason ? (label + ' — ' + reason) : label);
+  return b;
+}
+
 function galleryApplyToolActionHint() {
   var btns;
   try {
@@ -5905,17 +5988,12 @@ function galleryApplyToolActionHint() {
       '#gallery-info .holaf-infopane-actions--footer .holaf-infopane-button');
   } catch (e) { return; }
   if (!btns || !btns.length) return;
-  var b = btns[GALLERY_TOOL_ACTION_INDEX] || null;
-  if (!b) return;
-  var av = galleryState.lastToolAvailability;
-  var reason = (av && av.reason) ? av.reason : '';
-  b.setAttribute('data-gallery-tool-action', '1');
-  b.setAttribute('data-gallery-tool-enabled', (av && av.enabled) ? '1' : '0');
-  b.title = reason;
-  b.setAttribute(
-    'aria-label',
-    reason ? (GALLERY_TOOL_ACTION_LABEL + ' — ' + reason) : GALLERY_TOOL_ACTION_LABEL
-  );
+  galleryMarkActionButton(btns, GALLERY_TOOL_ACTION_INDEX, 'data-gallery-tool-action',
+    'data-gallery-tool-enabled', GALLERY_TOOL_ACTION_LABEL,
+    galleryState.lastToolAvailability);
+  galleryMarkActionButton(btns, GALLERY_RESET_ACTION_INDEX, 'data-gallery-reset-action',
+    'data-gallery-reset-enabled', GALLERY_RESET_ACTION_LABEL,
+    galleryState.lastResetAvailability);
 }
 
 /**
@@ -6558,14 +6636,20 @@ function galleryCloseEditor(force) {
   return true;
 }
 
-/* ── OUTIL EXTERNE (miniPaint) : édition d'une image, média DÉRIVÉ ────────
+/* ── OUTIL EXTERNE (miniPaint) : VERSION ÉDITÉE du média ───────────────────
  *
- * L'image n'est plus éditée sur place : elle part dans miniPaint (vendoré,
- * servi sur /minipaint/), dans une iframe SAME-ORIGIN (obligatoire : son API
- * JS est `frame.contentWindow.miniPaint`, il n'y a pas de postMessage en
- * 5.0.1). Au retour, `on_save` livre `{blob, name}` et ce fichier est
- * TÉLÉVERSÉ COMME UN NOUVEAU MÉDIA (`source_media_id` = l'original) :
- * L'ORIGINAL N'EST JAMAIS ÉCRASÉ.
+ * L'image part dans miniPaint (vendoré, servi sur /minipaint/), dans une
+ * NOUVELLE FENÊTRE `window.open(...)` — SAME-ORIGIN, ce qui est OBLIGATOIRE :
+ * son API JS est `win.miniPaint` (open/export/save/on_save), il n'y a pas de
+ * postMessage en 5.0.1. Si le navigateur BLOQUE la fenêtre (`window.open` rend
+ * `null`), on retombe sur l'overlay plein onglet `#gallery-minipaint` (iframe
+ * same-origin), qui reste dans le DOM — jamais d'échec sec.
+ *
+ * Au retour, `on_save({blob, name})` livre le rendu : il est envoyé par
+ * `PUT /api/media/<id>/edition` SUR LE MÊME MÉDIA. La version éditée REMPLACE
+ * donc l'original DANS LA GALERIE (vignette, aperçu, export) SANS créer de
+ * nouveau média. L'ORIGINAL N'EST JAMAIS ÉCRASÉ : il reste servi par /download
+ * et « Réinitialiser les modifications » y revient complètement.
  */
 
 /** Taille maximale acceptée côté client (miroir du plafond serveur : 2 GiB). */
@@ -6577,6 +6661,18 @@ var GALLERY_MINIPAINT_EXT_BY_TYPE = {
   'image/jpeg': '.jpg',
   'image/webp': '.webp',
 };
+
+/** Dimensions de la NOUVELLE FENÊTRE d'édition (pixels). */
+var GALLERY_MINIPAINT_WIN_WIDTH = 1280;
+var GALLERY_MINIPAINT_WIN_HEIGHT = 860;
+/**
+ * Nom de la fenêtre : RÉUTILISÉ à chaque ouverture. Un même nom réattribue la
+ * fenêtre existante au lieu d'en ouvrir une seconde — c'est la garantie
+ * navigateur qu'on n'a jamais deux éditions concurrentes.
+ */
+var GALLERY_MINIPAINT_WIN_NAME = 'aih_minipaint_editor';
+/** Période (ms) de la surveillance de la fenêtre : hook `on_save` + fermeture. */
+var GALLERY_MINIPAINT_WATCH_MS = 700;
 
 function galleryMinipaintEl() { return galleryById('gallery-minipaint'); }
 
@@ -6616,22 +6712,26 @@ function galleryMinipaintSetState(text) {
 }
 
 /**
- * Accède à l'API JS de l'outil dans l'iframe. `null` si l'iframe n'est pas
- * (encore) same-origin ou si le paquet n'a pas fini de s'initialiser.
+ * Accède à l'API JS de l'outil dans une fenêtre (iframe OU popup) : `null` si
+ * la fenêtre n'est pas (encore) same-origin ou si le paquet n'a pas fini de
+ * s'initialiser.
  */
-function galleryMinipaintApi() {
-  var frame = galleryMinipaintFrameEl();
-  if (!frame) return null;
+function galleryMinipaintApiFrom(win) {
+  if (!win) return null;
   try {
-    var w = frame.contentWindow;
-    if (!w) return null;
-    var api = w.miniPaint;
+    var api = win.miniPaint;
     return (api && typeof api === 'object') ? api : null;
   } catch (e) {
     // cross-origin (ne doit jamais arriver : le vendor est servi par CE
     // serveur) → aucun accès possible, on le dit plus haut.
     return null;
   }
+}
+
+/** Accède à l'API JS de l'outil dans l'iframe de l'overlay de repli. */
+function galleryMinipaintApi() {
+  var frame = galleryMinipaintFrameEl();
+  return frame ? galleryMinipaintApiFrom(frame.contentWindow) : null;
 }
 
 /** Bouton ✕ de l'overlay : branché UNE seule fois. */
@@ -6648,33 +6748,137 @@ function galleryBindMinipaintControls() {
   }
 }
 
+/* ── Nouvelle fenêtre : ouverture, surveillance, fermeture ───────────────── */
+
 /**
- * Ouvre l'outil externe sur CE média (overlay plein onglet).
+ * Ouvre l'outil dans une NOUVELLE FENÊTRE same-origin.
  *
- * Refuse poliment quand `galleryToolAvailability` dit non (jamais de bouton
- * mort ni d'iframe vide) : le message est le MÊME que celui du bouton.
- *
- * Chargement : l'iframe est d'abord montée SANS image (`?lang=`), puis :
- *
- *   * CHEMIN B (par défaut — l'API JS existe) : le média est téléchargé ici
- *     (`GET /api/media/<id>/download`, même origine, COOKIE DE SESSION
- *     COMPRIS) puis passé à `miniPaint.open(file, {name})`. C'est le chemin
- *     le plus sûr : aucun paramètre d'URL à encoder, aucune URL de fichier
- *     exposée ;
- *   * CHEMIN A (repli, si l'API JS manque) : `?image=<url>` — miniPaint 5.0.1
- *     ne décode PAS le paramètre (`location.search` brut), l'URL doit donc
- *     être passée TELLE QUELLE. On ne l'accepte que si `encodeURIComponent`
- *     est l'identité sur cette URL (aucun caractère réservé) — sinon on refuse
- *     plutôt que de concaténer une URL cassée.
- *
- * ⚠️ On n'utilise JAMAIS `/api/media/<id>/export` comme source : cette route
- * est un TÉLÉCHARGEMENT (`as_attachment=True`), elle reconvertit l'image et
- * peut répondre 202/503.
+ * @returns {Window|null} la fenêtre, ou `null` si le navigateur l'a bloquée
+ *   (`window.open` rend `null`/`undefined`, ou une fenêtre déjà fermée) —
+ *   l'appelant retombe alors sur l'overlay.
  */
-function galleryOpenTool(item) {
-  if (!item) { galleryToast("Sélectionnez une image à envoyer vers l'outil.", 'info'); return false; }
-  var av = galleryToolAvailability(item);
-  if (!av.enabled) { galleryToast(av.reason, 'info'); return false; }
+function galleryMinipaintOpenWindow() {
+  if (typeof window === 'undefined' || typeof window.open !== 'function') return null;
+  var url = galleryMinipaintBaseUrl() + '?lang=' + encodeURIComponent(galleryMinipaintLang());
+  var features = 'width=' + GALLERY_MINIPAINT_WIN_WIDTH
+    + ',height=' + GALLERY_MINIPAINT_WIN_HEIGHT
+    + ',menubar=no,toolbar=no,location=no,status=no,resizable=yes,scrollbars=yes';
+  var win = null;
+  try {
+    win = window.open(url, GALLERY_MINIPAINT_WIN_NAME, features);
+  } catch (e) {
+    win = null;
+  }
+  if (!win) return null;
+  try { if (win.closed) return null; } catch (e2) { return null; }
+  return win;
+}
+
+/** Met la fenêtre d'édition au premier plan (ou l'overlay). */
+function galleryMinipaintFocus() {
+  var mp = galleryState.minipaint;
+  if (!mp || !mp.open) return false;
+  if (mp.mode === 'fenetre' && mp.win) {
+    try {
+      if (!mp.win.closed && typeof mp.win.focus === 'function') {
+        mp.win.focus();
+        return true;
+      }
+    } catch (e) { /* ignoré */ }
+    return false;
+  }
+  var el = galleryMinipaintEl();
+  if (el && typeof el.focus === 'function') {
+    try { el.focus(); return true; } catch (e2) { /* ignoré */ }
+  }
+  return false;
+}
+
+/** Période de surveillance (surchargeable en test headless). */
+function galleryMinipaintWatchMs() {
+  var ms = Number(galleryState.minipaintWatchMs);
+  return (isFinite(ms) && ms >= 0) ? ms : GALLERY_MINIPAINT_WATCH_MS;
+}
+
+function galleryMinipaintStopWatch() {
+  var mp = galleryState.minipaint;
+  if (mp && mp.timer) {
+    try { clearInterval(mp.timer); } catch (e) { /* ignoré */ }
+    mp.timer = null;
+  }
+}
+
+/**
+ * Démarre la surveillance LÉGÈRE de la fenêtre d'édition (idempotent).
+ *
+ * Pourquoi : `on_save` vit dans le DOCUMENT de la fenêtre. Si l'utilisateur la
+ * recharge (F5), le hook disparaît et « Enregistrer » redeviendrait un
+ * téléchargement local — la surveillance le réinstalle (et repousse l'image).
+ * Elle sert aussi à détecter la FERMETURE de la fenêtre (arrêt propre).
+ */
+function galleryMinipaintStartWatch() {
+  galleryMinipaintStopWatch();
+  var mp = galleryState.minipaint;
+  if (!mp || typeof setInterval !== 'function') return false;
+  mp.timer = setInterval(function () { galleryMinipaintWatchTick(); }, galleryMinipaintWatchMs());
+  if (mp.timer && typeof mp.timer.unref === 'function') mp.timer.unref();
+  return true;
+}
+
+/**
+ * UN tour de surveillance de la fenêtre d'édition.
+ *
+ *  * fenêtre fermée → arrêt complet (aucun minuteur orphelin) ;
+ *  * API `miniPaint` pas encore là → on repasse au tour suivant ;
+ *  * `on_save` absent (fenêtre RECHARGÉE) → réinstallation du hook ;
+ *  * DOCUMENT neuf (rechargement) → l'image est repoussée dans l'éditeur.
+ *
+ * @returns {boolean} vrai si l'API est prête (observable de test).
+ */
+function galleryMinipaintWatchTick() {
+  var mp = galleryState.minipaint;
+  if (!mp || mp.mode !== 'fenetre' || !mp.win) return false;
+  var win = mp.win;
+  var closed = false;
+  try { closed = !!win.closed; } catch (e) { closed = true; }
+  if (closed) { galleryMinipaintWindowClosed(); return false; }
+  var api = galleryMinipaintApiFrom(win);
+  if (!api || typeof api.open !== 'function') return false;
+  var doc = null;
+  try { doc = win.document || null; } catch (e) { doc = null; }
+  // Document NEUF = fenêtre rechargée : le hook ET l'image sont perdus.
+  if (doc && mp.doc !== doc) { mp.doc = doc; mp.pushed = false; }
+  if (api.on_save !== galleryMinipaintSaveHook) galleryMinipaintInstallSaveHook(api);
+  if (!mp.pushed) {
+    mp.pushed = true;
+    galleryMinipaintPushImage(api, mp.item);
+  }
+  return true;
+}
+
+/**
+ * La fenêtre d'édition a été FERMÉE par l'utilisateur : arrêt de la
+ * surveillance et remise à zéro de l'état (la galerie garde l'état enregistré,
+ * déjà reflété par la vignette).
+ */
+function galleryMinipaintWindowClosed() {
+  var mp = galleryState.minipaint;
+  galleryMinipaintStopWatch();
+  if (!mp) return false;
+  mp.mode = '';
+  mp.win = null;
+  mp.doc = null;
+  mp.pushed = false;
+  mp.open = false;
+  mp.item = null;
+  mp.loading = false;
+  mp.saving = false;
+  mp.error = '';
+  return true;
+}
+
+/** Ouvre l'overlay de REPLI (iframe same-origin) sur CE média. */
+function galleryMinipaintStartOverlay(item) {
   var el = galleryMinipaintEl();
   var frame = galleryMinipaintFrameEl();
   if (!el || !frame) {
@@ -6683,7 +6887,12 @@ function galleryOpenTool(item) {
   }
   var mp = galleryState.minipaint;
   mp.open = true;
+  mp.mode = 'overlay';
   mp.item = item;
+  mp.win = null;
+  mp.doc = null;
+  mp.pushed = false;
+  mp.hookInstalls = 0;
   mp.loading = true;
   mp.saving = false;
   mp.error = '';
@@ -6700,13 +6909,8 @@ function galleryOpenTool(item) {
   return true;
 }
 
-/** Ferme l'overlay (libère l'iframe : le document chargé est détruit). */
-function galleryCloseTool(force) {
-  var mp = galleryState.minipaint;
-  if (!mp || !mp.open) return false;
-  if (!force && mp.saving && typeof window.confirm === 'function') {
-    if (!window.confirm("Fermer l'outil ? L'enregistrement en cours sera abandonné.")) return false;
-  }
+/** Masque l'overlay et libère son iframe (le document chargé est détruit). */
+function galleryMinipaintHideOverlay() {
   var frame = galleryMinipaintFrameEl();
   if (frame) {
     // Débranche l'API de l'iframe (référence morte) puis vide-la : le
@@ -6714,12 +6918,6 @@ function galleryCloseTool(force) {
     try { var w = frame.contentWindow; if (w) w.miniPaint = null; } catch (e) { /* ignoré */ }
     try { frame.src = 'about:blank'; } catch (e2) { /* ignoré */ }
   }
-  mp.open = false;
-  mp.item = null;
-  mp.loading = false;
-  mp.saving = false;
-  mp.error = '';
-  mp.triedImageParam = false;
   galleryMinipaintSetSpinner(false);
   galleryMinipaintBannerSet(null);
   galleryMinipaintSetState('');
@@ -6730,11 +6928,105 @@ function galleryCloseTool(force) {
     el.classList.add('hidden');
     el.setAttribute('aria-hidden', 'true');
   }
+}
+
+/**
+ * Ouvre l'outil externe sur CE média : NOUVELLE FENÊTRE d'abord, overlay de
+ * REPLI si le navigateur bloque la fenêtre.
+ *
+ * Refuse poliment quand `galleryToolAvailability` dit non (jamais de bouton
+ * mort ni de fenêtre vide) : le message est le MÊME que celui du bouton.
+ *
+ * UNE SEULE session d'édition à la fois (fenêtre ou overlay) : l'état
+ * `minipaint` porte UN média. Rouvrir sur la même image refocalise l'éditeur ;
+ * sur une autre image, on refuse et on explique (aucun travail perdu).
+ *
+ * Chargement (fenêtre comme iframe) :
+ *
+ *   * CHEMIN B (par défaut — l'API JS existe) : le média est téléchargé ici
+ *     (`GET /api/media/<id>/preview` si une VERSION ÉDITÉE existe, sinon
+ *     `/api/media/<id>/download`, même origine, COOKIE DE SESSION COMPRIS)
+ *     puis passé à `miniPaint.open(file, {name})` ;
+ *   * CHEMIN A (repli de l'overlay, si l'API JS manque) : `?image=<url>` —
+ *     miniPaint 5.0.1 ne décode PAS le paramètre (`location.search` brut),
+ *     l'URL doit donc être passée TELLE QUELLE, et seulement si elle ne porte
+ *     aucun caractère réservé.
+ *
+ * ⚠️ On n'utilise JAMAIS `/api/media/<id>/export` comme source : cette route
+ * est un TÉLÉCHARGEMENT (`as_attachment=True`), elle reconvertit l'image et
+ * peut répondre 202/503.
+ */
+function galleryOpenTool(item) {
+  if (!item) { galleryToast("Sélectionnez une image à envoyer vers l'outil.", 'info'); return false; }
+  var av = galleryToolAvailability(item);
+  if (!av.enabled) { galleryToast(av.reason, 'info'); return false; }
+  var mp = galleryState.minipaint;
+  if (mp.open && mp.item) {
+    galleryMinipaintFocus();
+    if (String(mp.item.id) === String(item.id)) {
+      galleryToast("L'éditeur est déjà ouvert pour cette image.", 'info');
+      return true;
+    }
+    galleryToast(
+      "Un éditeur est déjà ouvert (" + (mp.item.filename || 'autre image')
+      + "). Fermez-le avant d'en ouvrir un autre.", 'info');
+    return false;
+  }
+  // 1) NOUVELLE FENÊTRE (chemin nominal).
+  var win = galleryMinipaintOpenWindow();
+  if (win) {
+    mp.open = true;
+    mp.mode = 'fenetre';
+    mp.item = item;
+    mp.win = win;
+    mp.doc = null;
+    mp.pushed = false;
+    mp.hookInstalls = 0;
+    mp.loading = true;
+    mp.saving = false;
+    mp.error = '';
+    mp.triedImageParam = false;
+    galleryMinipaintHideOverlay();
+    galleryMinipaintStartWatch();
+    galleryMinipaintWatchTick();
+    return true;
+  }
+  // 2) REPLI : overlay plein onglet (iframe same-origin), jamais d'échec sec.
+  galleryToast(
+    "Fenêtre bloquée par le navigateur : l'éditeur s'ouvre dans l'onglet.",
+    'info');
+  return galleryMinipaintStartOverlay(item);
+}
+
+/** Ferme l'éditeur (fenêtre OU overlay) et libère ses ressources. */
+function galleryCloseTool(force) {
+  var mp = galleryState.minipaint;
+  if (!mp || !mp.open) return false;
+  if (!force && mp.saving && typeof window.confirm === 'function') {
+    if (!window.confirm("Fermer l'outil ? L'enregistrement en cours sera abandonné.")) return false;
+  }
+  galleryMinipaintStopWatch();
+  if (mp.mode === 'fenetre' && mp.win) {
+    var w = mp.win;
+    mp.win = null;
+    try { if (!w.closed && typeof w.close === 'function') w.close(); } catch (e) { /* ignoré */ }
+  }
+  galleryMinipaintHideOverlay();
+  mp.open = false;
+  mp.mode = '';
+  mp.item = null;
+  mp.doc = null;
+  mp.pushed = false;
+  mp.loading = false;
+  mp.saving = false;
+  mp.error = '';
+  mp.triedImageParam = false;
   return true;
 }
 
 /**
- * `load` de l'iframe : installe le HOOK DE RETOUR puis pousse l'image.
+ * `load` de l'iframe (overlay de repli) : installe le HOOK DE RETOUR puis
+ * pousse l'image.
  *
  * Le hook `on_save` est posé AVANT l'ouverture du document : sans lui, le
  * "File > Save" de l'outil écrirait sur le disque local au lieu de revenir
@@ -6742,7 +7034,7 @@ function galleryCloseTool(force) {
  */
 function galleryMinipaintOnFrameLoad() {
   var mp = galleryState.minipaint;
-  if (!mp || !mp.open || !mp.item) return;
+  if (!mp || mp.mode !== 'overlay' || !mp.item) return;
   var frame = galleryMinipaintFrameEl();
   if (frame && frame.src === 'about:blank') return; // fermeture en cours
   var api = galleryMinipaintApi();
@@ -6754,7 +7046,7 @@ function galleryMinipaintOnFrameLoad() {
   // CHEMIN A : pas d'API JS exploitable → paramètre `?image=` (URL brute).
   if (!mp.triedImageParam) {
     mp.triedImageParam = true;
-    var url = galleryDownloadUrl(mp.item);
+    var url = galleryMinipaintSourceUrl(mp.item);
     // miniPaint 5.0.1 lit `location.search` SANS décoder : le paramètre doit
     // donc être passé brut. On accepte l'URL TANT QU'elle ne porte aucun
     // caractère qui casserait la chaîne de requête (séparateurs, fragment,
@@ -6784,27 +7076,76 @@ function galleryMinipaintFail(message) {
   galleryMinipaintBannerSet([galleryEditorMessage(message, 'error')]);
 }
 
+/**
+ * Le hook de retour de l'outil — RÉFÉRENCE STABLE : la surveillance compare
+ * l'IDENTITÉ (`api.on_save !== galleryMinipaintSaveHook`) pour savoir s'il faut
+ * le réinstaller après un rechargement de la fenêtre.
+ */
+function galleryMinipaintSaveHook(file) {
+  // La valeur rendue est une PROMESSE : rejetée → l'outil affiche l'erreur et
+  // le document reste « non enregistré » (c'est exactement le contrat de
+  // l'exemple officiel open-edit-save.html).
+  return galleryMinipaintOnSave(file);
+}
+
 /** Branche le RETOUR de l'outil : `on_save({blob, name})` (contrat 5.0.1). */
 function galleryMinipaintInstallSaveHook(api) {
+  var mp = galleryState.minipaint;
   try {
-    api.on_save = function (file) {
-      // La valeur rendue est une PROMESSE : rejetée → l'outil affiche
-      // l'erreur et le document reste « non enregistré » (c'est exactement
-      // le contrat de l'exemple officiel open-edit-save.html).
-      return galleryMinipaintOnSave(file);
-    };
+    api.on_save = galleryMinipaintSaveHook;
+    if (mp) mp.hookInstalls = (mp.hookInstalls || 0) + 1;
   } catch (e) {
     galleryMinipaintFail("Impossible d'installer le retour de l'éditeur externe.");
   }
 }
 
-/** Télécharge le média source (même origine : cookie de session compris). */
-function galleryMinipaintFetchSource(item) {
-  return fetch(galleryDownloadUrl(item), { credentials: 'same-origin' }).then(function (res) {
-    if (!res.ok) throw new Error('Téléchargement du média impossible (HTTP ' + res.status + ').');
+/**
+ * URL de la SOURCE poussée dans l'outil : la VERSION ÉDITÉE quand le média en
+ * porte une (la ré-édition repart du travail précédent), sinon l'ORIGINAL.
+ */
+function galleryMinipaintSourceUrl(item) {
+  if (!item) return '';
+  if (item.kind === 'image' && item.has_edits) return galleryPreviewUrl(item);
+  return galleryDownloadUrl(item);
+}
+
+/** GET d'une URL → Blob (200 seulement : 202/503 ne sont PAS des images). */
+function galleryMinipaintFetchBlob(url) {
+  return fetch(url, { credentials: 'same-origin' }).then(function (res) {
+    if (res.status !== 200) {
+      throw new Error('Téléchargement du média impossible (HTTP ' + res.status + ').');
+    }
     return res.blob();
-  }).then(function (blob) {
+  });
+}
+
+/**
+ * Télécharge la source à pousser dans l'outil (même origine : cookie de
+ * session compris) et l'habille en `File` dont l'EXTENSION correspond au type
+ * réel des octets (miniPaint déduit le format de sortie de l'extension du nom).
+ *
+ * MUTANT V7 : si le média porte une version éditée, la source est la VERSION
+ * ÉDITÉE (`/preview`) — pas l'original.
+ */
+function galleryMinipaintFetchSource(item) {
+  var original = galleryDownloadUrl(item);
+  var edited = (item && item.kind === 'image' && item.has_edits)
+    ? galleryPreviewUrl(item) : '';
+  var chain = edited
+    ? galleryMinipaintFetchBlob(edited).then(function (blob) { return blob; },
+      function () {
+        // /preview peut répondre 202/503 (édition .edt en cours de rendu) :
+        // repli HONNÊTE sur l'original plutôt qu'une erreur sèche.
+        return galleryMinipaintFetchBlob(original);
+      })
+    : galleryMinipaintFetchBlob(original);
+  return chain.then(function (blob) {
     var name = (item && item.filename) ? String(item.filename) : 'image.png';
+    var ext = (blob && blob.type) ? galleryMinipaintExtForType(blob.type) : null;
+    if (ext) {
+      var base = name.replace(/\.[A-Za-z0-9]+$/, '');
+      name = (base || 'image') + ext;
+    }
     try {
       if (typeof window.File === 'function') {
         return new window.File([blob], name, { type: blob.type || 'image/png' });
@@ -6814,13 +7155,17 @@ function galleryMinipaintFetchSource(item) {
   });
 }
 
-/** CHEMIN B : pousse l'image dans l'outil via son API JS. */
+/** CHEMIN B : pousse l'image dans l'outil via son API JS.
+ *
+ * Le hook `on_save` est installé par l'APPELANT (chargement de l'iframe ou tour
+ * de surveillance de la fenêtre) : une seule responsabilité, et la surveillance
+ * reste la SEULE à réparer un hook perdu.
+ */
 function galleryMinipaintPushImage(api, item) {
   var id = item.id;
   galleryMinipaintFetchSource(item).then(function (source) {
     var mp = galleryState.minipaint;
     if (!mp || !mp.open || !mp.item || String(mp.item.id) !== String(id)) return null;
-    galleryMinipaintInstallSaveHook(api);
     return Promise.resolve(api.open(source, { name: String(item.filename || 'image.png') })).then(function () {
       var cur = galleryState.minipaint;
       if (!cur || !cur.open || !cur.item || String(cur.item.id) !== String(id)) return;
@@ -6841,16 +7186,6 @@ function galleryMinipaintExtForType(type) {
   var t = String(type || '').toLowerCase();
   if (t === 'image/jpg') t = 'image/jpeg';
   return GALLERY_MINIPAINT_EXT_BY_TYPE[t] || null;
-}
-
-/** Nom du média dérivé (sans extension : le serveur ajoute la sienne). */
-function galleryMinipaintDerivedName(item) {
-  var base = String((item && item.filename) || 'image');
-  var ext = String((item && item.ext) || '');
-  if (ext && base.slice(-ext.length).toLowerCase() === ext.toLowerCase()) {
-    base = base.slice(0, -ext.length);
-  }
-  return (base || 'image') + '-edite';
 }
 
 /**
@@ -6874,80 +7209,42 @@ function galleryMinipaintValidate(file) {
   return { blob: blob, ext: ext, name: (file && file.name) ? String(file.name) : '' };
 }
 
-/** POST JSON du flow d'upload (même origine, cookie compris). */
-function galleryMinipaintPostJson(url, body) {
-  return fetch(url, {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body || {}),
-  }).then(function (res) {
-    return galleryJson(res).then(function (data) {
-      if (!res.ok || !data || data.error) {
-        throw new Error((data && data.error) || ('HTTP ' + res.status));
-      }
-      return data;
-    });
-  });
-}
-
 /**
- * Crée le média DÉRIVÉ en réutilisant le flow d'upload existant :
- * `init` → `chunk`(s) → `complete`.
+ * Enregistre la VERSION ÉDITÉE du média : `PUT /api/media/<id>/edition`
+ * (multipart, un seul envoi).
  *
- *  * Le média SOURCE n'est jamais touché (aucun PUT, aucun remplacement de
- *    fichier) : on annonce `source_media_id` et le serveur crée une NOUVELLE
- *    ligne `media_files` (mutant U3 : écraser la source rougit les tests
- *    backend ET front) ;
- *  * `prompt` / `workflow` ne sont pas renvoyés : le serveur les HÉRITE de la
- *    source quand `source_media_id` est fourni ;
- *  * la vignette n'est pas demandée : la clé de cache est indexée par l'id du
- *    nouveau média → génération paresseuse au premier GET.
+ * MUTANT V1 : on n'appelle PLUS `init`/`chunk`/`complete` — aucun nouveau
+ * média n'est créé. MUTANT V2 : la requête ne touche ni `final_path` ni le
+ * fichier de l'original (le serveur écrit `edit/<base>_edited.<ext>` et met à
+ * jour `has_edits`/`has_edition`/`thumb_rev`).
  */
-function galleryMinipaintUploadDerived(file, item) {
+function galleryMinipaintUploadEdition(file, item) {
   var v;
   try { v = galleryMinipaintValidate(file); }
   catch (e) { return Promise.reject(e); }
   if (!item || item.id === undefined || item.id === null) {
-    return Promise.reject(new Error('Aucun média source.'));
+    return Promise.reject(new Error('Aucun média à mettre à jour.'));
   }
   var base = galleryApiBase();
-  var initBody = {
-    kind: 'image',
-    ext: v.ext,
-    filename: galleryMinipaintDerivedName(item),
-    subfolder: item.subfolder || '',
-    size: v.blob.size,
-    source_media_id: item.id,
-  };
-  return galleryMinipaintPostJson(base + '/media/init', initBody).then(function (init) {
-    var chunkSize = (init.chunk_size > 0) ? init.chunk_size : v.blob.size;
-    var total = (init.total_chunks > 0) ? init.total_chunks : 1;
-    var chain = Promise.resolve();
-    for (var i = 0; i < total; i++) {
-      (function (index) {
-        chain = chain.then(function () {
-          var start = index * chunkSize;
-          var part = v.blob.slice(start, Math.min(v.blob.size, start + chunkSize));
-          var fd = new FormData();
-          fd.append('upload_id', init.upload_id);
-          fd.append('chunk_index', String(index));
-          fd.append('data', part, init.upload_id + '.part');
-          return fetch(base + '/media/chunk', {
-            method: 'POST', credentials: 'same-origin', body: fd,
-          }).then(function (res) {
-            return galleryJson(res).then(function (d) {
-              if (!res.ok || (d && d.error)) {
-                throw new Error((d && d.error) || ('HTTP ' + res.status));
-              }
-              return d;
-            });
-          });
-        });
-      })(i);
-    }
-    return chain.then(function () {
-      return galleryMinipaintPostJson(base + '/media/complete', { upload_id: init.upload_id });
+  var url = base + '/media/' + encodeURIComponent(item.id) + '/edition';
+  var stem = String(item.filename || 'image').replace(/\.[A-Za-z0-9]+$/, '') || 'image';
+  var fd = new FormData();
+  fd.append('ext', v.ext);
+  fd.append('data', v.blob, stem + v.ext);
+  galleryState.lastRequest = { method: 'PUT', url: url, body: { ext: v.ext, size: v.blob.size } };
+  return fetch(url, { method: 'PUT', credentials: 'same-origin', body: fd }).then(function (res) {
+    return galleryJson(res).then(function (data) {
+      if (!res.ok || !data || data.error) {
+        var err = new Error((data && data.error) || ('HTTP ' + res.status));
+        err.status = res.status;
+        err.code = (data && data.code) || '';
+        throw err;
+      }
+      return data;
+    }, function () {
+      var err2 = new Error('HTTP ' + res.status);
+      err2.status = res.status;
+      throw err2;
     });
   });
 }
@@ -6978,10 +7275,12 @@ function gallerySelectMediaById(id) {
 /**
  * RETOUR de l'outil : `on_save({blob, name})`.
  *
- * Succès → fermeture de l'overlay, rechargement de la grille, sélection du
- * NOUVEAU média. Échec → la promesse est REJETÉE : miniPaint affiche
- * l'erreur et le document reste « non enregistré » (mutant U5 : avaler
- * l'erreur ferait croire à un enregistrement réussi).
+ * Succès → le MÊME média reçoit sa version éditée : l'item de la grille est
+ * rafraîchi sur place (vignette `?v=<nouvelle révision>`), AUCUNE ligne n'est
+ * ajoutée à la galerie, et l'éditeur reste ouvert (l'utilisateur peut itérer :
+ * la ré-édition repart de la version éditée). Échec → la promesse est REJETÉE :
+ * miniPaint affiche l'erreur et le document reste « non enregistré » (mutant
+ * U5 : avaler l'erreur ferait croire à un enregistrement réussi).
  */
 function galleryMinipaintOnSave(file) {
   var mp = galleryState.minipaint;
@@ -6991,21 +7290,24 @@ function galleryMinipaintOnSave(file) {
   galleryMinipaintSetSpinner(true);
   var upload;
   try {
-    upload = galleryMinipaintUploadDerived(file, item);
+    upload = galleryMinipaintUploadEdition(file, item);
   } catch (e) {
     upload = Promise.reject(e);
   }
-  return upload.then(function (created) {
+  return upload.then(function (updated) {
     var cur = galleryState.minipaint;
     if (cur) cur.saving = false;
     galleryMinipaintSetSpinner(false);
-    galleryCloseTool(true);
-    galleryToast('Image enregistrée comme nouveau média.', 'success');
-    return Promise.resolve(galleryReload()).then(function () {
-      var id = (created && created.id !== undefined) ? created.id : null;
-      if (id !== null) gallerySelectMediaById(id);
-      return created;
-    });
+    galleryMinipaintBannerSet(null);
+    if (cur && cur.mode === 'overlay') galleryMinipaintSetState('Prêt');
+    if (item && updated) galleryApplyItemEditState(item, updated);
+    // Le panneau d'infos suit : « Réinitialiser les modifications » devient
+    // actif DÈS qu'une version éditée existe.
+    galleryRefreshToolActionForCurrent();
+    galleryToast(
+      "Image enregistrée dans la galerie (version éditée). L'original est "
+      + "conservé — « Réinitialiser les modifications » y revient.", 'success');
+    return updated;
   }, function (err) {
     var cur = galleryState.minipaint;
     if (cur) cur.saving = false;
@@ -7014,6 +7316,72 @@ function galleryMinipaintOnSave(file) {
     galleryMinipaintSetState('Non enregistré');
     galleryMinipaintBannerSet([galleryEditorMessage(msg, 'error')]);
     throw new Error(msg);
+  });
+}
+
+/* ── Réinitialiser les modifications (retour à l'original) ──────────────── */
+
+/**
+ * L'action « Réinitialiser les modifications » est-elle possible ?
+ * Rend `{enabled, reason}` — un bouton grisé n'est JAMAIS muet.
+ *
+ * Elle n'est active QUE si le média porte une édition (`has_edits`) : le
+ * serveur répondrait 404 `edition_absent` sinon (mutant V5).
+ */
+function galleryResetAvailability(item) {
+  if (!item) return { enabled: false, reason: 'Aucun média sélectionné.' };
+  if (!item.has_edits) {
+    return {
+      enabled: false,
+      reason: "Aucune modification enregistrée pour ce média : il n'y a rien à réinitialiser.",
+    };
+  }
+  return {
+    enabled: true,
+    reason: "Supprimer la version éditée et revenir à l'image d'origine (jamais modifiée).",
+  };
+}
+
+/**
+ * « Réinitialiser les modifications » : confirmation, puis
+ * `DELETE /api/media/<id>/edition` (version éditée miniPaint) — ou
+ * `DELETE /api/media/<id>/edits` si le média ne porte QUE l'ancienne édition
+ * `.edt` (jamais de bouton mort : on ne renvoie pas l'utilisateur vers un 404).
+ */
+function galleryResetEdits(item) {
+  var av = galleryResetAvailability(item);
+  if (!av.enabled) { galleryToast(av.reason, 'info'); return Promise.resolve(false); }
+  return new Promise(function (resolve) {
+    galleryConfirm('Réinitialiser les modifications ?',
+      "La version éditée sera supprimée et l'image d'origine (jamais modifiée) "
+      + 'réapparaîtra dans la galerie.',
+      function (ok) {
+        if (!ok) { resolve(false); return; }
+        resolve(galleryDeleteEdition(item));
+      });
+  });
+}
+
+/** Supprime l'édition du média et remet l'item (grille + vignette) à l'original. */
+function galleryDeleteEdition(item) {
+  if (!item || item.id === undefined || item.id === null) return Promise.resolve(false);
+  var path = (item.has_edition === false)
+    ? '/media/' + encodeURIComponent(item.id) + '/edits'
+    : '/media/' + encodeURIComponent(item.id) + '/edition';
+  return galleryEditsRequest('DELETE', path).then(function (data) {
+    galleryApplyItemEditState(item, {
+      thumb_rev: data.thumb_rev,
+      thumb: data.thumb,
+      has_edits: (data.has_edits !== undefined) ? !!data.has_edits : false,
+      has_edition: false,
+    });
+    galleryRefreshToolActionForCurrent();
+    galleryToast("Modifications réinitialisées : l'image d'origine est de nouveau affichée.", 'success');
+    return true;
+  }, function (err) {
+    var msg = (err && err.message) ? String(err.message) : '';
+    galleryToast('Réinitialisation impossible' + (msg ? ' : ' + msg : '.'), 'error');
+    return false;
   });
 }
 
@@ -8348,12 +8716,17 @@ function galleryApplyItemEditState(item, data) {
       ? (Number(data.thumb_rev) || 0) : (Number(item.thumb_rev) || 0),
     thumb: (data && data.thumb) ? String(data.thumb) : String(item.thumb || ''),
     has_edits: (data && data.has_edits !== undefined) ? !!data.has_edits : !!item.has_edits,
+    // VERSION ÉDITÉE (miniPaint) : ``has_edition`` n'est fourni que par les
+    // réponses du modèle « version éditée » — sinon on laisse l'état local.
+    has_edition: (data && data.has_edition !== undefined)
+      ? !!data.has_edition : !!item.has_edition,
   };
   var refs = [item];
   if (target && target !== item) refs.push(target);
   for (var i = 0; i < refs.length; i++) {
     refs[i].thumb_rev = row.thumb_rev;
     refs[i].has_edits = row.has_edits;
+    refs[i].has_edition = row.has_edition;
     if (row.thumb) refs[i].thumb = row.thumb;
   }
   var cache = galleryState.thumbCache;
@@ -10784,9 +11157,10 @@ window.AppGallery = {
   editControlLabel: galleryEditControlLabel,
   editZoneLabel: galleryEditZoneLabel,
   primeEditCapabilities: galleryPrimeEditCapabilities,
-  // OUTIL EXTERNE (miniPaint) : disponibilité du bouton, ouverture de
-  // l'overlay, retour `on_save` et upload du média DÉRIVÉ — tout est exposé
-  // pour les tests headless (jsdom).
+  // OUTIL EXTERNE (miniPaint) : disponibilité du bouton, fenêtre d'édition
+  // (window.open + surveillance) avec repli overlay, retour `on_save` et
+  // enregistrement de la VERSION ÉDITÉE — tout est exposé pour les tests
+  // headless (jsdom).
   toolCapability: galleryToolCapability,
   toolAvailability: galleryToolAvailability,
   primeToolCapabilities: galleryPrimeToolCapabilities,
@@ -10796,11 +11170,23 @@ window.AppGallery = {
   closeTool: galleryCloseTool,
   minipaintOnFrameLoad: galleryMinipaintOnFrameLoad,
   minipaintOnSave: galleryMinipaintOnSave,
-  minipaintUploadDerived: galleryMinipaintUploadDerived,
+  minipaintUploadEdition: galleryMinipaintUploadEdition,
   minipaintValidate: galleryMinipaintValidate,
   minipaintExtForType: galleryMinipaintExtForType,
-  minipaintDerivedName: galleryMinipaintDerivedName,
+  minipaintSourceUrl: galleryMinipaintSourceUrl,
+  minipaintFetchSource: galleryMinipaintFetchSource,
+  minipaintSaveHook: galleryMinipaintSaveHook,
+  minipaintOpenWindow: galleryMinipaintOpenWindow,
+  minipaintWatchTick: galleryMinipaintWatchTick,
+  minipaintWatchMs: galleryMinipaintWatchMs,
   minipaintMaxBytes: GALLERY_MINIPAINT_MAX_BYTES,
+  minipaintWinName: GALLERY_MINIPAINT_WIN_NAME,
+  // RÉINITIALISER LES MODIFICATIONS : disponibilité (jamais de bouton mort) et
+  // suppression de l'édition (retour à l'original).
+  resetAvailability: galleryResetAvailability,
+  resetEdits: galleryResetEdits,
+  deleteEdition: galleryDeleteEdition,
+  editionStatusLabel: galleryEditionStatusLabel,
   openEditor: galleryOpenEditor,
   closeEditor: galleryCloseEditor,
   editorLoadEdits: galleryEditorLoadEdits,
