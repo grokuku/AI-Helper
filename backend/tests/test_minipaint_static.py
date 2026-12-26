@@ -8,10 +8,12 @@ Ce qui est verrouillé ici :
   2. SERVICE : ``GET /minipaint/`` sert l'entrée HTML en ``no-cache``, ``GET
      /minipaint/<fichier>`` sert le fichier en ``immutable``, ``/minipaint``
      redirige vers ``/minipaint/`` ;
-  3. CSP : ``/minipaint/*`` porte SA CSP (``connect-src 'self'``, pas de
-     cadre externe…) — mutant U6 : sans en-tête, ces tests rougissent. Le
-     reste de l'application n'en reçoit AUCUNE (elle n'en a pas aujourd'hui,
-     on n'en ajoute pas) ;
+  3. CSP : ``/minipaint/*`` porte SA CSP — ``connect-src`` n'ouvre QUE les
+     origines réellement appelées par le paquet (poids IA huggingface.co + son
+     CDN hf.co, API Pixabay), tout le reste reste verrouillé (pas de cadre
+     externe, pas d'objet, formulaire coupé…) — mutant U6 : sans en-tête, ces
+     tests rougissent. Le reste de l'application n'en reçoit AUCUNE (elle n'en
+     a pas aujourd'hui, on n'en ajoute pas) ;
   4. PRÉCÉDENCE : ``/minipaint/<chemin>`` l'emporte sur le catch-all
      ``/<path:path>`` de ``app.py`` (règle plus spécifique), sinon le vendor
      serait servi depuis ``frontend/`` (404) ;
@@ -143,20 +145,85 @@ def test_get_asset_inexistant_404_avec_csp(client):
     assert r.headers["Content-Security-Policy"] == mp.MINIPAINT_CSP
 
 
-def test_csp_coupe_le_reseau_externe():
-    """U6 bis : la CSP posée contient bien les directives qui bornent le paquet."""
-    csp = mp.MINIPAINT_CSP
-    directives = dict(
-        part.strip().split(" ", 1) for part in csp.split(";") if part.strip()
+def _directives():
+    """La CSP du vendor, découpée en ``{directive: [sources]}``."""
+    out = {}
+    for part in mp.MINIPAINT_CSP.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        nom, _, sources = part.partition(" ")
+        out[nom] = sources.split()
+    return out
+
+
+#: Origines RÉSEAU que miniPaint 5.0.1 appelle réellement (hors ``'self'``).
+#: Relevé dans le vendor, pas choisi « au cas où » :
+#:   * ``https://huggingface.co`` — poids ONNX du module IA (``dist/bundle.js``,
+#:     entrée ``background`` / ``inpaint`` : ``.../minipaint-models/resolve/…``) ;
+#:   * ``https://*.hf.co`` — cette même URL répond 302 vers le CDN de Hugging
+#:     Face (mesuré : ``us.aws.cdn.hf.co``) et la CSP est ré-évaluée à chaque
+#:     saut de redirection (sans le CDN, le téléchargement retombe) ;
+#:   * ``https://pixabay.com`` — recherche d'images en ligne (``/api/?key=…``).
+MINIPAINT_ORIGINES_IA = {
+    "https://huggingface.co",
+    "https://*.hf.co",
+    "https://pixabay.com",
+}
+
+
+def test_csp_connect_src_autorise_les_origines_ia_et_pixabay():
+    """Option A : ``connect-src`` ouvre l'IA (huggingface) et Pixabay — et RIEN d'autre."""
+    connect = _directives()["connect-src"]
+    assert connect[0] == "'self'"
+    assert set(connect[1:]) == MINIPAINT_ORIGINES_IA, (
+        "connect-src doit ouvrir EXACTEMENT les origines utilisées par le paquet"
     )
-    assert directives["connect-src"] == "'self'"
-    assert directives["frame-src"] == "'none'"
-    assert directives["object-src"] == "'none'"
-    assert directives["base-uri"] == "'self'"
-    assert directives["form-action"] == "'none'"
-    assert directives["default-src"] == "'self'"
+
+
+def test_csp_connect_src_sans_ouverture_generique():
+    """Aucune source générique : pas de ``*``, pas de schéma nu, pas de http."""
+    connect = _directives()["connect-src"]
+    for source in connect:
+        assert source != "*", "connect-src ne doit pas être grand ouvert"
+        assert not source.endswith(":"), f"schéma nu interdit : {source}"
+        if source.startswith("http"):
+            assert source.startswith("https://"), f"http en clair interdit : {source}"
+
+
+def test_csp_borne_le_paquet_le_reste_est_inchange():
+    """U6 bis : les directives qui bornent le paquet restent verrouillées."""
+    directives = _directives()
+    assert directives["default-src"] == ["'self'"]
+    assert directives["frame-src"] == ["'none'"]
+    assert directives["object-src"] == ["'none'"]
+    assert directives["base-uri"] == ["'self'"]
+    assert directives["form-action"] == ["'none'"]
     assert "blob:" in directives["worker-src"]
     assert "data:" in directives["img-src"]
+    # Le module IA charge ses ``.wasm`` depuis le vendor (même origine) :
+    # ``'unsafe-eval'`` suffit à la compilation WebAssembly, on n'ajoute pas
+    # ``'wasm-unsafe-eval'`` (élargissement inutile).
+    assert "'unsafe-eval'" in directives["script-src"]
+    assert "'wasm-unsafe-eval'" not in directives["script-src"]
+
+
+def test_csp_liste_complete_verrouillee():
+    """La CSP entière est figée : toute ouverture supplémentaire rougit."""
+    assert mp.MINIPAINT_CSP == (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        "media-src 'self' blob:; "
+        "font-src 'self' data:; "
+        "connect-src 'self' https://huggingface.co https://*.hf.co https://pixabay.com; "
+        "worker-src 'self' blob:; "
+        "frame-src 'none'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "form-action 'none'"
+    )
 
 
 # ── 3. Précédence sur le catch-all ──────────────────────────────────────

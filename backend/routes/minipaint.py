@@ -22,10 +22,13 @@ SÉCURITÉ — à lire avant de toucher à ce module :
     ``/api/media/<id>/download``. Conséquence : ne JAMAIS servir ce vendor
     depuis une origine tierce, et garder ``sandbox`` avec
     ``allow-same-origin`` (sans lui, l'API JS est inaccessible) ;
-  * la CSP du vendor est RESTRICTIVE là où ça compte : ``connect-src 'self'``
-    coupe les appels RÉSEAU du paquet (recherche d'images en ligne « Pixabay »
-    et poids de modèles IA téléchargés depuis huggingface.co au premier
-    usage) — l'éditeur reste pleinement fonctionnel en local ;
+  * la CSP du vendor est RESTRICTIVE là où ça compte : ``connect-src`` n'OUVRE
+    que les origines réellement appelées par le paquet — les poids de modèles
+    IA (``https://huggingface.co``, qui redirige vers son CDN
+    ``https://*.hf.co``) et la recherche d'images « Pixabay »
+    (``https://pixabay.com/api``). Tout le reste (``img-src``, ``worker-src``,
+    ``frame-src 'none'``, ``object-src 'none'``, ``base-uri``, ``form-action``)
+    reste verrouillé : la CSP borne toujours le RÉSEAU et les cadres ;
   * les routes du vendor ne portent PAS ``_login_required`` : même régime que
     ``/js/*`` ou ``/css/*`` (des fichiers statiques). L'accès au site est
     gardé en amont par Authentik ; le vendor lui-même ne contient AUCUNE
@@ -61,13 +64,27 @@ MINIPAINT_VENDOR_DIR = MINIPAINT_VENDOR_ROOT / MINIPAINT_VERSION
 MINIPAINT_MANIFEST = MINIPAINT_VENDOR_DIR / 'manifest.json'
 
 #: En-tête ``Content-Security-Policy`` posé sur TOUTE réponse du vendor.
-#: ``connect-src 'self'`` est la pièce maîtresse : il coupe la recherche
-#: d'images en ligne et le téléchargement des modèles IA, sans casser le reste
-#: (miniPaint 5.0.1 fonctionne entièrement en local). ``'unsafe-inline'`` et
-#: ``'unsafe-eval'`` sont imposés par le paquet (script inline de thème dans
-#: ``index.html``, bundle webpack + onnxruntime) — c'est du code TIERS, figé
-#: par version et vérifié par sha256 : la CSP n'est pas un bac à sable de
-#: plus, elle borne le RÉSEAU et les cadres.
+#:
+#: ``connect-src`` est la seule directive qui s'ouvre vers Internet, et elle
+#: n'ouvre QUE ce que miniPaint 5.0.1 appelle réellement (relevé dans
+#: ``dist/bundle.js`` et ``dist/617.bundle.js``) :
+#:
+#:   * ``https://huggingface.co`` — poids ONNX du module IA, au premier usage
+#:     (``.../viliusl/minipaint-models/resolve/<rev>/*.onnx``) ;
+#:   * ``https://*.hf.co`` — la requête ci-dessus répond 302 vers le CDN de
+#:     Hugging Face (mesuré : ``us.aws.cdn.hf.co``) et la CSP est ré-évaluée à
+#:     chaque saut de redirection ;
+#:   * ``https://pixabay.com`` — recherche d'images en ligne (``/api/?key=…``).
+#:
+#: Le reste est INCHANGÉ et reste verrouillé : ``img-src``, ``worker-src``,
+#: ``frame-src 'none'``, ``object-src 'none'``, ``base-uri 'self'``,
+#: ``form-action 'none'``. ``'unsafe-inline'`` et ``'unsafe-eval'`` sont imposés
+#: par le paquet (script inline de thème dans ``index.html``, bundle webpack +
+#: onnxruntime) — c'est du code TIERS, figé par version et vérifié par sha256 :
+#: la CSP n'est pas un bac à sable de plus, elle borne le RÉSEAU et les cadres.
+#: ``'unsafe-eval'`` couvre déjà la compilation WebAssembly d'onnxruntime (les
+#: ``.wasm`` sont servis par le vendor, donc en ``'self'``) : inutile d'ajouter
+#: ``'wasm-unsafe-eval'``.
 MINIPAINT_CSP = (
     "default-src 'self'; "
     "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
@@ -75,7 +92,7 @@ MINIPAINT_CSP = (
     "img-src 'self' data: blob:; "
     "media-src 'self' blob:; "
     "font-src 'self' data:; "
-    "connect-src 'self'; "
+    "connect-src 'self' https://huggingface.co https://*.hf.co https://pixabay.com; "
     "worker-src 'self' blob:; "
     "frame-src 'none'; "
     "object-src 'none'; "
