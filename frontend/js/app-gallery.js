@@ -726,11 +726,21 @@ var galleryState = {
     saveError: '',
     // P3b : rendu CLIENT immédiat de la brique sur l'image d'origine (réduite
     // à GALLERY_EDITOR_PREVIEW_MAX_SIDE) — aucun appel serveur par mouvement.
-    source: { status: 'idle', rgba: null, w: 0, h: 0, scale: 1, error: '' },
-    live: { status: 'idle', w: 0, h: 0, error: '', warnings: [] },
+    source: { status: 'idle', rgba: null, w: 0, h: 0, scale: 1, error: '', reduced: null },
+    sourceRev: 0,         // P3e : incrémenté à chaque source d'aperçu chargée
+    live: { status: 'idle', w: 0, h: 0, error: '', warnings: [], final: false, gen: 0 },
     liveRgba: null,
     liveTimer: null,
+    liveFinalTimer: null, // P3e : échéance du rendu PLEINE résolution après arrêt
+    liveGen: 0,           // P3e : génération du brouillon (dernière demande gagnante)
+    liveDiscarded: 0,     // P3e : nb de résultats périmés jetés (observable)
     liveRenders: 0,       // observable : nb de rendus CLIENT effectivement lancés
+    // P3e : rendu HORS thread principal (Worker module) — état + file.
+    worker: null,
+    workerBroken: false,  // Worker indisponible/échoué → repli synchrone
+    workerSeq: 0,         // dernière demande émise
+    workerAnswerSeq: 0,   // dernière réponse reçue (observable)
+    workerSourceRev: 0,   // révision de source déjà poussée dans le Worker
     // P3c : masques au pinceau (zone des réglages).
     maskTool: { size: 24, erase: false },
     activeMaskId: null,
@@ -756,6 +766,13 @@ var galleryState = {
   previewRetryMs: GALLERY_PREVIEW_RETRY_MS,
   // Debounce du rendu CLIENT d'aperçu (surchargeable en test headless).
   editorPreviewDebounceMs: GALLERY_EDITOR_PREVIEW_DEBOUNCE,
+  // P3e : côté long de l'aperçu RAPIDE et délai d'arrêt du rendu PLEINE
+  // résolution (surchargeables en test headless).
+  editorLiveFastSide: GALLERY_EDITOR_LIVE_FAST_SIDE,
+  editorLiveFinalDebounceMs: GALLERY_EDITOR_LIVE_FINAL_DEBOUNCE,
+  // P3e : fabrique de Worker injectable en test (jsdom n'a pas de Worker) ;
+  // `null` → `new window.Worker(<GALLERY_EDITOR_WORKER_URL>, {type:'module'})`.
+  editorWorkerFactory: null,
   // Période de suivi du rendu hors requête (surchargeable en test headless).
   editorRenderPollMs: GALLERY_EDITOR_RENDER_POLL_MS,
   // Observables de test : dernier corps de PUT /edits + dernière erreur d'écriture.
@@ -5648,6 +5665,19 @@ var GALLERY_PREVIEW_MAX_RETRY = 24;
 var GALLERY_EDITOR_PREVIEW_DEBOUNCE = 120;
 var GALLERY_EDITOR_PREVIEW_MAX_SIDE = 1024;
 
+// P3e — RÉACTIVITÉ de l'aperçu (mesuré : rendu brique 1024×1024 = 63 ms pour
+// 1 contrôle, 350 ms pour 4, 1,9 s pour 16 passes → inutilisable sur le thread
+// principal). Le rendu part dans un WORKER module, à une résolution RÉDUITE
+// pendant le mouvement, puis à la résolution d'aperçu après l'arrêt.
+//   GALLERY_EDITOR_LIVE_FAST_SIDE      côté long de l'aperçu RAPIDE (jamais final)
+//   GALLERY_EDITOR_LIVE_FINAL_DEBOUNCE délai d'arrêt → rendu PLEINE résolution
+//                                      (mesuré : 180 ms = meilleur compromis entre
+//                                      netteté et reprise du geste sans à-coup)
+//   GALLERY_EDITOR_WORKER_URL          Worker module du front (fichier statique)
+var GALLERY_EDITOR_LIVE_FAST_SIDE = 384;
+var GALLERY_EDITOR_LIVE_FINAL_DEBOUNCE = 180;
+var GALLERY_EDITOR_WORKER_URL = '/js/holaf-image-editor-worker.js';
+
 // Suivi BORNÉ du rendu hors requête après un enregistrement (GET /edits).
 var GALLERY_EDITOR_RENDER_POLL_MS = 1500;
 var GALLERY_EDITOR_RENDER_POLL_MAX = 40;
@@ -5952,6 +5982,15 @@ function galleryEditorResetState() {
   galleryEditorRevokePreviewUrl();
   galleryEditorCancelLive();
   galleryEditorStopRenderPoll();
+  // P3e : le Worker d'aperçu est libéré (un nouveau panneau en recrée un).
+  galleryEditorReleaseWorker(false);
+  ed.workerBroken = false;
+  ed.workerSeq = 0;
+  ed.workerAnswerSeq = 0;
+  ed.workerSourceRev = 0;
+  ed.sourceRev = 0;
+  ed.liveGen = 0;
+  ed.liveDiscarded = 0;
   ed.open = false;
   ed.item = null;
   ed.loading = false;
@@ -5967,10 +6006,11 @@ function galleryEditorResetState() {
   ed.saving = false;
   ed.deleting = false;
   ed.saveError = '';
-  ed.source = { status: 'idle', rgba: null, w: 0, h: 0, scale: 1, error: '' };
-  ed.live = { status: 'idle', w: 0, h: 0, error: '', warnings: [] };
+  ed.source = { status: 'idle', rgba: null, w: 0, h: 0, scale: 1, error: '', reduced: null };
+  ed.live = { status: 'idle', w: 0, h: 0, error: '', warnings: [], final: false, gen: 0 };
   ed.liveRgba = null;
   ed.liveTimer = null;
+  ed.liveFinalTimer = null;
   ed.liveRenders = 0;
   ed.maskTool = { size: 24, erase: false };
   ed.activeMaskId = null;
@@ -6398,16 +6438,31 @@ function galleryEditorResetDraft() {
 }
 
 
-/* ── P3b : source client + rendu LOCAL debouncé (aucun appel par mouvement) ── */
+/* ── P3b/P3e : source client + aperçu LOCAL hors thread principal ──────────── */
 
 function galleryEditorDebounceMs() {
   var ms = Number(galleryState.editorPreviewDebounceMs);
   return (isFinite(ms) && ms >= 0) ? ms : GALLERY_EDITOR_PREVIEW_DEBOUNCE;
 }
 
+/** Délai d'ARRÊT du mouvement avant le rendu d'aperçu PLEINE résolution. */
+function galleryEditorFinalDebounceMs() {
+  var ms = Number(galleryState.editorLiveFinalDebounceMs);
+  return (isFinite(ms) && ms >= 0) ? ms : GALLERY_EDITOR_LIVE_FINAL_DEBOUNCE;
+}
+
+/** Côté long de l'aperçu RÉDUIT rendu pendant un mouvement. */
+function galleryEditorLiveFastSide() {
+  var side = Number(galleryState.editorLiveFastSide);
+  if (!isFinite(side) || side < 16) return GALLERY_EDITOR_LIVE_FAST_SIDE;
+  return Math.floor(side + 0.5);
+}
+
 function galleryEditorCancelLive() {
   var ed = galleryState.editor;
-  if (ed && ed.liveTimer) { clearTimeout(ed.liveTimer); ed.liveTimer = null; }
+  if (!ed) return;
+  if (ed.liveTimer) { clearTimeout(ed.liveTimer); ed.liveTimer = null; }
+  if (ed.liveFinalTimer) { clearTimeout(ed.liveFinalTimer); ed.liveFinalTimer = null; }
 }
 
 /**
@@ -6466,7 +6521,12 @@ function galleryEditorLoadSource(item) {
     src.h = source.h;
     src.scale = source.scale;
     src.error = '';
-    galleryEditorApplyLivePreview();
+    src.reduced = null;             // P3e : recalculée à la demande (une fois)
+    ed.sourceRev = (ed.sourceRev || 0) + 1;
+    // P3e : avec un Worker, l'aperçu part HORS du thread principal (réduit
+    // puis pleine résolution) ; sans Worker, repli synchrone (P3b).
+    if (galleryEditorWorkerUsable()) galleryEditorScheduleLive();
+    else galleryEditorApplyLivePreview();
     return source;
   }).catch(function (err) {
     if (!ed.open || ed.item !== item) return null;
@@ -6477,59 +6537,294 @@ function galleryEditorLoadSource(item) {
   });
 }
 
-/** Débounce le rendu CLIENT (un seul rendu après une rafale de mouvements). */
-function galleryEditorScheduleLive() {
+/* ── P3e : réduction ENTIÈRE de la source d'aperçu (aperçu rapide) ───────── */
+
+/**
+ * Réduit un tableau RGBA au côté long `maxSide` — ENTIER, sans flottant :
+ * moyenne de bloc `(somme + n/2) // n` sur la région source de chaque pixel
+ * de sortie. Ne sert QU'À l'aperçu RAPIDE pendant un mouvement : ce résultat
+ * n'est JAMAIS présenté comme l'aperçu final (qui reste le rendu de la brique
+ * à la résolution d'aperçu, 0 LSB).
+ * @returns {{rgba:Uint8ClampedArray,w:number,h:number}|null} null si rien à réduire
+ */
+function galleryEditorDownscaleRgba(rgba, w, h, maxSide) {
+  var W = Math.floor(Number(w) + 0.5);
+  var H = Math.floor(Number(h) + 0.5);
+  var side = Math.floor(Number(maxSide) + 0.5);
+  if (!rgba || !(W > 0) || !(H > 0) || !(side > 0)) return null;
+  if (rgba.length !== W * H * 4) return null;
+  var longSide = W > H ? W : H;
+  if (longSide <= side) return null;
+  var outW = (W === longSide)
+    ? side
+    : Math.max(1, Math.floor((W * side * 2 + longSide) / (2 * longSide)));
+  var outH = (H === longSide)
+    ? side
+    : Math.max(1, Math.floor((H * side * 2 + longSide) / (2 * longSide)));
+  var out = new Uint8ClampedArray(outW * outH * 4);
+  for (var oy = 0; oy < outH; oy++) {
+    var y0 = Math.floor((oy * H) / outH);
+    var y1 = Math.floor(((oy + 1) * H) / outH);
+    if (y1 <= y0) y1 = Math.min(H, y0 + 1);
+    for (var ox = 0; ox < outW; ox++) {
+      var x0 = Math.floor((ox * W) / outW);
+      var x1 = Math.floor(((ox + 1) * W) / outW);
+      if (x1 <= x0) x1 = Math.min(W, x0 + 1);
+      var sr = 0;
+      var sg = 0;
+      var sb = 0;
+      var sa = 0;
+      var count = 0;
+      for (var y = y0; y < y1; y++) {
+        var row = y * W;
+        for (var x = x0; x < x1; x++) {
+          var i = (row + x) * 4;
+          sr += rgba[i];
+          sg += rgba[i + 1];
+          sb += rgba[i + 2];
+          sa += rgba[i + 3];
+          count += 1;
+        }
+      }
+      var di = (oy * outW + ox) * 4;
+      var half = count >> 1;
+      out[di] = Math.floor((sr + half) / count);
+      out[di + 1] = Math.floor((sg + half) / count);
+      out[di + 2] = Math.floor((sb + half) / count);
+      out[di + 3] = Math.floor((sa + half) / count);
+    }
+  }
+  return { rgba: out, w: outW, h: outH };
+}
+
+/** Source d'aperçu RÉDUITE (calculée une seule fois, mémoïsée sur ed.source). */
+function galleryEditorLiveReducedSource() {
   var ed = galleryState.editor;
-  if (!ed.open) return;
-  galleryEditorCancelLive();
-  var timer = setTimeout(function () {
-    ed.liveTimer = null;
-    if (!galleryState.editor.open) return;
-    galleryEditorApplyLivePreview();
-  }, galleryEditorDebounceMs());
-  if (timer && typeof timer.unref === 'function') timer.unref();
-  ed.liveTimer = timer;
+  var src = ed.source;
+  if (!src || src.status !== 'ready' || !src.rgba) return null;
+  var side = galleryEditorLiveFastSide();
+  if (Math.max(src.w, src.h) <= side) return null;
+  if (src.reduced && src.reduced.w > 0 && src.reduced.h > 0) return src.reduced;
+  var reduced = galleryEditorDownscaleRgba(src.rgba, src.w, src.h, side);
+  if (!reduced) return null;
+  src.reduced = reduced;
+  return reduced;
 }
 
 /**
- * Aperçu IMMÉDIAT côté client : `window.HolafImageEditor.render` (le MÊME code
- * que le serveur, 0 LSB) appliqué au brouillon sur la source réduite. AUCUN
- * appel serveur : le fichier final reste rendu hors requête après sauvegarde.
- * @returns {object|null} résultat de la brique ({rgba,w,h,warnings})
+ * Vrai si un aperçu RÉDUIT est possible : source plus grande que le côté
+ * réduit ET aucun masque local (un masque est à la taille de l'aperçu — il ne
+ * peut pas être appliqué à une résolution réduite : on reste alors en pleine
+ * résolution, toujours hors thread principal).
  */
-function galleryEditorApplyLivePreview() {
+function galleryEditorLiveCanReduce() {
   var ed = galleryState.editor;
   var src = ed.source;
-  if (!ed.open) return null;
-  if (!src || src.status !== 'ready' || !src.rgba) {
-    ed.live = { status: 'idle', w: 0, h: 0, error: '', warnings: [] };
-    galleryRenderEditorLiveNote();
-    galleryRenderEditorPreview();
+  if (!src || src.status !== 'ready' || !src.rgba) return false;
+  if (Math.max(src.w, src.h) <= galleryEditorLiveFastSide()) return false;
+  var masks = ed.masks || {};
+  var keys = Object.keys(masks);
+  for (var i = 0; i < keys.length; i++) {
+    var m = masks[keys[i]];
+    if (m && m.gray && m.w > 0 && m.h > 0) return false;
+  }
+  return !!galleryEditorLiveReducedSource();
+}
+
+/* ── P3e : Worker module (rendu hors thread principal) ───────────────────── */
+
+/** Fabrique de Worker : injectable en test, `window.Worker` sinon. */
+function galleryEditorWorkerFactory() {
+  var custom = galleryState.editorWorkerFactory;
+  if (typeof custom === 'function') return custom;
+  var W = (typeof window !== 'undefined') ? window.Worker : null;
+  if (typeof W !== 'function') return null;
+  var url = GALLERY_EDITOR_WORKER_URL;
+  return function () { return new W(url, { type: 'module' }); };
+}
+
+/** Vrai si le rendu peut être délégué à un Worker. */
+function galleryEditorWorkerUsable() {
+  var ed = galleryState.editor;
+  if (ed.workerBroken) return false;
+  return !!galleryEditorWorkerFactory();
+}
+
+/** Worker en service (créé à la demande) ou `null` si indisponible. */
+function galleryEditorEnsureWorker() {
+  var ed = galleryState.editor;
+  if (ed.worker) return ed.worker;
+  if (ed.workerBroken) return null;
+  var factory = galleryEditorWorkerFactory();
+  if (!factory) { ed.workerBroken = true; return null; }
+  var worker = null;
+  try { worker = factory(); } catch (e) { worker = null; }
+  if (!worker || typeof worker.postMessage !== 'function') {
+    ed.workerBroken = true;
     return null;
   }
-  var api = window.HolafImageEditor;
-  if (!api || typeof api.render !== 'function') {
-    ed.live = { status: 'error', w: 0, h: 0, error: 'brique image-editor indisponible', warnings: [] };
-    galleryRenderEditorLiveNote();
-    return null;
+  ed.worker = worker;
+  ed.workerSourceRev = 0;
+  worker.onmessage = function (ev) { galleryEditorOnWorkerMessage(ev && ev.data); };
+  worker.onerror = function () { galleryEditorReleaseWorker(true); };
+  return worker;
+}
+
+/** Libère le Worker (fermeture du panneau, erreur) ; `broken` → repli définitif. */
+function galleryEditorReleaseWorker(broken) {
+  var ed = galleryState.editor;
+  var worker = ed.worker;
+  ed.worker = null;
+  ed.workerSourceRev = 0;
+  if (worker) {
+    try { worker.onmessage = null; worker.onerror = null; } catch (e) { /* ignore */ }
+    try { if (typeof worker.terminate === 'function') worker.terminate(); } catch (e2) { /* ignore */ }
   }
-  var result;
+  if (broken) {
+    ed.workerBroken = true;
+    // Le repli SYNCHRONE reprend la main immédiatement (l'aperçu n'est jamais
+    // perdu parce que le Worker a échoué).
+    if (ed.open && ed.source && ed.source.status === 'ready') {
+      galleryEditorApplyLivePreview();
+    }
+  }
+}
+
+/** Pousse la source d'aperçu (pleine + réduite) dans le Worker — une fois. */
+function galleryEditorPushSource(worker) {
+  var ed = galleryState.editor;
+  var src = ed.source;
+  if (ed.workerSourceRev === ed.sourceRev) return true;
+  var reduced = galleryEditorLiveReducedSource();
   try {
-    result = api.render(src.rgba, src.w, src.h,
-      galleryEditorRenderControlsDoc(ed.draft || galleryEditorEmptyDraft()),
-      { masks: ed.masks || {} });
-  } catch (e) {
+    worker.postMessage({
+      type: 'source',
+      full: { w: src.w, h: src.h, rgba: new Uint8ClampedArray(src.rgba) },
+      reduced: reduced
+        ? { w: reduced.w, h: reduced.h, rgba: new Uint8ClampedArray(reduced.rgba) }
+        : null,
+    });
+  } catch (e) { return false; }
+  ed.workerSourceRev = ed.sourceRev;
+  return true;
+}
+
+/**
+ * Document de pipeline NORMALISÉ du brouillon : c'est EXACTEMENT celui que le
+ * PUT enverrait (`galleryEditorSave`) — l'aperçu et l'enregistrement rendent
+ * donc le même document.
+ */
+function galleryEditorLiveDoc() {
+  var ed = galleryState.editor;
+  var api = window.HolafImageEditor;
+  var doc = galleryEditorRenderControlsDoc(ed.draft || galleryEditorEmptyDraft());
+  if (api && typeof api.normalizeEdits === 'function') {
+    try { return api.normalizeEdits(doc); } catch (e) { return doc; }
+  }
+  return doc;
+}
+
+/** Masques locaux au format de la brique ({id: {gray, w, h}}). */
+function galleryEditorLiveMasks() {
+  var ed = galleryState.editor;
+  var out = {};
+  var masks = ed.masks || {};
+  var keys = Object.keys(masks);
+  for (var i = 0; i < keys.length; i++) {
+    var m = masks[keys[i]];
+    if (m && m.gray && m.w > 0 && m.h > 0) out[keys[i]] = { gray: m.gray, w: m.w, h: m.h };
+  }
+  return out;
+}
+
+/**
+ * Demande un rendu d'aperçu au Worker.
+ * @param {string} mode 'fast' (résolution réduite, pendant le mouvement) ou
+ *                      'final' (résolution d'aperçu, après l'arrêt)
+ * @returns {boolean} vrai si la demande est partie dans le Worker
+ */
+function galleryEditorRequestLive(mode) {
+  var ed = galleryState.editor;
+  var src = ed.source;
+  if (!ed.open || !src || src.status !== 'ready' || !src.rgba) return false;
+  var worker = galleryEditorEnsureWorker();
+  if (!worker) return false;
+  if (!galleryEditorPushSource(worker)) { galleryEditorReleaseWorker(true); return false; }
+  var isFinal = (mode === 'final');
+  var msg = {
+    type: 'render',
+    seq: ++ed.workerSeq,
+    gen: ed.liveGen,
+    mode: isFinal ? 'final' : 'fast',
+    edits: galleryEditorLiveDoc(),
+  };
+  if (isFinal) msg.masks = galleryEditorLiveMasks();
+  try { worker.postMessage(msg); } catch (e) {
+    galleryEditorReleaseWorker(true);
+    return false;
+  }
+  if (!ed.live || ed.live.status !== 'ready') {
+    ed.live = {
+      status: 'pending', w: 0, h: 0, error: '', warnings: [],
+      final: false, gen: ed.liveGen,
+    };
+  }
+  return true;
+}
+
+/**
+ * Réponse du Worker : `result` (affiché si la génération est la DERNIÈRE —
+ * sinon JETÉ : le plus ancien n'écrase jamais le dernier) ou `error`.
+ */
+function galleryEditorOnWorkerMessage(data) {
+  var ed = galleryState.editor;
+  if (!data || typeof data !== 'object' || !ed || !ed.open) return;
+  if (data.type === 'error') {
+    if (data.gen !== undefined && data.gen !== ed.liveGen) {
+      ed.liveDiscarded = (ed.liveDiscarded || 0) + 1;
+      return;
+    }
     ed.live = {
       status: 'error', w: 0, h: 0,
-      error: (e && e.message) ? e.message : 'rendu local impossible', warnings: [],
+      error: String(data.message || 'rendu local impossible'),
+      warnings: [], final: false, gen: data.gen,
     };
     galleryRenderEditorLiveNote();
     galleryRenderEditorPreview();
-    return null;
+    return;
   }
+  if (data.type !== 'result') return;
+  if (!data.rgba || !(data.w > 0) || !(data.h > 0)) return;
+  // ANNULATION : seule la dernière génération du brouillon gagne.
+  if (data.gen !== ed.liveGen) {
+    ed.liveDiscarded = (ed.liveDiscarded || 0) + 1;
+    return;
+  }
+  var isFinal = (data.mode === 'final');
+  // Un aperçu PLEINE résolution déjà affiché pour cette génération n'est
+  // jamais dégradé par un rendu réduit arrivé après lui.
+  if (!isFinal && ed.live && ed.live.final && ed.live.gen === data.gen) {
+    ed.liveDiscarded = (ed.liveDiscarded || 0) + 1;
+    return;
+  }
+  ed.workerAnswerSeq = data.seq;
+  galleryEditorApplyLiveResult(
+    { rgba: data.rgba, w: data.w, h: data.h, warnings: data.warnings || [] },
+    { final: isFinal, gen: data.gen });
+}
+
+/**
+ * Applique un résultat de la brique (Worker OU repli synchrone) : état `live`,
+ * blit dans le canvas d'aperçu, note honnête et bascule d'affichage.
+ */
+function galleryEditorApplyLiveResult(result, meta) {
+  var ed = galleryState.editor;
+  var isFinal = !(meta && meta.final === false);
   ed.live = {
     status: 'ready', w: result.w, h: result.h, error: '',
     warnings: (result && result.warnings) || [],
+    final: isFinal,
+    gen: (meta && typeof meta.gen === 'number') ? meta.gen : ed.liveGen,
   };
   ed.liveRgba = result.rgba;
   ed.liveRenders = (ed.liveRenders || 0) + 1;
@@ -6539,7 +6834,133 @@ function galleryEditorApplyLivePreview() {
   return result;
 }
 
-/** Recopie le rendu client dans le canvas d'aperçu (no-op sans Canvas 2D). */
+/**
+ * Planifie l'aperçu LOCAL après un mouvement (curseur, pinceau, feather,
+ * masque) :
+ *   - Worker utilisable et source RÉDUCTIBLE → rendu RÉDUIT immédiat (le
+ *     Worker coalesce : seule la dernière demande tourne) puis rendu PLEINE
+ *     résolution après l'arrêt du mouvement ; les curseurs ne sont JAMAIS
+ *     bloqués par un calcul sur le fil principal ;
+ *   - sinon (source déjà petite, masque local, ou Workers indisponibles) →
+ *     un seul rendu après le débounce historique.
+ */
+function galleryEditorScheduleLive() {
+  var ed = galleryState.editor;
+  if (!ed.open) return;
+  ed.liveGen = (ed.liveGen || 0) + 1;
+  var gen = ed.liveGen;
+  galleryEditorCancelLive();
+  var src = ed.source;
+  var ready = !!(src && src.status === 'ready' && src.rgba);
+  if (ready && galleryEditorWorkerUsable()) {
+    if (galleryEditorLiveCanReduce()) {
+      // Réduit TOUT DE SUITE (le Worker coalesce : la dernière demande gagne),
+      // puis PLEINE résolution après l'arrêt du mouvement.
+      if (galleryEditorRequestLive('fast')) {
+        var timerFinal = setTimeout(function () {
+          ed.liveFinalTimer = null;
+          if (!galleryState.editor.open || ed.liveGen !== gen) return;
+          if (!galleryEditorRequestLive('final')) galleryEditorApplyLivePreview();
+        }, galleryEditorFinalDebounceMs());
+        if (timerFinal && typeof timerFinal.unref === 'function') timerFinal.unref();
+        ed.liveFinalTimer = timerFinal;
+        return;
+      }
+    } else if (galleryEditorRequestLive('final')) {
+      // Petite source ou masque local : pleine résolution, toujours hors fil.
+      return;
+    }
+    // Worker qui vient de lâcher → repli synchrone ci-dessous.
+  }
+  // REPLI SYNCHRONE (sans Worker) : un seul rendu après le débounce historique.
+  var timer = setTimeout(function () {
+    ed.liveTimer = null;
+    if (!galleryState.editor.open || ed.liveGen !== gen) return;
+    galleryEditorApplyLivePreview();
+  }, galleryEditorDebounceMs());
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  ed.liveTimer = timer;
+}
+
+/**
+ * Aperçu IMMÉDIAT côté client (REPLI SYNCHRONE — sans Worker) :
+ * `window.HolafImageEditor.render` (le MÊME code que le serveur, 0 LSB)
+ * appliqué au brouillon NORMALISÉ sur la source réduite. C'est le chemin de
+ * repli quand aucun Worker n'est disponible ; le chemin normal est le Worker
+ * (`galleryEditorRequestLive`). AUCUN appel serveur.
+ * @returns {object|null} résultat de la brique ({rgba,w,h,warnings})
+ */
+function galleryEditorApplyLivePreview() {
+  var ed = galleryState.editor;
+  var src = ed.source;
+  if (!ed.open) return null;
+  if (!src || src.status !== 'ready' || !src.rgba) {
+    ed.live = { status: 'idle', w: 0, h: 0, error: '', warnings: [], final: false, gen: ed.liveGen };
+    galleryRenderEditorLiveNote();
+    galleryRenderEditorPreview();
+    return null;
+  }
+  var api = window.HolafImageEditor;
+  if (!api || typeof api.render !== 'function') {
+    ed.live = {
+      status: 'error', w: 0, h: 0, error: 'brique image-editor indisponible',
+      warnings: [], final: false, gen: ed.liveGen,
+    };
+    galleryRenderEditorLiveNote();
+    return null;
+  }
+  var result;
+  try {
+    result = api.render(src.rgba, src.w, src.h, galleryEditorLiveDoc(), { masks: ed.masks || {} });
+  } catch (e) {
+    ed.live = {
+      status: 'error', w: 0, h: 0,
+      error: (e && e.message) ? e.message : 'rendu local impossible',
+      warnings: [], final: false, gen: ed.liveGen,
+    };
+    galleryRenderEditorLiveNote();
+    galleryRenderEditorPreview();
+    return null;
+  }
+  return galleryEditorApplyLiveResult(result, { final: true, gen: ed.liveGen });
+}
+
+var galleryEditorScratchEl = null;
+
+/** Petit canvas hors écran réutilisé pour agrandir un rendu réduit. */
+function galleryEditorScratchCanvas() {
+  if (galleryEditorScratchEl) return galleryEditorScratchEl;
+  var doc = (typeof window !== 'undefined' && window.document) ? window.document : null;
+  if (!doc || typeof doc.createElement !== 'function') return null;
+  try { galleryEditorScratchEl = doc.createElement('canvas'); } catch (e) { galleryEditorScratchEl = null; }
+  return galleryEditorScratchEl;
+}
+
+/**
+ * Dimensions d'AFFICHAGE de l'aperçu = celles du rendu PLEINE résolution du
+ * brouillon courant (recadrage compris) : la taille affichée ne saute donc
+ * jamais entre un aperçu réduit et l'aperçu final.
+ */
+function galleryEditorLiveDisplaySize() {
+  var ed = galleryState.editor;
+  var src = ed.source;
+  if (!src || !(src.w > 0) || !(src.h > 0)) return null;
+  var api = window.HolafImageEditor;
+  if (api && typeof api.resolveCrop === 'function') {
+    try {
+      var rect = api.resolveCrop(galleryEditorLiveDoc(), src.w, src.h);
+      if (rect && rect.w > 0 && rect.h > 0) return { w: rect.w, h: rect.h };
+    } catch (e) { /* repli : dimensions de la source d'aperçu */ }
+  }
+  return { w: src.w, h: src.h };
+}
+
+/**
+ * Recopie le rendu client dans le canvas d'aperçu (no-op sans Canvas 2D).
+ * Un rendu RÉDUIT est AGRANDI à la taille d'affichage de l'aperçu entier
+ * (canvas hors écran + `drawImage`) : le rendu réduit n'est jamais présenté
+ * aux dimensions réduites, ni confondu avec le résultat final.
+ */
 function galleryEditorBlitLive(result) {
   var canvas = galleryById('gallery-editor-live');
   if (!canvas || !result) return false;
@@ -6547,11 +6968,33 @@ function galleryEditorBlitLive(result) {
   try { ctx = canvas.getContext && canvas.getContext('2d'); } catch (e) { ctx = null; }
   if (!ctx) return false;
   try {
-    canvas.width = result.w;
-    canvas.height = result.h;
     var data = ctx.createImageData(result.w, result.h);
     data.data.set(result.rgba);
-    ctx.putImageData(data, 0, 0);
+    var display = galleryEditorLiveDisplaySize();
+    var outW = (display && display.w > 0) ? display.w : result.w;
+    var outH = (display && display.h > 0) ? display.h : result.h;
+    if (outW === result.w && outH === result.h) {
+      canvas.width = result.w;
+      canvas.height = result.h;
+      ctx.putImageData(data, 0, 0);
+      return true;
+    }
+    var scratch = galleryEditorScratchCanvas();
+    var sctx = null;
+    try { sctx = scratch ? (scratch.getContext && scratch.getContext('2d')) : null; } catch (e2) { sctx = null; }
+    if (!sctx) {
+      canvas.width = result.w;
+      canvas.height = result.h;
+      ctx.putImageData(data, 0, 0);
+      return true;
+    }
+    scratch.width = result.w;
+    scratch.height = result.h;
+    sctx.putImageData(data, 0, 0);
+    canvas.width = outW;
+    canvas.height = outH;
+    try { ctx.imageSmoothingEnabled = true; } catch (e3) { /* ignore */ }
+    ctx.drawImage(scratch, 0, 0, result.w, result.h, 0, 0, outW, outH);
     return true;
   } catch (e) { return false; }
 }
@@ -8329,6 +8772,21 @@ window.AppGallery = {
   editorResetDraft: galleryEditorResetDraft,
   editorPollRender: galleryEditorPollRender,
   editorApplyLivePreview: galleryEditorApplyLivePreview,
+  // P3e : aperçu HORS thread principal (Worker) + résolution adaptative.
+  editorScheduleLive: galleryEditorScheduleLive,
+  editorCancelLive: galleryEditorCancelLive,
+  editorRequestLive: galleryEditorRequestLive,
+  editorWorkerMessage: galleryEditorOnWorkerMessage,
+  editorReleaseWorker: galleryEditorReleaseWorker,
+  editorWorkerUsable: galleryEditorWorkerUsable,
+  editorLiveCanReduce: galleryEditorLiveCanReduce,
+  editorLiveReducedSource: galleryEditorLiveReducedSource,
+  editorLiveDisplaySize: galleryEditorLiveDisplaySize,
+  editorLiveDoc: galleryEditorLiveDoc,
+  editorLiveMasks: galleryEditorLiveMasks,
+  editorDownscaleRgba: galleryEditorDownscaleRgba,
+  editorApplyLiveResult: galleryEditorApplyLiveResult,
+  editorBlitLive: galleryEditorBlitLive,
   editorSetControlValue: galleryEditorSetControlValue,
   editorDraftValue: galleryEditorDraftValue,
   editorCloneEdits: galleryEditorCloneEdits,
@@ -8506,6 +8964,9 @@ window.AppGallery = {
     PREVIEW_MAX_RETRY: GALLERY_PREVIEW_MAX_RETRY,
     EDITOR_PREVIEW_DEBOUNCE: GALLERY_EDITOR_PREVIEW_DEBOUNCE,
     EDITOR_PREVIEW_MAX_SIDE: GALLERY_EDITOR_PREVIEW_MAX_SIDE,
+    EDITOR_LIVE_FAST_SIDE: GALLERY_EDITOR_LIVE_FAST_SIDE,
+    EDITOR_LIVE_FINAL_DEBOUNCE: GALLERY_EDITOR_LIVE_FINAL_DEBOUNCE,
+    EDITOR_WORKER_URL: GALLERY_EDITOR_WORKER_URL,
     EDITOR_RENDER_POLL_MS: GALLERY_EDITOR_RENDER_POLL_MS,
     EDITOR_RENDER_POLL_MAX: GALLERY_EDITOR_RENDER_POLL_MAX,
     EDITOR_MASK_FEATHER_MAX: GALLERY_EDITOR_MASK_FEATHER_MAX,

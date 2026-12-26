@@ -33,6 +33,21 @@
 //   N3 le 202 est traité comme une image prête     → § 5 ROUGE ;
 //   N11 « Dessiner » désactivé pour un masque serveur → § 19 ROUGE ;
 //   N12 échec de chargement laissant le bouton actif  → § 19 ROUGE.
+//
+// P3e (RÉACTIVITÉ de l'aperçu, § 20) : le rendu de la brique part dans un
+// Worker module (`holaf-image-editor-worker.js`) — le fil principal ne calcule
+// plus rien pendant un mouvement de curseur ; l'aperçu est RÉDUIT pendant le
+// mouvement puis rendu à la résolution d'aperçu après l'arrêt (jamais le
+// réduit comme résultat final) ; la dernière demande gagne (les résultats
+// périmés sont jetés) ; repli synchrone si aucun Worker n'est disponible.
+// Contrôles négatifs par mutation (harnais hors dépôt) :
+//   P1 rendus obsolètes non annulés (le plus ancien écrase le dernier) → § 20 ROUGE ;
+//   P2a l'aperçu après mouvement reste à la résolution réduite        → § 20 ROUGE ;
+//   P2b la demande « finale » est envoyée en mode réduit              → § 20 ROUGE ;
+//   P3 le rendu d'aperçu bloque le fil principal (render direct)      → § 20 ROUGE ;
+//   P4 le repli sans Worker ne rend rien                             → § 20 ROUGE ;
+//   P5 1 LSB d'écart dans la brique optimisée (tests holaf-lib)       → vitest ROUGE ;
+//   P6 le document d'aperçu n'est pas normalisé                      → § 20 ROUGE.
 import assert from "node:assert";
 import zlib from "node:zlib";
 import { readFileSync } from "node:fs";
@@ -1416,4 +1431,282 @@ console.log("19. Masque serveur : PNG relu (GET /edits/masks/<id>) → redessina
     "erreurs de chargement remises à zéro à la fermeture");
 }
 
-console.log("\n\u2705 test_gallery_editor (P3c) : " + n + " assertions PASSENT");
+/* ══ 20. P3e : aperçu HORS thread principal (Worker) + résolution adaptative ══
+ * Contrôles négatifs (harnais hors dépôt) :
+ *   P1 rendus obsolètes non annulés (le plus ancien écrase le dernier) → § 20 ROUGE ;
+ *   P2 l'aperçu après mouvement reste à la résolution réduite          → § 20 ROUGE ;
+ *   P3 le rendu d'aperçu bloque le fil principal (render direct)       → § 20 ROUGE ;
+ *   P4 le repli sans Worker ne rend rien                               → § 20 ROUGE ;
+ *   P6 le document d'aperçu n'est pas normalisé                        → § 20 ROUGE.
+ */
+console.log("20. P3e : Worker de rendu, dernière demande gagnante, résolution adaptative");
+{
+  const workerMod = await import("./holaf-image-editor-worker.js");
+  ok(typeof workerMod.createHolafImageEditorWorker === "function",
+    "le module Worker expose sa fabrique (testable sans Worker réel)");
+
+  // ── Le module Worker lui-même : la DERNIÈRE demande gagne ────────────────
+  {
+    const posted = [];
+    const mgr = workerMod.createHolafImageEditorWorker({ postMessage: (m) => posted.push(m) });
+    mgr.handle({
+      type: "source",
+      full: { w: 4, h: 4, rgba: new Uint8ClampedArray(4 * 4 * 4).fill(100) },
+      reduced: null,
+    });
+    ok(!!mgr.size().full && mgr.size().full.w === 4, "source d'aperçu mémorisée dans le Worker");
+    const doc = (v) => ({ v: 2, controls: [{ id: "c_1", type: "brightness", zones: { all: v } }] });
+    // Trois demandes dans la MÊME tâche : une seule doit être calculée.
+    mgr.handle({ type: "render", seq: 1, gen: 1, mode: "final", edits: doc(0.5), masks: {} });
+    mgr.handle({ type: "render", seq: 2, gen: 2, mode: "final", edits: doc(1.0), masks: {} });
+    mgr.handle({ type: "render", seq: 3, gen: 3, mode: "final", edits: doc(1.5), masks: {} });
+    await sleep(20);
+    eq(posted.length, 1, "coalescence : UN SEUL calcul pour une rafale de demandes");
+    eq(posted[0].seq, 3, "la DERNIÈRE demande est celle qui est calculée (seq 3)");
+    eq(posted[0].gen, 3, "le résultat porte la génération de la dernière demande");
+    eq(posted[0].rgba[0], 150, "le résultat est bien celui de la dernière demande (100 × 1,5 = 150)");
+    eq(mgr.stats().rendered, 1, "un seul rendu exécuté (observable du Worker)");
+    // Une demande arrivée PENDANT un calcul repart juste après.
+    posted.length = 0;
+    mgr.handle({ type: "render", seq: 4, gen: 4, mode: "final", edits: doc(1), masks: {} });
+    await sleep(20);
+    eq(posted.length, 1, "demande isolée : calcul immédiat");
+    eq(posted[0].seq, 4, "seq 4 calculée");
+    // `fast` utilise la source RÉDUITE quand elle existe.
+    mgr.handle({
+      type: "source",
+      full: { w: 4, h: 4, rgba: new Uint8ClampedArray(4 * 4 * 4).fill(200) },
+      reduced: { w: 2, h: 2, rgba: new Uint8ClampedArray(2 * 2 * 4).fill(40) },
+    });
+    posted.length = 0;
+    mgr.handle({ type: "render", seq: 5, gen: 5, mode: "fast", edits: doc(1) });
+    await sleep(20);
+    eq(posted.length, 1, "rendu rapide calculé");
+    eq(posted[0].w, 2, "mode fast → source RÉDUITE (2×2)");
+    eq(posted[0].rgba[0], 40, "les pixels sont ceux de la source réduite (40)");
+    mgr.handle({ type: "render", seq: 6, gen: 6, mode: "final", edits: doc(1), masks: {} });
+    await sleep(20);
+    eq(posted.length, 2, "rendu final calculé");
+    eq(posted[1].w, 4, "mode final → source COMPLÈTE (4×4)");
+    eq(posted[1].rgba[0], 200, "les pixels sont ceux de la source complète (200)");
+  }
+
+  // ── Banc applicatif : éditeur ouvert + source d'aperçu 64×64 ─────────────
+  state.editorPreviewDebounceMs = 5;
+  state.editorLiveFastSide = 32;
+  state.editorLiveFinalDebounceMs = 25;
+  AppGallery.openEditor(state.collection.at(0));
+  await settle(40);
+  if (state.editor.preview && state.editor.preview.timer) {
+    clearTimeout(state.editor.preview.timer);
+    state.editor.preview.timer = null;
+  }
+  const SRC_W = 64, SRC_H = 64;
+  const srcRgba = new Uint8ClampedArray(SRC_W * SRC_H * 4);
+  for (let i = 0; i < SRC_W * SRC_H; i++) {
+    srcRgba[i * 4] = (i * 7) & 255;
+    srcRgba[i * 4 + 1] = (i * 13) & 255;
+    srcRgba[i * 4 + 2] = (i * 29) & 255;
+    srcRgba[i * 4 + 3] = 255;
+  }
+  const resetEditorForWorker = () => {
+    state.editor.source = {
+      status: "ready", w: SRC_W, h: SRC_H, scale: 1, error: "", reduced: null, rgba: srcRgba,
+    };
+    state.editor.sourceRev = (state.editor.sourceRev || 0) + 1;
+    state.editor.worker = null;
+    state.editor.workerBroken = false;
+    state.editor.workerSourceRev = 0;
+    state.editor.workerSeq = 0;
+    state.editor.workerAnswerSeq = 0;
+    state.editor.liveGen = 0;
+    state.editor.liveDiscarded = 0;
+    state.editor.live = { status: "idle", w: 0, h: 0, error: "", warnings: [], final: false, gen: 0 };
+    state.editor.liveRgba = null;
+    state.editor.liveRenders = 0;
+    state.editor.masks = {};
+    state.editor.draft = AppGallery.editorEmptyDraft();
+    state.editor.dirty = false;
+  };
+
+  // Worker simulé : on CAPTURE ce que l'appli poste et on décide quand répondre.
+  function makeFakeWorker() {
+    const w = {
+      sent: [],
+      terminated: 0,
+      onmessage: null,
+      onerror: null,
+      postMessage(msg) { w.sent.push(msg); },
+      terminate() { w.terminated += 1; },
+    };
+    return w;
+  }
+
+  // ── Espion du rendu SYNCHRONE (fil principal) ────────────────────────────
+  const realEditor = window.HolafImageEditor;
+  let syncRenders = 0;
+  const spied = Object.freeze(Object.assign({}, realEditor, {
+    render: function () {
+      syncRenders += 1;
+      return realEditor.render.apply(null, arguments);
+    },
+  }));
+  window.HolafImageEditor = spied;
+
+  // ── P3 / P1 / P6 : le rendu est DÉLÉGUÉ, la dernière demande gagne ───────
+  resetEditorForWorker();
+  state.editor.draft = { controls: [{ id: "c_1", type: "brightness", value: 1.5, range: "all" }] };
+  const fake = makeFakeWorker();
+  const builtWorkerArgs = [];
+  state.editorWorkerFactory = function () { builtWorkerArgs.push(arguments.length); return fake; };
+  const slider = byId("gallery-editor-controls").querySelector(
+    'input[data-edit-type="brightness"][data-edit-zone="all"]');
+  const rendersBefore = state.editor.liveRenders;
+  // Rafale de 3 mouvements de curseur (comme un glissement réel).
+  for (const v of [120, 130, 150]) {
+    slider.value = String(v);
+    slider.dispatchEvent(new window.Event("input", { bubbles: true }));
+  }
+  eq(syncRenders, 0, "P3 : AUCUN rendu de la brique sur le fil principal pendant les mouvements");
+  eq(state.editor.liveRenders - rendersBefore, 0,
+    "P3 : l'aperçu n'est pas calculé tant que le Worker n'a pas répondu (fil principal libre)");
+  eq(builtWorkerArgs.length, 1, "le Worker est créé UNE seule fois (réutilisé ensuite)");
+  ok(fake.sent.length >= 4, "source + 3 demandes de rendu postées dans le Worker");
+  eq(fake.sent[0].type, "source", "la source d'aperçu est poussée d'abord");
+  eq(fake.sent[0].full.w, SRC_W, "source complète poussée (64×64)");
+  ok(!!fake.sent[0].reduced && fake.sent[0].reduced.w === 32,
+    "P2 : source RÉDUITE poussée avec la source (côté long 32 = editorLiveFastSide)");
+  const fastMsgs = fake.sent.filter((m) => m.type === "render");
+  eq(fastMsgs.length, 3, "une demande par mouvement (le Worker coalesce, pas l'appli)");
+  eq(fastMsgs.map((m) => m.mode).join(","), "fast,fast,fast",
+    "pendant le mouvement : rendus RÉDUITS (mode fast)");
+  eq(fastMsgs.map((m) => m.gen).join(","), "1,2,3", "chaque demande porte sa GÉNÉRATION de brouillon");
+  eq(fastMsgs.map((m) => m.seq).join(","), "1,2,3", "numéro de demande croissant");
+  eq(fastMsgs[2].edits.v, 2, "P6 : le document envoyé est NORMALISÉ (v: 2)");
+  eq(JSON.stringify(fastMsgs[2].edits.controls[0].zones),
+    JSON.stringify({ all: 1.5, shadows: 1, midtones: 1, highlights: 1 }),
+    "P6 : v1 {value, range} migré en zones v2 dans le document d'aperçu");
+  eq(fastMsgs[2].edits.controls[0].zones.all, 1.5, "la dernière valeur du curseur est celle envoyée");
+  ok(!fastMsgs[0].masks, "aucun masque envoyé pour un rendu réduit");
+
+  // ── Réponses du VRAI Worker, livrées à l'ENVERS (P1) ─────────────────────
+  const posted = [];
+  const realWorker = workerMod.createHolafImageEditorWorker({ postMessage: (m) => posted.push(m) });
+  for (const m of fake.sent) realWorker.handle(m);
+  await sleep(40);
+  const results = posted.filter((m) => m.type === "result");
+  eq(results.length, 1, "le Worker réel ne rend QUE la dernière demande de la rafale");
+  eq(results[0].seq, 3, "résultat de seq 3 (dernière demande)");
+  eq(results[0].w, 32, "P2 : résultat de mouvement en résolution RÉDUITE (32×32)");
+  // Livraison dans le désordre : le résultat PÉRIMÉ (seq 1) arrive en DERNIER.
+  fake.onmessage({ data: results[0] });
+  const firstRgba = state.editor.liveRgba;
+  ok(!!firstRgba && firstRgba[0] === results[0].rgba[0], "le résultat courant est affiché");
+  eq(state.editor.live.final, false, "l'aperçu de mouvement n'est PAS marqué final");
+  eq(state.editor.live.w, 32, "l'état live porte la résolution réduite");
+  const stale = { type: "result", seq: 1, gen: 1, mode: "fast",
+    w: 32, h: 32, rgba: new Uint8ClampedArray(32 * 32 * 4).fill(7), warnings: [] };
+  fake.onmessage({ data: stale });
+  eq(state.editor.liveRgba[0], firstRgba[0],
+    "P1 : un résultat PÉRIMÉ (gen 1) n'écrase pas le dernier (gen 3)");
+  eq(state.editor.liveDiscarded, 1, "P1 : le résultat périmé est compté comme jeté");
+  eq(state.editor.liveRgba[0] !== 7, true, "P1 : les pixels périmés (valeur 7) ne sont jamais affichés");
+  // Le canvas d'affichage reste à la taille de l'aperçu ENTIER (pas de saut).
+  eq(byId("gallery-editor-live").width, SRC_W,
+    "P2 : le rendu réduit est agrandi à la taille d'affichage de l'aperçu entier");
+  eq(byId("gallery-editor-live").height, SRC_H, "hauteur d'affichage idem");
+
+  // ── Après l'arrêt du mouvement : rendu PLEINE résolution (P2) ────────────
+  await sleep(80);
+  const finalMsgs = fake.sent.filter((m) => m.type === "render" && m.mode === "final");
+  eq(finalMsgs.length, 1, "P2 : UNE demande finale après l'arrêt du mouvement");
+  eq(finalMsgs[0].gen, 3, "la demande finale porte la dernière génération");
+  eq(finalMsgs[0].edits.controls[0].zones.all, 1.5, "la demande finale porte le dernier réglage");
+  ok(!!finalMsgs[0].masks, "la demande finale porte les masques (objet, même vide)");
+  for (const m of fake.sent.slice(fake.sent.indexOf(finalMsgs[0]))) realWorker.handle(m);
+  await sleep(40);
+  const finalRes = posted.filter((m) => m.type === "result" && m.mode === "final").pop();
+  ok(!!finalRes, "le Worker réel a rendu la résolution complète");
+  eq(finalRes.w, SRC_W, "P2 : résultat final à la résolution d'aperçu (64), pas 32");
+  eq(finalRes.h, SRC_H, "hauteur finale = 64");
+  fake.onmessage({ data: finalRes });
+  eq(state.editor.live.final, true, "P2 : l'aperçu final est marqué FINAL (jamais réduit)");
+  eq(state.editor.live.w, SRC_W, "l'état live porte la résolution d'aperçu");
+  // 0 LSB : l'aperçu final est EXACTEMENT la sortie de la brique.
+  const expected = realEditor.render(srcRgba, SRC_W, SRC_H, AppGallery.editorLiveDoc(), { masks: {} });
+  eq(Array.from(state.editor.liveRgba).join(","), Array.from(expected.rgba).join(","),
+    "0 LSB : l'aperçu final est identique à la sortie de la brique");
+  eq(expected.rgba[4] !== srcRgba[4], true,
+    "prérequis : le rendu MODIFIE réellement la source (pixel 1 : "
+    + srcRgba[4] + " → " + expected.rgba[4] + ")");
+  // Un rendu réduit arrivé APRÈS le final ne dégrade pas l'aperçu.
+  fake.onmessage({ data: results[0] });
+  eq(state.editor.live.final, true, "un rendu réduit tardif ne remplace pas l'aperçu final");
+  eq(Array.from(state.editor.liveRgba).join(","), Array.from(expected.rgba).join(","),
+    "les pixels de l'aperçu final sont conservés");
+
+  // ── Masque local → pas de réduction (aperçu pleine résolution) ───────────
+  eq(AppGallery.editorLiveCanReduce(), true, "source 64×64 sans masque : réduction possible");
+  state.editor.masks = { m_1: { gray: new Uint8Array(SRC_W * SRC_H), w: SRC_W, h: SRC_H, png: null } };
+  eq(AppGallery.editorLiveCanReduce(), false,
+    "un masque local (taille de l'aperçu) interdit l'aperçu réduit");
+  state.editor.masks = {};
+
+  // ── Réduction entière (pure) ─────────────────────────────────────────────
+  const small = new Uint8ClampedArray([0, 0, 0, 255, 200, 200, 200, 255, 200, 200, 200, 255, 200, 200, 200, 255]);
+  const red = AppGallery.editorDownscaleRgba(small, 2, 2, 1);
+  ok(!!red && red.w === 1 && red.h === 1, "réduction 2×2 → 1×1");
+  eq(red.rgba[0], 150, "moyenne entière (0 + 200 + 200 + 200) / 4 = 150");
+  eq(red.rgba[3], 255, "alpha moyen conservé");
+  eq(AppGallery.editorDownscaleRgba(small, 2, 2, 8), null, "source plus petite que le côté : rien à réduire");
+  eq(AppGallery.editorDownscaleRgba(null, 2, 2, 1), null, "entrée invalide → null");
+
+  // ── P4 : repli quand AUCUN Worker n'est disponible ───────────────────────
+  resetEditorForWorker();
+  state.editorWorkerFactory = null;             // jsdom n'a pas de window.Worker
+  state.editor.worker = null;
+  state.editor.workerBroken = false;
+  state.editor.draft = AppGallery.editorEmptyDraft();
+  syncRenders = 0;
+  const rendersBeforeFallback = state.editor.liveRenders;
+  for (const v of [110, 140]) {
+    slider.value = String(v);
+    slider.dispatchEvent(new window.Event("input", { bubbles: true }));
+  }
+  await sleep(60);
+  eq(AppGallery.editorWorkerUsable(), false, "P4 : aucun Worker disponible → repli synchrone");
+  eq(syncRenders, 1, "P4 : le repli rend UNE fois sur le fil principal (débouncé)");
+  eq(state.editor.liveRenders - rendersBeforeFallback, 1, "P4 : un seul rendu pour la rafale");
+  eq(state.editor.live.status, "ready", "P4 : l'aperçu est PRODUIT sans Worker");
+  eq(state.editor.live.final, true, "P4 : le repli produit la résolution d'aperçu complète");
+  eq(state.editor.live.w, SRC_W, "P4 : dimensions de la source d'aperçu");
+  ok(!!state.editor.liveRgba, "P4 : les pixels de l'aperçu sont là");
+  const expectedFallback = realEditor.render(srcRgba, SRC_W, SRC_H, AppGallery.editorLiveDoc(), { masks: {} });
+  eq(Array.from(state.editor.liveRgba).join(","), Array.from(expectedFallback.rgba).join(","),
+    "P4 : le repli rend le même résultat que la brique (0 LSB)");
+
+  // ── Worker en ÉCHEC → repli immédiat, aucun aperçu perdu ─────────────────
+  resetEditorForWorker();
+  const dying = makeFakeWorker();
+  state.editorWorkerFactory = function () { return dying; };
+  state.editor.draft = AppGallery.editorEmptyDraft();
+  syncRenders = 0;
+  slider.value = "120";
+  slider.dispatchEvent(new window.Event("input", { bubbles: true }));
+  ok(dying.sent.length >= 2, "la demande est partie dans le Worker");
+  dying.onmessage({ data: { type: "error", seq: 1, gen: state.editor.liveGen, mode: "fast", message: "boom" } });
+  eq(state.editor.live.status, "error", "une erreur du Worker est affichée honnêtement");
+  ok(/boom/.test(state.editor.live.error), "le message d'erreur du Worker est remonté");
+  dying.onerror && dying.onerror(new window.Event("error"));
+  eq(state.editor.workerBroken, true, "un Worker en erreur est abandonné (workerBroken)");
+  eq(syncRenders, 1, "P4 : le repli synchrone reprend la main immédiatement");
+  eq(state.editor.live.status, "ready", "l'aperçu est rétabli après l'abandon du Worker");
+  ok(/boom/.test(state.editor.live.error) === false, "l'erreur périmée est effacée par le repli");
+  state.editorWorkerFactory = null;
+  window.HolafImageEditor = realEditor;         // retire l'espion du rendu synchrone
+  AppGallery.closeEditor();
+  await settle(6);
+  eq(state.editor.worker, null, "le Worker est libéré à la fermeture du panneau");
+}
+
+console.log("\n\u2705 test_gallery_editor (P3c + P3e) : " + n + " assertions PASSENT");
