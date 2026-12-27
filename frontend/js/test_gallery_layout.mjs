@@ -16,7 +16,14 @@
 //
 // Contrôles négatifs par mutation :
 //   M3 un `id` de filtre perdu au déplacement → § 2 / § 3 ROUGE ;
-//   M9 un padding ajouté sur #gallery-grid    → § 4 ROUGE.
+//   M9 un padding ajouté sur #gallery-grid    → § 4 ROUGE ;
+//   M16 #gallery-filters revenu à 260 px      → § 1 ROUGE ;
+//   M16bis colonne centrale NON flexible (la barre de sauts recouvrirait la
+//         grille)                            → § 1 ROUGE ;
+//   M17 pilules Récentes/Anciennes restées dans le pied d'onglet (ou
+//         supprimées)                        → § 1bis ROUGE ;
+//   M18 id ajouté (`gallery-grid-toolbar`) non déclaré dans ADDED_IDS
+//                                            → § 2 ROUGE.
 import assert from "node:assert";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -119,6 +126,9 @@ const ADDED_IDS = [
   // L4 : barre d'état + pilules de défilement.
   "gallery-statusbar", "gallery-statusbar-count", "gallery-statusbar-selection",
   "gallery-goto-newest", "gallery-goto-oldest",
+  // P4 : BARRE DE SAUTS en HAUT de la colonne centrale — les deux pilules
+  // ci-dessus y DÉMÉNAGENT depuis le pied d'onglet (ids inchangés).
+  "gallery-grid-toolbar",
   // P3 : éditeur d'image (panneau PLEINE LARGEUR en surimpression de l'onglet).
   "gallery-editor", "gallery-editor-close", "gallery-editor-title",
   "gallery-editor-filename", "gallery-editor-state",
@@ -143,6 +153,11 @@ const ADDED_IDS = [
   "gallery-minipaint-filename", "gallery-minipaint-state",
   "gallery-minipaint-banner", "gallery-minipaint-spinner",
   "gallery-minipaint-frame",
+  // P1 : VUE « AFFICHAGE GRAND » (zoom) — conteneur FOURNI à HolafLightbox dans
+  // la colonne centrale + les 4 boutons HÔTE (aucun chrome brique dans un
+  // conteneur fourni). L'image/la vidéo/l'audio restent créés par le rendu.
+  "gallery-zoom-view", "gallery-zoom-close", "gallery-zoom-favorite",
+  "gallery-zoom-download", "gallery-zoom-fullscreen",
 ];
 const KEPT_IDS = BEFORE_IDS.filter((id) => RETIRED_IDS.indexOf(id) === -1);
 const EXPECTED_IDS = KEPT_IDS
@@ -150,15 +165,30 @@ const EXPECTED_IDS = KEPT_IDS
 
 /* ══ 1. Trois colonnes ════════════════════════════════════════════════════ */
 console.log("1. Trois colonnes : filtres (gauche) | grille (centre) | infos (droite)");
-ok(/<aside id="gallery-filters"[^>]*style="width:\s*2[5-7]\d px?;/.test(TAB_HTML)
-  || /<aside id="gallery-filters"[^>]*style="width:\s*260px;/.test(TAB_HTML),
-  "colonne de gauche #gallery-filters large de ~250-270 px");
+ok(/<aside id="gallery-filters"[^>]*style="width:\s*240px;\s*min-width:\s*220px;/.test(TAB_HTML),
+  "colonne de gauche #gallery-filters large de 240 px (parité pack, holaf_image_viewer.css:81-90)");
+ok(!/width:\s*260px/.test(INDEX_HTML),
+  "M16 : AUCUN retour à 260 px (colonne de gauche ni ailleurs dans index.html)");
 ok(/\bid="gallery-filters"/.test(TAB_HTML) && /\bid="gallery-side"/.test(TAB_HTML),
   "colonnes gauche ET droite présentes");
 // La grille garde EXACTEMENT la classe historique (test_gallery.mjs § 5ter la
 // verrouille) : « flex-1 relative min-w-0 » → elle est FLUIDE, jamais centrée.
 ok(/<div class="flex-1 relative min-w-0">/.test(TAB_HTML),
   "colonne CENTRALE fluide (`flex-1 relative min-w-0`)");
+// M16bis : la colonne centrale est une PILE VERTICALE flexible (le wrapper
+// interne porte `flex flex-col h-full min-h-0` : la div elle-même ne peut pas,
+// sa classe est figée par deux suites). Sans cela, l'enveloppe ABSOLUE de la
+// grille recouvrirait la barre de sauts.
+{
+  const iCol = TAB_HTML.indexOf('<div class="flex-1 relative min-w-0">');
+  const iFlex = TAB_HTML.indexOf('<div class="flex flex-col h-full min-h-0">', iCol);
+  ok(iCol !== -1 && iFlex > iCol,
+    "M16bis : colonne centrale = pile VERTICALE flexible (`flex flex-col h-full min-h-0`)");
+  const iTool0 = TAB_HTML.indexOf('id="gallery-grid-toolbar"');
+  const iEnv = TAB_HTML.indexOf('<div class="absolute inset-0 p-3">', iCol);
+  ok(iFlex < iTool0 && iTool0 < iEnv,
+    "M16bis : la barre de sauts vit DANS la colonne flexible, AVANT l'enveloppe absolue de la grille");
+}
 ok(/id="gallery-side"[^>]*class="shrink-0[^"]*"/.test(TAB_HTML),
   "colonne de droite à largeur garantie (`shrink-0`)");
 ok(/id="gallery-side"[^>]*style="width:\s*300px;/.test(TAB_HTML),
@@ -174,6 +204,52 @@ ok(/id="gallery-side"[^>]*style="width:\s*300px;/.test(TAB_HTML),
 // Barre d'état en BAS de l'onglet (après les colonnes).
 ok(TAB_HTML.indexOf('id="gallery-statusbar"') > TAB_HTML.indexOf('id="gallery-side"'),
   "barre d'état en pied d'onglet (après les colonnes)");
+
+/* ══ 1bis. Barre « Récentes / Anciennes » EN HAUT de la colonne centrale ══ */
+console.log("1bis. Pilules de défilement : #gallery-grid-toolbar en haut de la colonne centrale");
+{
+  const iTool = TAB_HTML.indexOf('id="gallery-grid-toolbar"');
+  const iGrid = TAB_HTML.indexOf('id="gallery-grid"');
+  const iSide = TAB_HTML.indexOf('id="gallery-side"');
+  const iStatus = TAB_HTML.indexOf('id="gallery-statusbar"');
+  const iFilters = TAB_HTML.indexOf('id="gallery-filters"');
+  ok(iTool !== -1, "M17 : #gallery-grid-toolbar présent dans l'onglet Galerie");
+  ok(iTool < iGrid, "la barre de sauts est AVANT #gallery-grid");
+  ok(iTool > iFilters && iTool < iSide,
+    "la barre de sauts vit dans la COLONNE CENTRALE (après les filtres, avant les infos)");
+  // Les DEUX pilules (ids inchangés) vivent dans la barre, avec leur handler.
+  const toolHtml = TAB_HTML.slice(iTool, iGrid);
+  for (const id of ["gallery-goto-newest", "gallery-goto-oldest"]) {
+    ok(toolHtml.indexOf('id="' + id + '"') !== -1,
+      "M17 : la pilule " + id + " vit DANS #gallery-grid-toolbar");
+    ok(toolHtml.indexOf("galleryScrollToEdge(") !== -1,
+      "M17 : la barre garde le handler de défilement (galleryScrollToEdge)");
+  }
+  ok(toolHtml.indexOf('galleryScrollToEdge(\'newest\')') !== -1
+    && toolHtml.indexOf('galleryScrollToEdge(\'oldest\')') !== -1,
+    "M17 : les deux sauts sont câblés (newest / oldest)");
+  // ... et elles ne sont PLUS dans le pied d'onglet.
+  const footHtml = TAB_HTML.slice(iStatus, TAB_HTML.indexOf("</footer>", iStatus));
+  ok(footHtml.indexOf("gallery-goto-newest") === -1
+    && footHtml.indexOf("gallery-goto-oldest") === -1,
+    "M17 : les pilules ne sont PLUS dans #gallery-statusbar");
+  ok(footHtml.indexOf('id="gallery-statusbar-count"') !== -1
+    && footHtml.indexOf('id="gallery-statusbar-selection"') !== -1,
+    "le pied d'onglet garde « Affichage de X sur Y » + « Sélectionnés : n »");
+  // CSS : la barre est une rangée flex qui ne peut PAS être écrasée par la grille.
+  {
+    const css = APP_CSS.replace(/\/\*[\s\S]*?\*\//g, "");
+    const tool = (css.match(/#gallery-grid-toolbar\s*\{([^{}]*)\}/) || [])[1] || "";
+    ok(tool.length > 0, "règle CSS #gallery-grid-toolbar trouvée");
+    ok(/\bdisplay\s*:\s*flex\s*;/.test(tool), "la barre aligne ses pilules en rangée (flex)");
+    ok(/\bflex-shrink\s*:\s*0\s*;/.test(tool),
+      "M16bis : la barre ne peut pas être écrasée (flex-shrink:0)");
+    ok(/\bborder-bottom\s*:/.test(tool),
+      "bordure BASSE sur la barre (elle sépare la barre de la grille)");
+    ok(!/\bposition\s*:\s*absolute\b/.test(tool),
+      "[négatif] la barre est dans le FLUX (jamais un calque au-dessus de la grille)");
+  }
+}
 
 /* ══ 2. L'ENSEMBLE des ids est IDENTIQUE (le test qui protège du silence) ══ */
 console.log("2. Ids de l'onglet : ensemble attendu, aucun doublon");
@@ -247,6 +323,64 @@ console.log("4. #gallery-grid sans padding, resize délégué à la brique");
     "aucun listener de resize écrit par l'hôte (ResizeObserver de la brique)");
   ok(APP_GALLERY.indexOf('addEventListener("resize"') === -1,
     "aucun listener de resize écrit par l'hôte (guillemets doubles)");
+}
+
+/* ══ 4bis. Vue « AFFICHAGE GRAND » (P1) : calque ABSOLU de la colonne centrale ══ */
+console.log("4bis. Vue zoom : conteneur de la colonne centrale, absolu, jamais fixe");
+{
+  const iGrid = TAB_HTML.indexOf('id="gallery-grid"');
+  const iZoom = TAB_HTML.indexOf('id="gallery-zoom-view"');
+  const iSide = TAB_HTML.indexOf('id="gallery-side"');
+  ok(iZoom !== -1, "#gallery-zoom-view présent dans l'onglet");
+  ok(iGrid < iZoom, "la vue zoom vient APRÈS #gallery-grid (calque au-dessus)");
+  ok(iZoom < iSide, "la vue zoom vit DANS la colonne centrale (avant #gallery-side)");
+  // Les 4 boutons hôte (le conteneur est FOURNI → pas de chrome brique).
+  for (const id of ["gallery-zoom-close", "gallery-zoom-favorite",
+    "gallery-zoom-download", "gallery-zoom-fullscreen"]) {
+    ok(TAB_HTML.indexOf('id="' + id + '"') !== -1, "bouton hôte de la vue zoom : " + id);
+  }
+  const zoomTag = (TAB_HTML.match(/<div[^>]*id="gallery-zoom-view"[^>]*>/) || [""])[0];
+  ok(/class="[^"]*\bgallery-zoom-view\b/.test(zoomTag), "la vue zoom porte la classe .gallery-zoom-view");
+  ok(/style="[^"]*display\s*:\s*none/.test(zoomTag), "la vue zoom est cachée au chargement");
+  ok(/id="gallery-zoom-favorite"[\s\S]{0,200}?gallery-lightbox-favorite/.test(TAB_HTML)
+    || /gallery-lightbox-favorite[\s\S]{0,200}?id="gallery-zoom-favorite"/.test(TAB_HTML),
+    "l'étoile de la vue zoom porte .gallery-lightbox-favorite (pilotée par galleryUpdateLightboxFavorite)");
+  ok(/id="gallery-zoom-fullscreen"[^>]*title="[^"]*Ctrl\+Entrée/.test(TAB_HTML)
+    || /title="[^"]*Ctrl\+Entrée[^"]*"[\s\S]{0,200}?id="gallery-zoom-fullscreen"/.test(TAB_HTML),
+    "le bouton ⛶ annonce son raccourci (Ctrl+Entrée)");
+
+  const css = APP_CSS.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rule = (css.match(/\.gallery-zoom-view\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(rule.length > 0, "règle CSS .gallery-zoom-view trouvée");
+  ok(/\bposition\s*:\s*absolute\s*;/.test(rule),
+    "M4 : la vue zoom est ABSOLUE (calque de la colonne centrale)");
+  ok(!/\bposition\s*:\s*fixed\b/.test(rule),
+    "M4 : JAMAIS position:fixed (ce serait un overlay modal, plus la colonne centrale)");
+  ok(/\binset\s*:\s*0\s*;/.test(rule), "la vue zoom couvre toute la colonne (inset:0)");
+  ok(/\bbackground-color\s*:\s*var\(--bg-body\)/.test(rule),
+    "la vue zoom est OPAQUE (calque au-dessus de la grille)");
+  ok(/display\s*:\s*flex/.test(rule), "la vue zoom centre son média (flex)");
+  // Le média remplit la vue (mêmes règles que la vue zoom du pack).
+  ok(/\.gallery-zoom-view\s*>\s*\.gallery-lightbox-img/.test(css)
+    && /\.gallery-zoom-view\s*>\s*\.gallery-lightbox-video/.test(css),
+    "img/vidéo de la vue zoom : width/height 100% + object-fit:contain");
+  // Boutons hôte positionnés en absolu (✕ haut-droite, ⛶ bas-droite).
+  const btnCls = (css.match(/\.gallery-zoom-btn\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(/\bposition\s*:\s*absolute\s*;/.test(btnCls), "boutons de la vue zoom en position absolue");
+  ok(/\.gallery-zoom-btn--close\s*\{[^{}]*top\s*:\s*15px[^{}]*right\s*:\s*15px/.test(css),
+    "✕ en haut à droite");
+  ok(/\.gallery-zoom-btn--fullscreen\s*\{[^{}]*bottom\s*:\s*15px[^{}]*right\s*:\s*15px/.test(css),
+    "⛶ en bas à droite");
+  ok(/\.gallery-zoom-btn--download\s*\{[^{}]*top\s*:\s*15px[^{}]*right\s*:\s*87px/.test(css)
+    && /\.gallery-zoom-btn--favorite\s*\{[^{}]*top\s*:\s*15px[^{}]*right\s*:\s*51px/.test(css),
+    "⤓ et ★ à gauche de ✕ (pas de chevauchement)");
+  // Calques hors flux du rendu édité : centrés dans la vue zoom.
+  ok(/\.gallery-zoom-view\s+\.gallery-lightbox-status\s*\{[^{}]*top\s*:\s*50%/.test(css),
+    "message d'état du rendu édité centré dans la vue zoom (hors flux)");
+  // La grille n'est JAMAIS masquée par la vue zoom : aucun display:none posé
+  // sur #gallery-grid par le JS de l'hôte.
+  ok(!/gallery-grid[^\n]*\.style\.display\s*=\s*['"]none/.test(APP_GALLERY),
+    "M5 : l'hôte ne masque jamais #gallery-grid");
 }
 
 /* ══ 5. Rail de l'éditeur : 300 px + accordéon (P-UI2) ═════════════════════ */

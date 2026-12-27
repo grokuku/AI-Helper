@@ -612,6 +612,24 @@ function galleryIsInputFocused(e) {
   return false;
 }
 
+/**
+ * Garde STRICT des touches DESTRUCTIVES (Suppr, Maj+Suppr) et d'ACTIVATION
+ * (Entrée, Ctrl/⌘+Entrée) : TOUT champ — y compris une CASE À COCHER ou un
+ * RADIO, que le navigateur active nativement — les consomme. Sans ce garde,
+ * « Suppr » depuis une case cochée focalisée mettrait un média à la corbeille
+ * (la grille garde le focus clavier après un clic sur la case).
+ * Les FLÈCHES, elles, gardent le garde historique `galleryIsInputFocused` : la
+ * navigation clavier dans la grille doit continuer à fonctionner quand une case
+ * à cocher a le focus (cf. galleryBindKeyHandler).
+ */
+function galleryIsFieldFocused(e) {
+  var t = e && e.target;
+  if (!t || !t.tagName) return false;
+  if (t.isContentEditable === true) return true;
+  var tag = t.tagName.toLowerCase();
+  return tag === 'input' || tag === 'textarea' || tag === 'select';
+}
+
 /* ── État de l'onglet ────────────────────────────────────────────────────── */
 
 var galleryState = {
@@ -1251,7 +1269,14 @@ function galleryInit() {
   galleryState.grid.setSource(galleryState.collection);
 
   // 5) Visionneuse (zoom/pan via HolafViewport injecté).
-  galleryState.lightbox = window.HolafLightbox.create({
+  //    DEUX vues : « zoom » (affichage grand) dans la COLONNE CENTRALE —
+  //    conteneur FOURNI (#gallery-zoom-view) → la brique n'y construit aucun
+  //    chrome, l'hôte pose ses boutons ; « fullscreen » = l'OVERLAY par défaut
+  //    de la brique (aucun conteneur fourni). Si #gallery-zoom-view est absent
+  //    du DOM (fixtures jsdom minimalistes), on ne passe AUCUNE vue : la brique
+  //    reconstruit son overlay comme auparavant (câblage NULL-SAFE).
+  var zoomContainerEl = galleryZoomViewEl();
+  var lightboxOpts = {
     host: document.body,
     getId: function (m) { return m.id; },
     // URL de l'image ZOOMÉE : l'aperçu ÉDITÉ quand le média porte une édition,
@@ -1260,7 +1285,21 @@ function galleryInit() {
     urlFor: function (m) { return galleryImageUrl(m); },
     renderMedia: galleryRenderMedia,
     viewport: window.HolafViewport,
-    viewportOptions: { maxZoom: 12, doubleClickZoom: true, wheel: true, drag: true },
+    // viewportOptions est une FONCTION (mode, container, element) — parité avec
+    // la galerie du pack : le double-clic ZOOME dans le plein écran (la brique
+    // HolafViewport le consomme) mais ouvrirait le plein écran depuis la vue
+    // zoom, où l'image porte elle-même son `ondblclick` → on le DÉSACTIVE là.
+    viewportOptions: function (mode, container, element) {
+      return {
+        maxZoom: 30,
+        minZoom: 'fit',
+        zoomFactor: 1.1,
+        panClamp: true,
+        wheel: true,
+        drag: true,
+        doubleClickZoom: mode !== 'zoom',
+      };
+    },
     preload: GALLERY_PREFETCH,
     modes: ['zoom', 'fullscreen'],
     getColumnCount: function () { return galleryState.grid ? galleryState.grid.getColumnCount() : 1; },
@@ -1269,7 +1308,11 @@ function galleryInit() {
     shouldPreload: function (m) { return m && m.kind === 'image'; },
     labels: { prev: '‹', next: '›', close: '✕', region: 'Visionneuse média' },
     onNavigate: function (dir, item, index) { galleryState.lightboxIndex = index; },
-  });
+  };
+  if (zoomContainerEl) {
+    lightboxOpts.views = { zoom: { container: zoomContainerEl, display: 'flex' } };
+  }
+  galleryState.lightbox = window.HolafLightbox.create(lightboxOpts);
   galleryState.lightbox.setSource({
     total: function () { return galleryState.collection ? galleryState.collection.total : 0; },
     getAt: galleryEnsureItem,
@@ -1374,6 +1417,9 @@ function galleryInit() {
   galleryBindCollectionEvents();
   galleryBindKeyHandler();
   galleryBindLightboxEvents();
+  // Boutons HÔTE de la vue « affichage grand » (✕ ⤓ ★ ⛶) : liés UNE fois, si
+  // le conteneur #gallery-zoom-view existe (idempotent, null-safe).
+  galleryZoomBindControls();
   galleryBindFilterControls();
   // EXPORT : sélecteur de format + qualité (préférences locales, aucun réseau).
   galleryBindExportControls();
@@ -1739,11 +1785,43 @@ function galleryCellRenderer() {
       trash.className = 'gallery-cell-trash is-hidden';
       trash.textContent = '🗑';
       el.appendChild(trash);
-      // ÉTOILE de FAVORI (« à exposer ») : bouton marqué `data-holaf-action` →
-      // la brique émet onAction() SANS changer la sélection ni ouvrir la
-      // visionneuse. Toujours visible quand le média est favori, sinon au
-      // survol (comme la case à cocher) ; posée en bas-droite (créneau libre,
-      // pas de chevauchement avec case/badge/actions).
+      // PILE DE BADGES (phase 3 de l'alignement sur la galerie du pack) :
+      // créneau BAS-DROITE, en colonne. Trois boutons marqués
+      // `data-holaf-action` → la brique émet onAction() SANS changer la
+      // sélection ni ouvrir la visionneuse d'elle-même.
+      //   1. 🔍 afficher en grand (parité pack : « miniatures > grand > plein
+      //      écran ») ;
+      //   2. ⛶ plein écran (badge équivalent de celui du pack) ;
+      //   3. ⭐ favori — spécificité WEB conservée, posée EN DERNIER pour
+      //      rester dans le coin bas-droite où elle vit historiquement.
+      // La barre d'actions au survol (⤓ 🗑 ♻ ✖) garde le coin haut-droite et
+      // le badge de TYPE reste en bas-gauche : aucun chevauchement.
+      // DÉCISION : ✎ (miniPaint) n'est PAS un badge de tuile — l'outil ouvre
+      // une nouvelle fenêtre et sa disponibilité dépend du serveur (un badge
+      // désactivé-expliqué sur une tuile serait illisible) ; l'action vit dans
+      // le panneau d'infos.
+      var badges = document.createElement('div');
+      badges.className = 'gallery-cell-badges';
+      // 🔍 « Afficher en grand » (même chemin que le double-clic / Entrée).
+      var open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'gallery-cell-open';
+      open.dataset.holafAction = 'zoom';
+      open.textContent = '🔍';
+      open.title = 'Afficher en grand (Entrée)';
+      open.setAttribute('aria-label', 'Afficher en grand');
+      badges.appendChild(open);
+      // ⛶ « Plein écran » (overlay de la brique, comme le badge du pack).
+      var fullscreen = document.createElement('button');
+      fullscreen.type = 'button';
+      fullscreen.className = 'gallery-cell-fullscreen';
+      fullscreen.dataset.holafAction = 'fullscreen';
+      fullscreen.textContent = '⛶';
+      fullscreen.title = 'Plein écran';
+      fullscreen.setAttribute('aria-label', 'Plein écran');
+      badges.appendChild(fullscreen);
+      // ÉTOILE de FAVORI (« à exposer ») : toujours visible quand le média est
+      // favori, sinon discrète (comme la case à cocher).
       var fav = document.createElement('button');
       fav.type = 'button';
       fav.className = 'gallery-cell-fav';
@@ -1751,7 +1829,8 @@ function galleryCellRenderer() {
       fav.textContent = '☆';
       fav.title = 'Marquer comme favori';
       fav.setAttribute('aria-label', 'Marquer comme favori');
-      el.appendChild(fav);
+      badges.appendChild(fav);
+      el.appendChild(badges);
       var actions = document.createElement('div');
       actions.className = 'gallery-cell-actions';
       // Titre HONNÊTE : le fichier livré respecte le format d'export choisi
@@ -1766,6 +1845,9 @@ function galleryCellRenderer() {
       el._gBadge = badge;
       el._gCheck = check;
       el._gTrash = trash;
+      el._gBadges = badges;
+      el._gOpen = open;
+      el._gFullscreen = fullscreen;
       el._gFav = fav;
       el._gActions = actions;
       el._gToken = 0;
@@ -2270,7 +2352,13 @@ function galleryOnSelectionChange(ids, items) {
 }
 
 function galleryOnActivate(item, index, kind) {
-  if (kind !== 'dblclick' || !item) return;
+  // Deux chemins mènent à l'« affichage grand » : le DOUBLE-CLIC sur une tuile
+  // (`dblclick`) et la touche ENTRÉE sur la tuile courante (`activate`, émis par
+  // la brique HolafGrid). La touche Entrée est AUSSI interceptée par l'hôte
+  // avant délégation (défense en profondeur), mais le contrat de la brique est
+  // honoré ici : sans cela l'activation clavier resterait muette.
+  if (!item) return;
+  if (kind !== 'dblclick' && kind !== 'activate') return;
   galleryState.lightboxIndex = index;
   // Garantit la présence de l'item (et de ses voisins) avant d'ouvrir.
   galleryEnsureItem(index).then(function () {
@@ -2295,6 +2383,34 @@ function galleryOnAction(actionId, item, index) {
     else galleryPurgeItem(item);
   }
   else if (actionId === 'favorite') galleryToggleFavorite(item);
+  // 🔍 « Afficher en grand » : EXACTEMENT le chemin du double-clic sur la
+  // tuile (`galleryOnActivate`) → vue zoom de la colonne centrale, jamais un
+  // overlay modal. La sélection n'est pas touchée (la brique traite
+  // `data-holaf-action` comme une ACTION, pas comme un clic de cellule).
+  else if (actionId === 'zoom') galleryOnActivate(item, index, 'dblclick');
+  // ⛶ « Plein écran » : overlay par défaut de la brique HolafLightbox, ouvert
+  // directement depuis la tuile (parité avec le badge du pack).
+  else if (actionId === 'fullscreen') galleryActivateFullscreen(item, index);
+  // Tout autre actionId (inconnu) est ignoré EN SILENCE : un badge retiré ou
+  // renommé ne doit ni lever d'exception ni perturber la sélection.
+}
+
+/**
+ * Ouvre le PLEIN ÉCRAN depuis une TUILE (badge ⛶). L'item et ses voisins sont
+ * garantis chargés avant l'ouverture, comme pour la vue zoom.
+ * @param {object} item
+ * @param {number} index
+ */
+function galleryActivateFullscreen(item, index) {
+  if (!item) return;
+  var idx = (typeof index === 'number' && index >= 0) ? index : galleryState.lightboxIndex;
+  if (typeof idx === 'number' && idx >= 0) galleryState.lightboxIndex = idx;
+  galleryEnsureItem(idx).then(function () {
+    if (galleryState.collection && typeof idx === 'number' && idx >= 0) {
+      galleryState.collection.ensureRange(Math.max(0, idx - 1), idx + GALLERY_PREFETCH);
+    }
+    galleryLightboxOpenFullscreen(item);
+  });
 }
 
 /* ── Visionneuse : renderer média (img/vidéo/audio, PAS d'éditeur) ───────── */
@@ -2358,6 +2474,11 @@ function galleryRenderMedia(ctx) {
   img.className = 'gallery-lightbox-img';
   img.draggable = false;
   img.alt = item.filename || '';
+  // VUE ZOOM (conteneur fourni) : le double-clic sur l'IMAGE ouvre le PLEIN
+  // ÉCRAN (la brique a désactivé son propre double-clic zoom dans cette vue,
+  // cf. viewportOptions). Dans l'overlay plein écran, la brique garde son
+  // double-clic de zoom. Jamais sur la vidéo ni l'audio.
+  galleryBindZoomImageDblclick(img, item, ctx);
   img.onload = function () { ctx.onReady({ width: img.naturalWidth, height: img.naturalHeight }); };
   img.onerror = function () { ctx.onReady({}); };
   img.src = galleryDownloadUrl(item);
@@ -2366,9 +2487,24 @@ function galleryRenderMedia(ctx) {
     el: img,
     destroy: function () {
       img.onload = null; img.onerror = null;
+      img.ondblclick = null;
       img.removeAttribute('src');
       if (img.parentNode) img.parentNode.removeChild(img);
     },
+  };
+}
+
+/**
+ * Branche le DOUBLE-CLIC de l'image → PLEIN ÉCRAN, uniquement dans la vue
+ * « affichage grand » (`ctx.mode === 'zoom'`). Ailleurs (overlay par défaut de
+ * la brique), rien n'est posé : le double-clic y reste le zoom du viewport.
+ */
+function galleryBindZoomImageDblclick(img, item, ctx) {
+  if (!img || !item || !ctx) return;
+  if (ctx.mode !== 'zoom') return;
+  img.ondblclick = function (e) {
+    if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+    return galleryLightboxOpenFullscreen(item);
   };
 }
 
@@ -2380,6 +2516,8 @@ function galleryBindLightboxEvents() {
     if (p && p.item) galleryState.lightboxItem = p.item;
     // L'étoile ★/☆ suit l'image AFFICHÉE (précédente / suivante).
     galleryUpdateLightboxFavorite();
+    // Le panneau d'infos SUIT l'image affichée (parité avec la galerie du pack).
+    galleryLightboxSyncInfoPane(p && p.item);
   });
   lb.on('open', function (p) {
     // On mémorise l'item courant (les contrôles hôte ne dépendent PAS de
@@ -2387,9 +2525,139 @@ function galleryBindLightboxEvents() {
     // autorité sur l'index).
     if (p && p.item) galleryState.lightboxItem = p.item;
     // ⤓ + ★ : injectés dans l'overlay créé par la brique (on NE modifie PAS la
-    // brique — on ajoute des boutons hôte dans son overlay).
+    // brique — on ajoute des boutons hôte dans son overlay). Sans effet dans la
+    // vue zoom (conteneur fourni) : ses boutons sont déjà dans le HTML.
     galleryInjectLightboxControls();
+    galleryUpdateLightboxFavorite();
+    galleryLightboxSyncInfoPane(p && p.item);
   });
+  lb.on('close', function () {
+    // `close` est AUSSI émis quand on referme le PLEIN ÉCRAN ouvert AU-DESSUS
+    // de la vue zoom (la vue zoom reste alors ouverte) → on ne restaure l'état
+    // de la grille que lorsque la visionneuse est réellement fermée.
+    if (lb.isOpen()) return;
+    galleryLightboxRestoreGridState();
+  });
+}
+
+/**
+ * Conteneur de la vue « affichage grand » (colonne centrale), s'il existe.
+ * NULL-SAFE : les fixtures jsdom minimalistes ne le fournissent pas → la
+ * visionneuse retombe sur l'overlay par défaut de la brique.
+ */
+function galleryZoomViewEl() {
+  try { return document.getElementById('gallery-zoom-view'); } catch (e) { return null; }
+}
+
+/**
+ * Ouvre le PLEIN ÉCRAN (overlay par défaut de la brique HolafLightbox) sur
+ * `item` (défaut : l'item affiché par la visionneuse). Appelé par le bouton
+ * ⛶ de la vue zoom, par le double-clic sur l'image zoomée et par Ctrl/⌘+Entrée
+ * dans la grille.
+ */
+function galleryLightboxOpenFullscreen(item) {
+  var lb = galleryState.lightbox;
+  if (!lb || typeof lb.openFullscreen !== 'function') return Promise.resolve(false);
+  var target = item || galleryLightboxCurrentItem();
+  if (!target) return Promise.resolve(false);
+  if (typeof lb.mode === 'function' && lb.mode() === 'fullscreen') return Promise.resolve(true);
+  return Promise.resolve(lb.openFullscreen(target));
+}
+
+/**
+ * Referme la vue courante : plein écran → vue zoom, vue zoom → grille. C'est
+ * `back()` de la brique (jamais `close()`, qui écarterait aussi la vue zoom) —
+ * Échap emprunte exactement le même chemin (lb.handleKey).
+ */
+function galleryLightboxBack() {
+  var lb = galleryState.lightbox;
+  if (!lb || typeof lb.back !== 'function') return false;
+  return lb.back();
+}
+
+/** Item AFFICHÉ par la visionneuse (mémorisé sur open/navigate, sinon brique). */
+function galleryLightboxCurrentItem() {
+  if (galleryState.lightboxItem) return galleryState.lightboxItem;
+  var lb = galleryState.lightbox;
+  if (lb && typeof lb.current === 'function') {
+    try { return lb.current(); } catch (e) { return null; }
+  }
+  return null;
+}
+
+/**
+ * Lie les 4 boutons HÔTE de la vue « affichage grand » (#gallery-zoom-close ✕,
+ * #gallery-zoom-favorite ★, #gallery-zoom-download ⤓, #gallery-zoom-fullscreen ⛶).
+ * IDEMPOTENT (un seul branchement par bouton, marqué par une classe) et
+ * NULL-SAFE (fixtures sans #gallery-zoom-view).
+ */
+function galleryZoomBindControls() {
+  var zoomEl = galleryZoomViewEl();
+  if (!zoomEl) return;
+  var closeBtn = zoomEl.querySelector('#gallery-zoom-close');
+  if (closeBtn && !closeBtn.classList.contains('is-bound')) {
+    closeBtn.classList.add('is-bound');
+    closeBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      galleryLightboxBack();
+    });
+  }
+  var favBtn = zoomEl.querySelector('#gallery-zoom-favorite');
+  if (favBtn && !favBtn.classList.contains('is-bound')) {
+    favBtn.classList.add('is-bound');
+    favBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      galleryLightboxToggleFavorite();
+    });
+  }
+  var dlBtn = zoomEl.querySelector('#gallery-zoom-download');
+  if (dlBtn && !dlBtn.classList.contains('is-bound')) {
+    dlBtn.classList.add('is-bound');
+    dlBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var cur = galleryLightboxCurrentItem();
+      if (cur) galleryDownloadItem(cur);
+    });
+  }
+  var fsBtn = zoomEl.querySelector('#gallery-zoom-fullscreen');
+  if (fsBtn && !fsBtn.classList.contains('is-bound')) {
+    fsBtn.classList.add('is-bound');
+    fsBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      galleryLightboxOpenFullscreen(galleryLightboxCurrentItem());
+    });
+  }
+}
+
+/** Le panneau d'infos SUIT l'image affichée par la visionneuse. */
+function galleryLightboxSyncInfoPane(item) {
+  var pane = galleryState.infoPane;
+  if (!pane || !item) return;
+  if (typeof pane.show !== 'function') return;
+  try { pane.show(item); } catch (e) { /* ignore */ }
+}
+
+/**
+ * Retour à la GRILLE (plus aucune vue de visionneuse ouverte) : le panneau
+ * d'infos reflète de nouveau la SÉLECTION de la grille — fiche du média quand
+ * un seul est sélectionné, état « sélectionnez un média » sinon (exactement le
+ * comportement de galleryOnSelectionChange). La grille, elle, n'a jamais été
+ * masquée (la vue zoom est un calque absolu) : rien à ré-afficher.
+ */
+function galleryLightboxRestoreGridState() {
+  var pane = galleryState.infoPane;
+  if (pane) {
+    var ids = galleryState.selectionIds || [];
+    var items = gallerySelectedItems();
+    try {
+      if (ids.length === 1 && items && items.length === 1 && typeof pane.show === 'function') {
+        pane.show(items[0]);
+      } else if (typeof pane.clear === 'function') {
+        pane.clear();
+      }
+    } catch (e) { /* ignore */ }
+  }
+  galleryUpdateLightboxFavorite();
 }
 
 /**
@@ -2521,12 +2789,19 @@ function galleryLightboxIndexOf(item) {
 }
 
 /**
- * Touche « Suppr » en plein écran : envoie l'item AFFICHÉ par la visionneuse à
- * la corbeille (suppression DOUCE, réversible → donc SANS confirmation, comme
- * la suppression unitaire de la grille), puis enchaîne sur l'image SUIVANTE.
+ * Touche « Suppr » dans la visionneuse (vue zoom OU plein écran) : envoie
+ * l'item AFFICHÉ par la visionneuse à la corbeille (suppression DOUCE,
+ * réversible) APRÈS CONFIRMATION, puis enchaîne sur l'image SUIVANTE.
  *
  * Choix documentés :
+ *   - CONFIRMATION demandée (galleryConfirm) : depuis la visionneuse, l'item
+ *     visé n'est pas la sélection de la grille — un appui accidentel ne doit
+ *     pas retirer un média en silence (parité avec la galerie du pack) ;
  *   - la cible est l'item COURANT de la visionneuse, jamais la sélection ;
+ *   - `permanent` (Maj+Suppr) = PURGE définitive de l'item affiché (même
+ *     route que l'action « Supprimer définitivement » : AppAlbums
+ *     .purgeItemWarned si présent — qui prévient « figure dans N album(s) » —
+ *     sinon galleryPurgeItem) ; elle demande elle-même sa confirmation ;
  *   - si l'item supprimé était le DERNIER, on recule sur le précédent ;
  *   - si c'était le SEUL média, la visionneuse se ferme proprement ;
  *   - en cas d'échec : toast d'erreur (par galleryDeleteItem) et AUCUNE
@@ -2535,12 +2810,18 @@ function galleryLightboxIndexOf(item) {
  *     « Suppr » et n'est PAS modifiée). L'auto-répétition est ignorée : pas de
  *     suppressions en chaîne si la touche reste enfoncée.
  */
-function galleryLightboxDeleteCurrent() {
+function galleryLightboxDeleteCurrent(permanent) {
   var lb = galleryState.lightbox;
   if (!lb || !lb.isOpen()) return Promise.resolve(false);
-  var item = galleryState.lightboxItem ||
-    ((typeof lb.current === 'function') ? lb.current() : null);
+  var item = galleryLightboxCurrentItem();
   if (!item || galleryState.busy) return Promise.resolve(false);
+  var name = item.filename || ('média #' + item.id);
+
+  // Maj+Suppr = suppression DÉFINITIVE de l'item affiché.
+  if (permanent) {
+    return galleryLightboxPurgeCurrent(item);
+  }
+
   var col = galleryState.collection;
   var totalBefore = col ? (col.total || 0) : 0;
   // Index cible APRÈS retrait : les items suivants glissent d'un cran, l'index
@@ -2551,9 +2832,36 @@ function galleryLightboxDeleteCurrent() {
   if (index < 0) target = 0;
   else if (index >= totalBefore - 1) target = index - 1;
   else target = index;
-  return galleryDeleteItem(item).then(function (ok) {
-    if (!ok) return false; // échec : toast déjà affiché, on NE navigue pas
-    galleryLightboxResyncAfterRemoval(target);
+  return new Promise(function (resolve) {
+    galleryConfirm('Mettre à la corbeille',
+      'Mettre « ' + name + ' » à la corbeille ?', function (ok) {
+        if (!ok) { resolve(false); return; }
+        resolve(galleryDeleteItem(item).then(function (done) {
+          if (!done) return false; // échec : toast déjà affiché, on NE navigue pas
+          galleryLightboxResyncAfterRemoval(target);
+          return true;
+        }));
+      });
+  });
+}
+
+/**
+ * Purge DÉFINITIVE de l'item AFFICHÉ par la visionneuse (Maj+Suppr). La
+ * confirmation (et l'avertissement « figure dans N album(s) public(s) ») sont
+ * portés par AppAlbums.purgeItemWarned / galleryPurgeItem : on ne demande pas
+ * une seconde fois. Après succès, la visionneuse se resynchronise sur ce qu'il
+ * reste (ou se ferme s'il n'y a plus rien).
+ */
+function galleryLightboxPurgeCurrent(item) {
+  if (!item) return Promise.resolve(false);
+  var albumsApi = window.AppAlbums;
+  var index = galleryLightboxIndexOf(item);
+  var pending = (albumsApi && typeof albumsApi.purgeItemWarned === 'function')
+    ? albumsApi.purgeItemWarned(item)
+    : galleryPurgeItem(item);
+  return Promise.resolve(pending).then(function (ok) {
+    if (!ok) return false;
+    galleryLightboxResyncAfterRemoval(index);
     return true;
   });
 }
@@ -5485,26 +5793,96 @@ function galleryBindKeyHandler() {
     }
     if (galleryIsInputFocused(e)) return;
     var t = e && e.target;
+    // Garde STRICT (cases à cocher et radios inclus) pour Suppr / Entrée : une
+    // case focalisée garde son clavier (le navigateur l'active lui-même).
+    if ((e.key === 'Delete' || e.key === 'Enter') && galleryIsFieldFocused(e)) return;
     // Espace sur la CASE À COCHER focalisée : le navigateur gère nativement le
     // toggle (il émet un click → la brique met la sélection à jour). Ne pas le
     // traiter ici, sinon double toggle (clavier hôte + activation native).
     if (e.key === ' ' && t && t.classList && t.classList.contains('gallery-cell-check')) return;
     var lb = galleryState.lightbox;
     if (lb && lb.isOpen()) {
-      // « Suppr » = corbeille de l'item AFFICHÉ. Touche gérée par l'hôte : la
-      // brique lightbox ne la connaît pas (on ne la modifie pas).
+      // « Suppr » = corbeille de l'item AFFICHÉ (avec confirmation) ;
+      // « Maj+Suppr » = purge définitive du même item. Touches gérées par
+      // l'hôte : la brique lightbox ne les connaît pas (on ne la modifie pas).
       if (e.key === 'Delete' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        if (!e.repeat) galleryLightboxDeleteCurrent();
+        if (!e.repeat) galleryLightboxDeleteCurrent(!!e.shiftKey);
         return;
       }
+      // Entrée = vue zoom, Ctrl/⌘+Entrée = plein écran, Échap = back(),
+      // flèches = navigation, +/−/0 = zoom : tout est déjà dans la brique.
       if (lb.handleKey(e)) e.preventDefault();
       return;
     }
     var grid = galleryState.grid;
+    // GRILLE — Entrée = vue « affichage grand », Ctrl/⌘+Entrée = plein écran.
+    // Intercepté AVANT la délégation à la brique (qui consomme Entrée en
+    // `activate`) ; galleryOnActivate accepte AUSSI `activate` (défense en
+    // profondeur). Un BOUTON focalisé (case, étoile, action de tuile) n'est pas
+    // détourné : le navigateur l'active nativement.
+    if (e.key === 'Enter' && !e.altKey) {
+      var tagName = t && t.tagName ? String(t.tagName).toLowerCase() : '';
+      if (tagName === 'button' || tagName === 'a') return;
+      e.preventDefault();
+      galleryOpenFromGrid(!!(e.ctrlKey || e.metaKey));
+      return;
+    }
+    // GRILLE — Suppr = corbeille de la SÉLECTION, Maj+Suppr = purge définitive.
+    // Sans sélection : AUCUN appel (ni requête, ni confirmation). L'auto-
+    // répétition est ignorée (pas de suppressions en chaîne).
+    if (e.key === 'Delete' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      var selIds = galleryState.selectionIds || [];
+      if (!selIds.length) return;
+      e.preventDefault();
+      if (e.repeat) return;
+      if (e.shiftKey) galleryPurgeSelectionFromKeyboard();
+      else galleryBulkDelete();
+      return;
+    }
+    // Ctrl+A (tout sélectionner) reste HORS PÉRIMÈTRE : le web n'a pas de zone
+    // de texte éditable dans le panneau d'infos (prompt/workflow sont en lecture
+    // seule, copiables par bouton) → le raccourci navigateur reste natif.
     if (grid && grid.selection && grid.selection.handleKey(e)) e.preventDefault();
   };
   document.addEventListener('keydown', galleryKeyHandler);
+}
+
+/**
+ * Ouvre la visionneuse sur l'item sous le CURSEUR clavier de la grille
+ * (`grid.selection.anchor()`), ou sur le premier média s'il n'y en a pas.
+ * `fullscreen` = true → PLEIN ÉCRAN direct (Ctrl/⌘+Entrée) ; sinon vue
+ * « affichage grand » (Entrée).
+ */
+function galleryOpenFromGrid(fullscreen) {
+  var col = galleryState.collection;
+  var total = col ? (col.total || 0) : 0;
+  if (!total) return Promise.resolve(false);
+  var grid = galleryState.grid;
+  var index = -1;
+  if (grid && grid.selection && typeof grid.selection.anchor === 'function') {
+    try { index = grid.selection.anchor(); } catch (e) { index = -1; }
+  }
+  if (typeof index !== 'number' || index < 0 || index >= total) index = 0;
+  galleryState.lightboxIndex = index;
+  return galleryEnsureItem(index).then(function () {
+    var item = col.at(index);
+    if (!item) return false;
+    if (typeof col.ensureRange === 'function') {
+      col.ensureRange(Math.max(0, index - 1), index + GALLERY_PREFETCH);
+    }
+    var lb = galleryState.lightbox;
+    if (!lb) return false;
+    if (fullscreen) return galleryLightboxOpenFullscreen(item);
+    return lb.openZoom(item);
+  });
+}
+
+/** Maj+Suppr dans la GRILLE : purge DÉFINITIVE de la sélection (déjà confirmée). */
+function galleryPurgeSelectionFromKeyboard() {
+  var api = window.AppAlbums;
+  if (api && typeof api.bulkPurgeWarned === 'function') return api.bulkPurgeWarned();
+  return galleryBulkPurge();
 }
 
 /* ── États visuels ───────────────────────────────────────────────────────── */
@@ -11193,6 +11571,8 @@ function galleryLightboxRenderEdited(ctx, item) {
   img.draggable = false;
   img.alt = item.filename || '';
   img.style.display = 'none';
+  // Vue zoom : le double-clic sur l'aperçu édité ouvre aussi le plein écran.
+  galleryBindZoomImageDblclick(img, item, ctx);
   container.appendChild(img);
   container.appendChild(status);
 
@@ -11298,6 +11678,7 @@ function galleryLightboxRenderEdited(ctx, item) {
       if (timer) { clearTimeout(timer); timer = null; }
       img.onload = null;
       img.onerror = null;
+      img.ondblclick = null;
       if (urlFromBlob && img.src) galleryPreviewRevokeUrl(img.src);
       img.removeAttribute('src');
       if (img.parentNode) img.parentNode.removeChild(img);
@@ -11552,6 +11933,13 @@ window.AppGallery = {
   selectedItems: gallerySelectedItems,
   deleteItem: galleryDeleteItem,
   deleteLightboxCurrent: galleryLightboxDeleteCurrent,
+  // VUE « AFFICHAGE GRAND » (zoom) : conteneur fourni de la colonne centrale,
+  // plein écran (overlay par défaut de la brique), retour arrière, boutons hôte.
+  zoomViewEl: galleryZoomViewEl,
+  bindZoomControls: galleryZoomBindControls,
+  openFullscreen: galleryLightboxOpenFullscreen,
+  lightboxBack: galleryLightboxBack,
+  openFromGrid: galleryOpenFromGrid,
   toggleFavorite: galleryToggleFavorite,
   restoreItem: galleryRestoreItem,
   purgeItem: galleryPurgeItem,

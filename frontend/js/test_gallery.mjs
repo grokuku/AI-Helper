@@ -44,6 +44,15 @@ const dom = new JSDOM(`<!doctype html><html><body>
     <div id="gallery-loading"></div>
     <div id="gallery-empty" class="hidden"></div>
     <div id="gallery-error" class="hidden"></div>
+    <!-- VUE « AFFICHAGE GRAND » : conteneur FOURNI à la brique (calque absolu
+         au-dessus de la grille). Sans lui, la visionneuse retombe sur l'overlay
+         par défaut de la brique. -->
+    <div id="gallery-zoom-view" style="display: none">
+      <button type="button" id="gallery-zoom-close">✕</button>
+      <button type="button" id="gallery-zoom-favorite" class="gallery-lightbox-favorite">☆</button>
+      <button type="button" id="gallery-zoom-download">⤓</button>
+      <button type="button" id="gallery-zoom-fullscreen">⛶</button>
+    </div>
     <aside id="gallery-info"></aside>
   </div>
 </body></html>`, { pretendToBeVisual: true, url: "http://localhost/" });
@@ -624,8 +633,11 @@ dbl(cellEl(1));
 await settle(12);
 ok(AppGallery.state.lightbox.isOpen(), "visionneuse ouverte au double-clic");
 eq(AppGallery.state.lightbox.current().id, 2, "média courant = 2");
-const overlay = window.document.querySelector(".holaf-lightbox-overlay");
-ok(!!overlay && overlay.style.display !== "none", "overlay plein écran visible");
+// La vue « affichage grand » est le conteneur FOURNI de la colonne centrale
+// (#gallery-zoom-view) — PAS l'overlay modal par défaut de la brique.
+const overlay = window.document.getElementById("gallery-zoom-view");
+ok(!!overlay && overlay.style.display !== "none", "vue zoom (affichage grand) visible");
+ok(!window.document.querySelector(".holaf-lightbox-overlay"), "aucun overlay modal pour la vue zoom");
 const bigImg = overlay.querySelector("img.gallery-lightbox-img");
 ok(!!bigImg, "média <img> rendu par renderMedia");
 eq(bigImg.getAttribute("src"), "/api/media/2/download", "URL download dans la visionneuse");

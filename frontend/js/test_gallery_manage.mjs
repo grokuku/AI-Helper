@@ -1004,11 +1004,35 @@ const pressDelete = async () => { keyDown(window.document.body, "Delete"); await
 {
   await AppGallery.reload();
   await settle();
-  // (a) Visionneuse FERMÉE → aucun appel.
+  // (a) GRILLE hors visionneuse, SANS sélection → aucun appel (ni requête, ni
+  //     confirmation) : la touche Suppr ne fait rien plutôt que d'agir à vide.
+  //     `window.confirm` est ESPIONNÉ (jsdom refuse par défaut, et le nouveau
+  //     parcours confirme aussi la suppression depuis la visionneuse).
+  let confirmAsked = 0;
+  const savedConfirm = window.confirm;
+  window.confirm = () => { confirmAsked += 1; return true; };
+  state.grid.selection.clear();
+  await settle();
   const before = calls.length;
   keyDown(window.document.body, "Delete");
   await settle(10);
-  eq(calls.length, before, "[négatif] Suppr hors visionneuse → AUCUN appel réseau");
+  eq(calls.length, before, "[négatif] Suppr en grille SANS sélection → AUCUN appel réseau");
+  eq(confirmAsked, 0, "[négatif] Suppr en grille SANS sélection → aucune confirmation demandée");
+  // (b) GRILLE AVEC sélection → mise à la corbeille de la SÉLECTION, APRÈS
+  //     confirmation (POST /api/media/delete { ids }).
+  state.grid.selection.set([state.collection.at(1).id]);
+  await settle();
+  const beforeB = calls.length;
+  keyDown(window.document.body, "Delete");
+  await settle(20);
+  eq(confirmAsked, 1, "Suppr en grille AVEC sélection → confirmation demandée");
+  const delB = calls.slice(beforeB).filter((c) => c.method === "POST" && /\/api\/media\/delete$/.test(c.url));
+  eq(delB.length, 1, "Suppr en grille AVEC sélection → UNE requête de mise à la corbeille");
+  ok(delB[0] && Array.isArray(delB[0].body.ids) && delB[0].body.ids.length === 1,
+    "le payload porte les ids de la SÉLECTION");
+  window.confirm = savedConfirm;
+  state.grid.selection.clear();
+  await settle();
   // (b) Focus dans un CHAMP DE SAISIE → ignoré.
   state.lightboxIndex = -1;
   await state.lightbox.openZoom(state.collection.at(0));

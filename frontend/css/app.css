@@ -673,6 +673,65 @@
     .gallery-lightbox-video { max-width: 100%; max-height: 100%; }
     .gallery-lightbox-audio { min-width: 320px; }
 
+    /* ===== Galerie : VUE « AFFICHAGE GRAND » (zoom) ======================
+       Calque ABSOLU au-dessus de la grille (colonne centrale) : jamais
+       `position: fixed` (la vue zoom laisse visibles les colonnes filtres et
+       infos) et jamais un masque de la grille — `#gallery-grid` garde son
+       défilement et son pool de cellules.
+       Conteneur FOURNI à HolafLightbox → aucun chrome de la brique : les
+       boutons sont ceux de l'hôte (voir index.html). */
+    .gallery-zoom-view {
+      position: absolute;
+      inset: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      background-color: var(--bg-body);
+    }
+    /* Le média remplit la vue (HolafViewport, mode contenu) : mêmes règles que
+       la vue zoom du pack ComfyUI. */
+    .gallery-zoom-view > .gallery-lightbox-img,
+    .gallery-zoom-view > .gallery-lightbox-video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+    /* Boutons HÔTE de la vue zoom (pas de chrome brique dans un conteneur
+       fourni) : ✕ haut-droite, ⤓ et ★ à sa gauche, ⛶ bas-droite. */
+    .gallery-zoom-btn {
+      position: absolute;
+      z-index: 12;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 32px;
+      height: 32px;
+      padding: 0;
+      border: 1px solid rgba(255, 255, 255, 0.45);
+      border-radius: 50%;
+      background: rgba(0, 0, 0, 0.55);
+      color: #fff;
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+      transition: background-color 0.15s;
+    }
+    .gallery-zoom-btn:hover { background: rgba(60, 60, 60, 0.9); }
+    .gallery-zoom-btn--close { top: 15px; right: 15px; }
+    .gallery-zoom-btn--download { top: 15px; right: 87px; }
+    .gallery-zoom-btn--favorite { top: 15px; right: 51px; }
+    .gallery-zoom-btn--fullscreen { bottom: 15px; right: 15px; border-radius: 4px; }
+    .gallery-zoom-btn.is-fav { color: #fbbf24; }
+    /* Calques HORS FLUX du rendu édité : dans la vue zoom ils sont CENTRÉS
+       (pas de spinner de brique sous le message, contrairement à l'overlay
+       par défaut) et restent `position: absolute` — l'ancêtre positionné est
+       #gallery-zoom-view, aucune boîte indéterminée dans le flux flex. */
+    .gallery-zoom-view .gallery-lightbox-status {
+      top: 50%;
+    }
+
     /* ===== Galerie : GESTION (filtres, vue, actions, corbeille) ===== */
     .gallery-view-toggle {
       display: inline-flex;
@@ -886,9 +945,31 @@
       padding: 6px;
     }
 
+    /* ===== Galerie : BARRE DE SAUTS (HAUT de la colonne centrale) =====
+       Les deux pilules « ↑ Récentes » / « ↓ Anciennes » vivaient dans la barre
+       d'état en pied d'onglet (L4) ; elles passent EN HAUT de la colonne
+       centrale (parité avec la barre d'outils du pack : `#holaf-viewer-toolbar`,
+       holaf_image_viewer.css:323-330, et image_viewer_ui.js:366-369). Ce sont
+       des SAUTS de défilement, JAMAIS des filtres : `#gallery-goto-newest` /
+       `#gallery-goto-oldest` gardent leurs ids, leurs classes et leur handler
+       (`galleryScrollToEdge`). `flex-shrink: 0` : la barre ne peut pas être
+       écrasée par la grille ; elle est HORS de l'enveloppe paddée de la grille
+       → `clientWidth` de la brique et colonnes inchangés. */
+    #gallery-grid-toolbar {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-body);
+      font-variant-numeric: tabular-nums;
+    }
+
     /* ===== Galerie : BARRE D'ÉTAT (bas de l'onglet) =====
-       « Affichage de X sur Y » (Y = total_all, hors filtres) + « Sélectionnés : n »
-       + deux SAUTS de défilement (Récentes / Anciennes) qui ne filtrent rien. */
+       « Affichage de X sur Y » (Y = total_all, hors filtres) + « Sélectionnés : n ».
+       Les deux SAUTS de défilement (Récentes / Anciennes) ne sont plus ici :
+       ils sont en HAUT de la colonne centrale (#gallery-grid-toolbar). */
     #gallery-statusbar {
       font-variant-numeric: tabular-nums;
     }
@@ -1719,13 +1800,28 @@
     .gallery-cell-trash.is-hidden { display: none; }
     .gallery-cell--trashed { opacity: 0.62; }
     .gallery-cell--trashed .gallery-cell-img { filter: grayscale(0.5); }
-    /* ÉTOILE de FAVORI (« à exposer ») : bouton en BAS-DROITE (créneau libre,
-       sans chevauchement avec la case haut-gauche, le badge bas-gauche ni les
-       actions haut-droite). Discrète au repos, pleine + ambre quand favori. */
-    .gallery-cell-fav {
+    /* PILE DE BADGES de la tuile (coin BAS-DROITE) : 🔍 afficher en grand, ⛶ plein
+       écran, ⭐ favori — empilés en COLONNE, dans cet ordre (le favori reste dans
+       le coin bas-droite où il vivait avant la phase 3). Les autres créneaux ne
+       bougent pas : haut-gauche = case à cocher, bas-gauche = badge de TYPE,
+       haut-droite = barre d'actions au survol (⤓ 🗑 ♻ ✖) → aucun chevauchement.
+       🔍 et ⛶ n'ont AUCUN état à refléter : ils n'apparaissent qu'au survol de la
+       tuile ou au focus clavier (parité pack). L'étoile de favori, elle, reste
+       discrètement visible au repos (spécificité web : l'état « favori » se lit
+       sans survoler). Uniquement des CLASSES : aucun id ajouté à l'onglet. */
+    .gallery-cell-badges {
       position: absolute;
       bottom: 4px;
       right: 4px;
+      z-index: 3;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+    }
+    .gallery-cell-open,
+    .gallery-cell-fullscreen,
+    .gallery-cell-fav {
       width: 24px;
       height: 24px;
       padding: 0;
@@ -1739,15 +1835,29 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      opacity: 0.55;
       transition: opacity 0.12s, transform 0.12s,
                   background-color 0.12s, color 0.12s;
     }
+    .gallery-cell-open,
+    .gallery-cell-fullscreen { opacity: 0; }
+    .gallery-cell:hover .gallery-cell-open,
+    .gallery-cell:focus-within .gallery-cell-open,
+    .gallery-cell:hover .gallery-cell-fullscreen,
+    .gallery-cell:focus-within .gallery-cell-fullscreen,
+    .gallery-cell-open:hover,
+    .gallery-cell-fullscreen:hover { opacity: 1; }
+    .gallery-cell-open:hover,
+    .gallery-cell-fullscreen:hover,
+    .gallery-cell-fav:hover { transform: scale(1.1); background: rgba(0, 0, 0, 0.82); }
+    .gallery-cell-open:focus-visible,
+    .gallery-cell-fullscreen:focus-visible,
+    .gallery-cell-fav:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    /* ÉTOILE de FAVORI (« à exposer ») : discrète au repos, pleine + ambre quand
+       le média est favori. */
+    .gallery-cell-fav { opacity: 0.55; }
     .gallery-cell:hover .gallery-cell-fav,
     .gallery-cell:focus-within .gallery-cell-fav,
     .gallery-cell-fav:hover { opacity: 1; }
-    .gallery-cell-fav:hover { transform: scale(1.1); background: rgba(0, 0, 0, 0.8); }
-    .gallery-cell-fav:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
     .gallery-cell-fav.is-fav {
       opacity: 1;
       color: #fbbf24;
