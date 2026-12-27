@@ -1,5 +1,5 @@
 /* ═══════════════════════════════════════════════════════════════════════════
- * Holaf UI — Brique HolafThumbCache · version 0.1.0
+ * Holaf UI — Brique HolafThumbCache · version 0.1.1
  * ─────────────────────────────────────────────────────────────────────────────
  * Cache + ordonnanceur de VIGNETTES, PUR (sans DOM, sans CSS, sans rendu).
  *
@@ -46,9 +46,10 @@
  *   appelle `onPending(item, retryAfterMs)` et RE-PLANIFIE un chargement après
  *   Retry-After (défaut 2 s). La promesse de `request()` reste en attente
  *   jusque-là (l'UX garde un placeholder gris au lieu d'une image cassée)
- *   puis résout au premier essai réussi. Les retries « pending » sont sans
- *   limite par défaut (`pendingMax` pour borner) : la génération serveur est
- *   bornée inline et finit toujours par produire (ou tomber en timeout).
+ *   puis résout au premier essai réussi. Les retries « pending » sont bornés
+ *   par `pendingMax` (défaut **10** depuis 0.1.1 — `Infinity` laissait une 202
+ *   sans fin occuper un slot de concurrence pour toujours) : au-delà, la
+ *   requête échoue ('error' + rejet, message « pending:max-retries »).
  *
  * TIMEOUT + RETRIES BORNÉS
  *   Chaque tentative est bornée par `timeoutMs` (défaut 30 s). Un timeout est
@@ -66,7 +67,7 @@
  * charge via <script type="module"> ou `import { HolafThumbCache }`.
  * ═════════════════════════════════════════════════════════════════════════ */
 
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 
 /** Priorité basse (prefetch hors viewport). */
 const PRIORITY_LOW = 0;
@@ -138,7 +139,7 @@ class HolafThumbCache {
      * @param {function} [options.release]         release(handle) appelé À LA PLACE de la stratégie (optionnel).
      * @param {{max:number,delayMs:number}} [options.retry] retries de timeout.
      * @param {number}   [options.timeoutMs=30000] timeout par tentative (0 = aucun).
-     * @param {number}   [options.pendingMax=Infinity] borne des retries « pending ».
+     * @param {number}   [options.pendingMax=10] borne des retries « pending ».
      * @param {function} [options.onPending]       onPending(item, retryAfterMs).
      * @param {function} [options.onError]         onError(item, error).
      * @param {function} [options.onPrioritize]    onPrioritize(ids) — cf. onVisible().
@@ -166,7 +167,10 @@ class HolafThumbCache {
         this._timeoutMs = (o.timeoutMs === 0) ? 0 : ((Number.isFinite(tmo) && tmo > 0) ? tmo : 30000);
 
         const pmax = Number(o.pendingMax);
-        this._pendingMax = (Number.isFinite(pmax) && pmax >= 0) ? Math.floor(pmax) : Infinity;
+        // Défaut FINI (0.1.1) : `Infinity` laissait une réponse 202 sans fin
+        // occuper un slot de concurrence indéfiniment. `0` reste accepté
+        // (aucun retry pending) ; `Infinity` explicite reste accepté aussi.
+        this._pendingMax = (Number.isFinite(pmax) && pmax >= 0) ? Math.floor(pmax) : 10;
 
         this._onPending = (typeof o.onPending === "function") ? o.onPending : null;
         this._onError = (typeof o.onError === "function") ? o.onError : null;
@@ -468,6 +472,11 @@ class HolafThumbCache {
                 cleanup();
                 req.controller = null;
 
+                // 0.1.1 : après CHAQUE await, on abandonne si la requête a été
+                // annulée ou finalisée entre-temps (invalidate/abort/clear) —
+                // sinon la valeur périmée se réinstallait dans le cache.
+                if (req.settled || req.externalAborted) return;
+
                 // Réponse 202 → génération serveur en cours.
                 if (isResponseLike(raw) && raw.status === 202) {
                     this._handlePending(req, this._retryAfterMs(raw));
@@ -482,9 +491,16 @@ class HolafThumbCache {
                         throw err;
                     }
                     value = await raw.blob();
+                    if (req.settled || req.externalAborted) return;
                 }
 
                 const handle = this._strategy.put(req.id, value, req.item);
+                // Re-vérifie juste avant de publier : `put` peut être lourd
+                // (createObjectURL) et un invalidate est asynchrone vis-à-vis.
+                if (req.settled || req.externalAborted) {
+                    this._releaseHandle(handle);
+                    return;
+                }
                 this._storeHandle(req.id, handle);
                 req.retryCount = 0;
                 req.pendingCount = 0;
@@ -594,6 +610,12 @@ class HolafThumbCache {
     /** Rejette et oublie une requête (retire de la file + du suivi + timer). */
     _abortReq(req, settle = true) {
         if (!req || req.settled) return false;
+        // 0.1.1 : une annulation doit RÉELLEMENT couper la requête réseau (et
+        // non pas seulement rejeter la promesse). Sans `abort()`, le `load`
+        // continuait jusqu'au timeout puis le corps async posait la valeur
+        // périmée dans le cache APRÈS un `invalidate(id)`.
+        req.externalAborted = true;
+        try { if (req.controller) req.controller.abort(); } catch (e) { /* noop */ }
         if (req.retryTimer) { clearTimeout(req.retryTimer); req.retryTimer = null; }
         req.inQueue = false;
         if (settle) this._finalize(req, this._abortError(), null);

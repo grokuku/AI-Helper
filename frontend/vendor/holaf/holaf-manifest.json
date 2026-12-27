@@ -1,12 +1,28 @@
 {
-  "collection": "0.2.0",
-  "thumbcache": "0.1.0",
+  "collection": {
+    "version": "0.2.1",
+    "sha256": "0fbe6304ebee2f4645223310b000288ba9cf1695162a0739c22e45faf11e60b7",
+    "file": "holaf-collection.js"
+  },
+  "thumbcache": {
+    "version": "0.1.1",
+    "sha256": "d6573022e5167f804929b857400a7144d53f8e84334e8fbfe8cd91c9ecbe02ad",
+    "file": "holaf-thumbcache.js"
+  },
   "virtualgrid": "0.1.0",
   "lightbox": "0.2.0",
   "infopane": "0.1.0",
   "viewport": "0.1.3",
-  "toast": "0.6.0",
-  "modal": "0.5.0",
+  "toast": {
+    "version": "0.8.1",
+    "sha256": "c5244d822e66ef27c9fa1afa1ce4e9370b0f6dc20fe2edeb00f74b1261cd5d71",
+    "file": "holaf-toast.js"
+  },
+  "modal": {
+    "version": "0.8.1",
+    "sha256": "c7e8a53a31301fe2b8dbfafd53278e0dd16f4311c7c611a16ef08feb69ced20a",
+    "file": "holaf-modal.js"
+  },
   "qrcode": "0.1.0",
   "gallery": "0.1.0",
   "imageeditor": "0.1.1"

@@ -1228,55 +1228,81 @@
                       title="Résolution demandée au serveur pour les vignettes">vignettes 256 px</span>
               </div>
             </section>
-            <!-- ACTIONS globales (export, miniatures, réinitialisation) -->
-            <section class="gallery-filter-section">
-              <span class="gallery-filter-label">Actions</span>
-              <div class="flex flex-wrap items-center gap-2">
-                <button type="button" id="gallery-action-open-export" onclick="galleryOpenExportModal()"
-                        class="gallery-action-btn" title="Choisir le format d'export (PNG / JPG / WEBP / TIFF)">⤓ Exporter…</button>
-                <button type="button" id="gallery-action-regenerate-thumbs" onclick="galleryRegenerateThumbs()"
-                        class="gallery-action-btn" title="Régénérer les vignettes de la sélection (ou de tout)">⟳ Regen miniatures</button>
-                <button type="button" onclick="galleryResetFilters()" title="Réinitialiser les filtres"
-                        class="gallery-action-btn">Réinitialiser</button>
+            <!-- ═══ ACTIONS (parité galerie ComfyUI) ═════════════════════════
+                 Bloc de la COLONNE DE GAUCHE, après les filtres : boutons
+                 PLEINE LARGEUR pour les actions principales, RANGÉES DE 2 pour
+                 les autres — modèle du pack : js/image_viewer/image_viewer_ui.js
+                 (`.holaf-viewer-actions-buttons-container`) et son style
+                 (.holaf-viewer-action-button-row, holaf_image_viewer.css:204-240).
+                 Le bloc agit sur la SÉLECTION de la grille (comme dans le pack) et
+                 reste TOUJOURS visible : sans sélection, ses boutons sont
+                 DÉSACTIVÉS ET EXPLIQUÉS (title + aria-label, posés par
+                 `galleryUpdateActionBar`) — jamais de bouton mort.
+                 UN SEUL bouton de sauvegarde : « ⤓ Exporter… » ouvre le DIALOGUE
+                 de format (Original / PNG / JPG / WEBP / TIFF ; défaut = original).
+                 Aucune action métier dans le panneau d'infos de droite. -->
+            <section id="gallery-actions" class="gallery-actions-group" aria-label="Actions sur la sélection">
+              <div class="gallery-actions-head">
+                <span class="gallery-filter-label">Actions</span>
+                <span id="gallery-actions-label" class="gallery-actions-state" role="status" aria-live="polite">Aucune sélection</span>
               </div>
+              <div class="gallery-actions-rows">
+                <div class="gallery-actions-row">
+                  <button type="button" id="gallery-action-favorite" data-gallery-action onclick="galleryBulkFavorite()"
+                          class="gallery-action-button gallery-action-button--fav" aria-pressed="false">★ Favori</button>
+                </div>
+                <div class="gallery-actions-row">
+                  <button type="button" id="gallery-action-tags" data-gallery-action onclick="galleryBulkTags()"
+                          class="gallery-action-button">🏷 Tags</button>
+                </div>
+                <div class="gallery-actions-row">
+                  <button type="button" id="gallery-action-delete" data-gallery-action onclick="galleryBulkDelete()"
+                          class="gallery-action-button gallery-action-button--danger">🗑 Supprimer</button>
+                  <button type="button" id="gallery-action-restore" data-gallery-action onclick="galleryBulkRestore()"
+                          class="gallery-action-button hidden">♻ Restaurer</button>
+                  <button type="button" id="gallery-action-purge" data-gallery-action onclick="galleryBulkPurgeWarned()"
+                          class="gallery-action-button gallery-action-button--danger hidden">✖ Purger</button>
+                </div>
+                <div class="gallery-actions-row">
+                  <button type="button" id="gallery-action-edit" data-gallery-action onclick="galleryActionEdit()"
+                          class="gallery-action-button">Éditer</button>
+                  <button type="button" id="gallery-action-reset-edits" data-gallery-action onclick="galleryActionResetEdits()"
+                          class="gallery-action-button">Réinitialiser l'édition</button>
+                </div>
+                <div class="gallery-actions-row">
+                  <button type="button" id="gallery-action-export" data-gallery-action onclick="galleryActionExport()"
+                          class="gallery-action-button">⤓ Exporter…</button>
+                  <button type="button" id="gallery-action-reset-filters" onclick="galleryResetFilters()"
+                          class="gallery-action-button">Réinitialiser</button>
+                </div>
+                <div class="gallery-actions-row">
+                  <button type="button" id="gallery-action-create-album" data-gallery-action onclick="galleryAlbumsOpenCreate()"
+                          class="gallery-action-button">🖼 Créer un album</button>
+                </div>
+                <div class="gallery-actions-row">
+                  <select id="gallery-auto-tag-preset" class="gallery-actions-select"
+                          title="Preset compatible vision à utiliser pour l'auto-tag"
+                          aria-label="Preset compatible vision"></select>
+                </div>
+                <div class="gallery-actions-row">
+                  <button type="button" id="gallery-action-auto-tag" data-gallery-action onclick="galleryBulkAutoTag()"
+                          class="gallery-action-button">🤖 Auto-tag (IA)</button>
+                </div>
+                <div class="gallery-actions-row">
+                  <button type="button" id="gallery-action-autotag-cancel" class="gallery-action-button hidden" onclick="galleryCancelAutoTag()"
+                          title="Interrompre l'auto-tag en cours">✖ Annuler l'auto-tag</button>
+                </div>
+                <div class="gallery-actions-row">
+                  <button type="button" id="gallery-action-regenerate-thumbs" onclick="galleryRegenerateThumbs()"
+                          class="gallery-action-button">⟳ Regen miniatures</button>
+                </div>
+                <div class="gallery-actions-row">
+                  <button type="button" id="gallery-action-clear-selection" data-gallery-action onclick="galleryClearSelection()"
+                          class="gallery-action-button gallery-action-button--ghost">Désélectionner</button>
+                </div>
+              </div>
+              <div id="gallery-autotag-progress" class="hidden gallery-actions-progress" role="status" aria-live="polite"></div>
             </section>
-            <!-- Barre d'ACTIONS de SÉLECTION (visible dès 1 média sélectionné) -->
-            <div id="gallery-actions" class="hidden shrink-0 px-3 py-3 flex flex-col gap-2 rounded-lg bg-indigo-50 dark:bg-indigo-900/20 border border-indigo-100 dark:border-indigo-900/40">
-              <span id="gallery-actions-label" class="text-xs font-medium text-indigo-600 dark:text-indigo-300"></span>
-              <div class="flex flex-wrap items-center gap-2">
-                <button type="button" id="gallery-action-download" data-gallery-action onclick="galleryBulkDownload()"
-                        class="gallery-action-btn" title="Télécharger les originaux sélectionnés">⤓ Télécharger</button>
-                <!-- CHOIX DU FORMAT d'export à portée de main : ouvre la même
-                     modale que l'action du panneau d'infos et que le bouton de
-                     la colonne de gauche (une seule modale, un seul état).
-                     Id DISTINCT du vocabulaire d'export, qui reste déclaré
-                     DANS le <template> et n'est jamais dupliqué. -->
-                <button type="button" id="gallery-export-open-bar" data-gallery-action onclick="galleryOpenExportModal()"
-                        class="gallery-action-btn" title="Choisir le format d'export (PNG / JPG / WEBP / TIFF)">⤓ Exporter…</button>
-                <button type="button" id="gallery-action-create-album" data-gallery-action onclick="galleryAlbumsOpenCreate()"
-                        class="gallery-action-btn hidden" title="Créer un album public à partir de la sélection">🖼 Créer un album</button>
-                <button type="button" id="gallery-action-favorite" data-gallery-action onclick="galleryBulkFavorite()"
-                        class="gallery-action-btn" title="Marquer comme favori">★ Favori</button>
-                <button type="button" id="gallery-action-tags" data-gallery-action onclick="galleryBulkTags()"
-                        class="gallery-action-btn" title="Ajouter ou retirer un tag">🏷 Tag</button>
-                <button type="button" id="gallery-action-delete" data-gallery-action onclick="galleryBulkDelete()"
-                        class="gallery-action-btn gallery-action-btn--danger" title="Mettre à la corbeille">🗑 Supprimer</button>
-                <button type="button" id="gallery-action-restore" data-gallery-action onclick="galleryBulkRestore()"
-                        class="gallery-action-btn hidden" title="Restaurer les médias">♻ Restaurer</button>
-                <button type="button" id="gallery-action-purge" data-gallery-action onclick="galleryBulkPurgeWarned()"
-                        class="gallery-action-btn gallery-action-btn--danger hidden" title="Supprimer définitivement">✖ Supprimer définitivement</button>
-                <select id="gallery-auto-tag-preset" class="gallery-action-btn"
-                        title="Preset compatible vision à utiliser pour l'auto-tag"
-                        aria-label="Preset compatible vision"></select>
-                <button type="button" id="gallery-action-auto-tag" data-gallery-action onclick="galleryBulkAutoTag()"
-                        class="gallery-action-btn" title="Taguer les images sélectionnées avec l'IA (preset compatible vision)">🤖 Auto-tag (IA)</button>
-                <button type="button" id="gallery-action-autotag-cancel" class="gallery-action-btn hidden" onclick="galleryCancelAutoTag()"
-                        title="Interrompre l'auto-tag en cours">✖ Annuler l'auto-tag</button>
-                <button type="button" onclick="galleryClearSelection()"
-                        class="text-xs text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 px-2 py-1">Désélectionner</button>
-              </div>
-              <div id="gallery-autotag-progress" class="hidden text-xs font-medium text-indigo-600 dark:text-indigo-300" role="status" aria-live="polite"></div>
-            </div>
           </aside>
           <!-- ══ Colonne CENTRALE : la GRILLE (fluide) ══════════════════════════
                `min-w-0` = elle PEUT rétrécir sous sa taille de contenu (rangée

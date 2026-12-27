@@ -560,6 +560,23 @@ function galleryInfoBlocks(data) {
       copyPlacement: 'before',
       copyDisabled: !data.workflow,
       empty: 'Aucun workflow pour ce média',
+      // SEULE action conservée dans le panneau d'informations : elle porte sur
+      // la MÉTADONNÉE (récupérer le JSON sur le poste, côté client — aucune
+      // route dédiée), pas sur le média — elle a sa place À CÔTÉ de « Copier
+      // le workflow », comme les boutons Prompt/Workflow du pack ComfyUI.
+      // Les actions MÉTIER (Éditer, Réinitialiser, Favori, Tags, Supprimer,
+      // Exporter) vivent dans le bloc « Actions » de la colonne de gauche.
+      // Désactivée (et expliquée) quand le média n'a pas de workflow : la
+      // brique pose alors `disabled`, et le titre de la section dit « Aucun
+      // workflow pour ce média » — jamais de bouton mort.
+      actions: [
+        {
+          id: 'download-workflow',
+          label: 'Exporter le workflow (.json)',
+          isEnabled: function (item) { return !!(item && item.has_workflow); },
+          onClick: function (ctx) { return galleryDownloadWorkflowJson(ctx && ctx.item); },
+        },
+      ],
     },
   ];
 }
@@ -697,8 +714,8 @@ var galleryState = {
   exportCapabilitiesPromise: null,
   exportMetadataSupported: false,
   exportModal: null,
-  // CIBLE ÉPINGLÉE de la modale ouverte par une SAUVEGARDE unitaire (bouton
-  // « Télécharger… » du panneau d'infos, ⤓ de la vue zoom, ⤓ d'une tuile) :
+  // CIBLE ÉPINGLÉE de la modale ouverte par le bloc « Actions » (⤓ Exporter…)
+  // ou par une SAUVEGARDE unitaire (⤓ de la vue zoom, ⤓ d'une tuile) :
   // un TABLEAU d'items, ou `null` = cible par défaut (sélection, sinon média
   // affiché). Remis à `null` à la fermeture de la modale.
   exportTargets: null,
@@ -817,14 +834,14 @@ var galleryState = {
     // Chemin A (URL `?image=`) déjà tenté ? (jamais deux fois)
     triedImageParam: false,
   },
-  toolHintScheduled: false,
+  // Dernière disponibilité évaluée pour l'action « Éditer » du bloc Actions.
   lastToolAvailability: null,
-  // Dernière disponibilité évaluée pour « Réinitialiser les modifications ».
+  // Dernière disponibilité évaluée pour « Réinitialiser l'édition ».
   lastResetAvailability: null,
-  // Dernière disponibilité évaluée pour « Télécharger… » (sauvegarde unitaire).
-  lastDownloadAvailability: null,
-  // Dernière disponibilité évaluée pour « Exporter… » (modale de format).
+  // Dernière disponibilité évaluée pour « ⤓ Exporter… » (dialogue de format).
   lastExportAvailability: null,
+  // Auto-tag IA en cours (verrou du bouton + du sélecteur de preset).
+  autoTagRunning: false,
   // Période de surveillance de la fenêtre d'édition (surchargeable en test).
   minipaintWatchMs: GALLERY_MINIPAINT_WATCH_MS,
   // Délai entre deux tentatives d'aperçu (surchargeable en test headless).
@@ -1336,115 +1353,13 @@ function galleryInit() {
     // « Tags » l'utilise (contenu ÉCHAPPÉ par `galleryEsc`), les autres
     // champs restent en textContent (comportement inchangé).
     html: true,
-    actions: [
-      // OUTIL EXTERNE (miniPaint) : envoie l'image vers l'éditeur vendoré
-      // (/minipaint/), dans une NOUVELLE FENÊTRE same-origin (repli : overlay
-      // plein onglet si le navigateur la bloque). Remplace l'action de
-      // l'ancien éditeur `.edt` (dormant, plus aucun point d'entrée).
-      // LIBELLÉ COURT « Éditer » (décision produit : un simple mot, comme la
-      // clé `iv.mpSend` du pack ComfyUI-AI-Helper) ; l'explication (miniPaint,
-      // nouvelle fenêtre, original jamais écrasé) vit dans le title/aria-label.
-      // JAMAIS retiré : désactivé ET EXPLIQUÉ (title + aria-label
-      // posés après rendu) quand l'outil est indisponible — média non-image,
-      // outil désactivé dans les réglages, vendor absent du serveur. ACTIF
-      // sur une image même si elle n'a jamais été éditée. L'ORIGINAL N'EST
-      // JAMAIS ÉCRASÉ : l'enregistrement attache une VERSION ÉDITÉE au MÊME
-      // média (vignette, aperçu et export la suivent).
-      // C'est l'action d'INDEX 0 : le hint la retrouve par POSITION dans le
-      // pied du panneau puis la marque par attribut (jamais par son texte).
-      {
-        id: 'minipaint',
-        label: 'Éditer',
-        isEnabled: function (item) {
-          var av = galleryToolAvailability(item);
-          galleryScheduleToolActionHint(av);
-          return av.enabled;
-        },
-        run: function (item) { return galleryOpenTool(item); },
-      },
-      // RÉINITIALISER LES MODIFICATIONS : supprime la version éditée (ou
-      // l'édition `.edt`) et fait réapparaître l'image d'origine — JAMAIS de
-      // bouton mort : désactivé ET EXPLIQUÉ quand le média ne porte aucune
-      // édition (le serveur répondrait 404 edition_absent).
-      // INDEX 1 : marqué par POSITION, comme l'action de l'outil.
-      {
-        id: 'reset-edits',
-        label: 'Réinitialiser les modifications',
-        isEnabled: function (item) {
-          var av = galleryResetAvailability(item);
-          galleryScheduleResetActionHint(av);
-          return av.enabled;
-        },
-        run: function (item) { return galleryResetEdits(item); },
-      },
-      // SAUVEGARDE (INDEX 2) : parité avec « Exporter » du pack ComfyUI — le
-      // bouton DEMANDE le format au moment d'enregistrer. IMAGE → la modale
-      // d'export s'ouvre (pré-remplie avec la préférence locale, cible = CE
-      // média) ; VIDÉO / AUDIO → téléchargement direct (aucune conversion
-      // possible). Le libellé (`Télécharger…` / `Télécharger`) et l'explication
-      // sont posés après rendu par `galleryApplyDownloadFormatLabels` (le
-      // libellé dépend du TYPE du média affiché, inconnu à la déclaration).
-      // Jamais de bouton mort : sans média, désactivé ET EXPLIQUÉ.
-      {
-        id: 'download',
-        label: 'Télécharger',
-        isEnabled: function (item) {
-          var av = galleryDownloadActionAvailability(item);
-          galleryScheduleDownloadActionHint(av);
-          return av.enabled;
-        },
-        run: function (item) { return gallerySaveItem(item); },
-      },
-      {
-        id: 'favorite',
-        label: '★ Favori',
-        isEnabled: function (item) { return !!item; },
-        run: function (item) {
-          return galleryToggleFavorite(item).then(function () {
-            // Re-rend le panneau pour refléter le champ « Favori » à jour.
-            if (galleryState.infoPane && typeof galleryState.infoPane.show === 'function') {
-              galleryState.infoPane.show(item);
-            }
-          });
-        },
-      },
-      // TÉLlÉCHARGEMENT du WORKFLOW (.json) côté CLIENT (Blob) : aucune route
-      // dédiée n'existe, et le web n'a PAS de canevas ComfyUI — on ne propose
-      // donc JAMAIS « Charger le workflow » (décision produit), seulement de
-      // récupérer le JSON. Désactivé quand le média n'en a pas (`has_workflow`
-      // est déjà exposé par la liste) : jamais de bouton mort.
-      {
-        id: 'download-workflow',
-        label: 'Exporter le workflow (.json)',
-        isEnabled: function (item) { return !!(item && item.has_workflow); },
-        run: function (item) { return galleryDownloadWorkflowJson(item); },
-      },
-      // CHOIX DU FORMAT D'EXPORT (modale) : ouvre la modale « Format du fichier »
-      // depuis le panneau d'infos — le choix de format n'est plus enterré en bas
-      // de la colonne de gauche. JAMAIS de bouton mort : désactivé ET EXPLIQUÉ
-      // quand aucun média n'est affiché (title + aria-label posés après rendu).
-      // Dernière action : INDEX 5 (les index 0 et 1 restent ceux de l'outil et
-      // de la réinitialisation).
-      //
-      // DÉCISION (deux voies assumées, libellés qui ne se contredisent pas) :
-      //   • index 2 « Télécharger… » = SAUVEGARDER le média affiché (IMAGE →
-      //     dialogue de format, cible = CE média) ;
-      //   • index 5 « Exporter… » = OUVRIR le CHOIX DU FORMAT de la CIBLE
-      //     (sélection groupée / file d'export), utile même quand plusieurs
-      //     médias sont sélectionnés. Les deux ouvrent la MÊME modale, avec la
-      //     même source de vérité (`galleryState.exportFormat`) — aucune
-      //     contradiction possible.
-      {
-        id: 'exporter',
-        label: GALLERY_EXPORT_ACTION_LABEL,
-        isEnabled: function (item) {
-          var av = galleryExportActionAvailability(item);
-          galleryScheduleExportActionHint(av);
-          return av.enabled;
-        },
-        run: function () { return galleryOpenExportModal(); },
-      },
-    ],
+    // AUCUNE action de panneau : le panneau d'informations de droite ne porte
+    // QUE de l'information (métadonnées, tags, blocs Prompt / Workflow avec
+    // leurs boutons de COPIE). Les actions métier (Éditer, Favori, Tags,
+    // Supprimer, Exporter…) vivent dans le bloc « Actions » de la COLONNE DE
+    // GAUCHE — parité avec la galerie ComfyUI, où `_createInfoPane` du pack
+    // (`js/image_viewer/image_viewer_ui.js`) n'a aucun pied d'actions.
+    // La brique n'affiche donc AUCUN pied `.holaf-infopane-actions--footer`.
     labels: {
       copy: 'Copier',
       copied: 'Copié !',
@@ -2369,7 +2284,8 @@ function galleryPrefetchResume() {
 
 /**
  * Clic dans la ZONE VIDE de la grille (fond, padding, zone sous les
- * vignettes) → vide la sélection et masque la barre d'actions.
+ * vignettes) → vide la sélection (les boutons du bloc « Actions » repassent
+ * en « désactivé + expliqué »).
  *
  * La brique HolafGrid ne consomme QUE les clics sur une cellule
  * (`[data-holaf-index]`) : un clic sur le fond ne fait rien chez elle, l'hôte
@@ -2591,7 +2507,13 @@ function galleryBindLightboxEvents() {
     // de la vue zoom (la vue zoom reste alors ouverte) → on ne restaure l'état
     // de la grille que lorsque la visionneuse est réellement fermée.
     if (lb.isOpen()) return;
+    // Visionneuse réellement fermée : plus AUCUN média n'est affiché, la cible
+    // des actions redevient donc la SEULE sélection. Sans cela le bloc
+    // « Actions » gardait le dernier média vu comme cible invisible (boutons
+    // actifs et libellé « 1 média sélectionné » alors que rien n'est coché).
+    galleryState.lightboxItem = null;
     galleryLightboxRestoreGridState();
+    galleryUpdateActionBar();
   });
 }
 
@@ -2634,6 +2556,12 @@ function galleryLightboxBack() {
 function galleryLightboxCurrentItem() {
   if (galleryState.lightboxItem) return galleryState.lightboxItem;
   var lb = galleryState.lightbox;
+  // La brique conserve son index courant APRÈS la fermeture : sans ce
+  // garde-fou, `lb.current()` « ressuscitait » un média affiché alors que la
+  // visionneuse est fermée — le bloc « Actions » gardait une cible invisible.
+  if (lb && typeof lb.isOpen === 'function') {
+    try { if (!lb.isOpen()) return null; } catch (e) { /* ignore */ }
+  }
   if (lb && typeof lb.current === 'function') {
     try { return lb.current(); } catch (e) { return null; }
   }
@@ -4040,51 +3968,183 @@ function gallerySelectedItems() {
   return [];
 }
 
-/** Affiche/masque un bouton de la barre d'actions. */
-function galleryShowButton(id, show) {
+/**
+ * Applique l'état d'un bouton du bloc « Actions » :
+ *   • `show === false` → masqué (la VUE décide : la corbeille n'a ni Favori ni
+ *     Supprimer, la vue Médias n'a ni Restaurer ni Purger) ;
+ *   • `enabled` → activé, sinon DÉSACTIVÉ (et jamais pendant un appel réseau) ;
+ *   • `reason` → EXPLICATION TOUJOURS posée (title + aria-label) : elle dit ce
+ *     que le clic va faire quand le bouton est actif, et POURQUOI il est grisé
+ *     quand il ne peut rien faire — il n'existe pas de bouton muet.
+ * @param {string} id id du bouton dans index.html
+ * @param {{show?: boolean, enabled?: boolean, label?: string, reason?: string}} opts
+ * @returns {HTMLElement|null}
+ */
+function gallerySetActionState(id, opts) {
   var el = galleryById(id);
-  if (!el) return;
-  el.classList.toggle('hidden', !show);
+  if (!el) return null;
+  opts = opts || {};
+  if (opts.show === false) { el.classList.add('hidden'); return el; }
+  el.classList.remove('hidden');
+  if (typeof opts.label === 'string') el.textContent = opts.label;
+  el.disabled = (opts.enabled !== true) || !!galleryState.busy;
+  var label = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+  var reason = opts.reason ? String(opts.reason) : '';
+  el.title = reason || label;
+  el.setAttribute('aria-label', reason ? (label + ' — ' + reason) : label);
+  return el;
 }
 
 /**
- * Met à jour la barre d'actions contextuelle (visible dès 1 item sélectionné).
- * En vue normale : Télécharger + Supprimer (corbeille). En vue corbeille :
- * Télécharger + Restaurer + Purger.
+ * Bloc « ACTIONS » de la colonne de gauche — SOURCE UNIQUE de l'état de ses
+ * boutons (le panneau d'infos de droite n'en porte plus aucun).
+ *
+ * Modèle : la galerie ComfyUI (`updateActionButtonsState` du pack, js/image_
+ * viewer/image_viewer_actions.js), où le bloc SUIT LA SÉLECTION et grise ce
+ * qui ne peut pas s'appliquer. Règles tenues ici :
+ *   • CIBLES = la sélection (ou le média affiché en vue zoom) ;
+ *   • le bloc n'est JAMAIS masqué : sans cible, ses boutons sont DÉSACTIVÉS ET
+ *     EXPLIQUÉS — aucune action active sans sélection, aucun bouton mort ;
+ *   • les actions UNITAIRE (Éditer, Réinitialiser l'édition) exigent EXACTEMENT
+ *     un média : la sélection multiple est refusée ET expliquée ;
+ *   • un SEUL bouton de sauvegarde (`#gallery-action-export`) : il ouvre le
+ *     dialogue de format (Original / PNG / JPG / WEBP / TIFF) ;
+ *   • « Réinitialiser » (filtres) et « Regen miniatures » ne dépendent pas de
+ *     la sélection : ils restent actifs.
  */
 function galleryUpdateActionBar() {
   var bar = galleryById('gallery-actions');
   if (!bar) return;
-  var n = galleryState.selectionIds.length;
-  if (n === 0) { bar.classList.add('hidden'); return; }
+  // Le bloc est TOUJOURS visible (parité pack) : jamais `hidden`.
   bar.classList.remove('hidden');
-  var label = galleryById('gallery-actions-label');
-  if (label) label.textContent = n + ' média' + (n > 1 ? 's' : '') + ' sélectionné' + (n > 1 ? 's' : '');
+  var targets = galleryActionTargets();
+  var n = targets.length;
+  var hasSel = n > 0;
   var trash = galleryState.view === 'trash';
-  galleryShowButton('gallery-action-delete', !trash);
-  galleryShowButton('gallery-action-favorite', !trash);
-  // Albums publics (phase 3) : création à partir de la sélection, hors corbeille.
-  galleryShowButton('gallery-action-create-album', !trash);
-  // Le tag est disponible dans les DEUX vues (une corbeille conserve ses tags).
-  galleryShowButton('gallery-action-tags', true);
-  galleryShowButton('gallery-action-restore', trash);
-  galleryShowButton('gallery-action-purge', trash);
-  // Auto-tag IA : uniquement hors corbeille (on ne tagge pas la corbeille).
-  galleryShowButton('gallery-action-auto-tag', !trash);
-  var presetSel = galleryById('gallery-auto-tag-preset');
-  if (presetSel) presetSel.classList.toggle('hidden', trash);
+  var noSel = 'Aucune sélection : cochez au moins un média dans la grille.';
+
+  var label = galleryById('gallery-actions-label');
+  if (label) {
+    label.textContent = hasSel
+      ? (n + ' média' + (n > 1 ? 's' : '') + ' sélectionné' + (n > 1 ? 's' : ''))
+      : 'Aucune sélection';
+  }
+
+  // ── ★ Favori : libellé et état suivent la sélection (marquer / retirer) ──
+  var allFav = hasSel && targets.every(function (it) { return !!it.favorite; });
+  var favBtn = gallerySetActionState('gallery-action-favorite', {
+    show: !trash,
+    enabled: hasSel,
+    label: allFav ? '★ Retirer favori' : '★ Favori',
+    reason: hasSel
+      ? (allFav ? 'Retirer la sélection des favoris' : 'Marquer la sélection comme favorite')
+      : noSel,
+  });
+  if (favBtn) favBtn.setAttribute('aria-pressed', allFav ? 'true' : 'false');
+
+  // ── 🏷 Tags : disponibles dans les DEUX vues (la corbeille garde ses tags) ─
+  gallerySetActionState('gallery-action-tags', {
+    enabled: hasSel,
+    reason: hasSel ? 'Ajouter ou retirer un tag sur la sélection' : noSel,
+  });
+
+  // ── Supprimer / Restaurer / Purger : la VUE décide de ce qui est proposé ─
+  gallerySetActionState('gallery-action-delete', {
+    show: !trash,
+    enabled: hasSel,
+    reason: hasSel ? 'Mettre la sélection à la corbeille (restaurable)' : noSel,
+  });
+  gallerySetActionState('gallery-action-restore', {
+    show: trash,
+    enabled: hasSel,
+    reason: hasSel ? 'Restaurer la sélection (retour dans les médias)' : noSel,
+  });
+  gallerySetActionState('gallery-action-purge', {
+    show: trash,
+    enabled: hasSel,
+    reason: hasSel ? 'Supprimer définitivement la sélection (irréversible)' : noSel,
+  });
+
+  // ── Éditer (miniPaint) : UN seul média, une IMAGE, outil disponible ──────
+  var single = n === 1 ? targets[0] : null;
+  var toolAv;
+  if (!hasSel) toolAv = { enabled: false, reason: noSel };
+  else if (n > 1) {
+    toolAv = { enabled: false, reason: 'Sélectionnez UN SEUL média pour l\'ouvrir dans l\'éditeur d\'images.' };
+  } else toolAv = galleryToolAvailability(single);
+  galleryState.lastToolAvailability = toolAv;
+  gallerySetActionState('gallery-action-edit', {
+    show: !trash,
+    enabled: toolAv.enabled,
+    reason: toolAv.reason,
+  });
+
+  // ── Réinitialiser l'édition : UN seul média, qui PORTE une édition ───────
+  var resetAv;
+  if (!hasSel) resetAv = { enabled: false, reason: noSel };
+  else if (n > 1) {
+    resetAv = { enabled: false, reason: 'Sélectionnez UN SEUL média pour réinitialiser son édition.' };
+  } else resetAv = galleryResetAvailability(single);
+  galleryState.lastResetAvailability = resetAv;
+  gallerySetActionState('gallery-action-reset-edits', {
+    show: !trash,
+    enabled: resetAv.enabled,
+    reason: resetAv.reason,
+  });
+
+  // ── ⤓ Exporter… : LE bouton de sauvegarde (dialogue de format) ──────────
+  var exportAv = galleryExportActionAvailability(targets);
+  galleryState.lastExportAvailability = exportAv;
+  gallerySetActionState('gallery-action-export', {
+    enabled: exportAv.enabled,
+    reason: exportAv.reason,
+  });
+
+  // ── Réinitialiser les FILTRES : ne dépend pas de la sélection ───────────
+  gallerySetActionState('gallery-action-reset-filters', {
+    enabled: true,
+    reason: 'Réinitialiser les filtres (recherche, type, dates, tags, dossiers, formats)',
+  });
+
+  // ── 🖼 Créer un album public (hors corbeille) ───────────────────────────
+  gallerySetActionState('gallery-action-create-album', {
+    show: !trash,
+    enabled: hasSel,
+    reason: hasSel ? 'Créer un album public à partir de la sélection' : noSel,
+  });
+
+  // ── 🤖 Auto-tag IA (hors corbeille) + sélecteur de preset vision ────────
   if (!trash) {
     // Presets vision mis en cache (pas de refetch à chaque clic de sélection).
     galleryEnsureVisionPresets(false).then(galleryPopulateAutoTagSelectFrom);
   }
-  // Libellé du bouton favori selon l'état de la sélection (marquer/démarquer).
-  var favBtn = galleryById('gallery-action-favorite');
-  if (favBtn && !trash) {
-    var items = gallerySelectedItems();
-    var allFav = items.length > 0 && items.every(function (it) { return !!it.favorite; });
-    favBtn.textContent = allFav ? '★ Retirer favori' : '★ Favori';
-    favBtn.title = allFav ? 'Retirer des favoris' : 'Marquer comme favori';
+  var presetSel = galleryById('gallery-auto-tag-preset');
+  if (presetSel) {
+    presetSel.classList.toggle('hidden', trash);
+    presetSel.disabled = !!galleryState.busy || !!galleryState.autoTagRunning;
   }
+  gallerySetActionState('gallery-action-auto-tag', {
+    show: !trash,
+    enabled: hasSel && !galleryState.autoTagRunning,
+    reason: galleryState.autoTagRunning
+      ? 'Auto-tag en cours : « Annuler l\'auto-tag » pour l\'interrompre.'
+      : (hasSel ? 'Taguer la sélection avec l\'IA (preset compatible vision)' : noSel),
+  });
+
+  // ── ⟳ Regen miniatures : la sélection, sinon TOUT (aucune dépendance) ───
+  gallerySetActionState('gallery-action-regenerate-thumbs', {
+    enabled: true,
+    reason: hasSel
+      ? 'Régénérer les vignettes de la sélection'
+      : 'Régénérer les vignettes de TOUS les médias (aucune sélection)',
+  });
+
+  // ── Désélectionner : masqué quand il n'y a rien à vider ─────────────────
+  gallerySetActionState('gallery-action-clear-selection', {
+    show: hasSel,
+    enabled: hasSel,
+    reason: hasSel ? 'Vider la sélection' : noSel,
+  });
 }
 
 /** (Interne renderer) masque/affiche une action rapide selon le statut de l'item. */
@@ -4101,6 +4161,9 @@ function gallerySetBusy(flag) {
   for (var i = 0; i < buttons.length; i++) buttons[i].disabled = !!flag;
   var gridEl = galleryById('gallery-grid');
   if (gridEl) gridEl.setAttribute('aria-busy', flag ? 'true' : 'false');
+  // Le verrou réseau ne doit pas laisser le bloc « Actions » mentir : on
+  // réapplique la vérité (sélection + état occupé) sur chacun de ses boutons.
+  galleryUpdateActionBar();
 }
 
 /**
@@ -4125,14 +4188,21 @@ function galleryApiRequest(method, path, body) {
   });
 }
 
-/** Thème des toasts aligné sur le mode clair/sombre de la page. */
+/**
+ * Thème des toasts aligné sur le mode clair/sombre de la page.
+ *
+ * HolafToast 0.8.x : le catalogue V2 a remplacé la famille `indigo` par
+ * `amethyste` (l'ancien `indigo-dark` est explicitement aligné sur
+ * `amethyste-dark` par la brique) — un nom inconnu ne lève pas, mais retombe
+ * en silence sur les défauts CSS, donc on nomme un thème RÉELLEMENT enregistré.
+ */
 function galleryToastTheme() {
   var dark = false;
   try {
     var root = document.documentElement;
     dark = root.classList.contains('dark') || root.getAttribute('data-theme') === 'dark';
   } catch (e) { /* ignore */ }
-  return dark ? 'indigo-dark' : 'indigo-light';
+  return dark ? 'amethyste-dark' : 'amethyste-light';
 }
 
 /** Toast (brique HolafToast vendue). Sans brique : no-op silencieux. */
@@ -4720,6 +4790,7 @@ function galleryUpdateAutoTagProgress(done, total, finished) {
 
 /** Bascule l'état « exécution auto-tag » (bouton Annuler + verrou du sélecteur). */
 function gallerySetAutoTagRunning(on) {
+  galleryState.autoTagRunning = !!on;
   var cancel = galleryById('gallery-action-autotag-cancel');
   if (cancel) cancel.classList.toggle('hidden', !on);
   var btn = galleryById('gallery-action-auto-tag');
@@ -4924,35 +4995,13 @@ function galleryExportAppliesTo(item, fmt) {
   return !!item && item.kind === 'image' && galleryNormalizeExportFormat(fmt) !== '';
 }
 
-/**
- * Libellé VÉRIDIQUE du bouton de TÉLÉCHARGEMENT GROUPÉ (barre de sélection,
- * #gallery-action-download) : dès qu'une préférence d'export est active, le
- * bouton DIT le format réellement produit — la conversion n'est JAMAIS
- * silencieuse. Sans préférence : « Télécharger » (original, inchangé).
- *
- * La sauvegarde UNITAIRE (panneau d'infos, vue zoom, tuile ⤓) n'utilise plus
- * ce libellé : elle passe par un DIALOGUE de format (`gallerySaveLabel`).
- * PUR (l'état est passé en paramètre implicite : `galleryState.exportFormat`),
- * liste fermée de libellés.
- * @returns {string}
- */
-function galleryDownloadLabel() {
-  var fmt = galleryNormalizeExportFormat(galleryState.exportFormat);
-  return fmt ? ('Télécharger en ' + galleryExportFormatLabel(fmt)) : 'Télécharger';
-}
-
-/**
- * Explication (title) qui ACCOMPAGNE le libellé du téléchargement GROUPÉ : elle
- * dit aussi ce que deviennent les vidéos et l'audio (jamais convertis, aucune
- * enveloppe de transcodage côté backend).
- * @returns {string}
- */
-function galleryDownloadTitle() {
-  var fmt = galleryNormalizeExportFormat(galleryState.exportFormat);
-  if (!fmt) return 'Télécharger l\'original (aucune conversion)';
-  return 'Télécharger en ' + galleryExportFormatLabel(fmt)
-    + ' (vidéos et audio dans leur format d\'origine)';
-}
+/* ── Libellés de sauvegarde : UN SEUL bouton, UN SEUL chemin ─────────────
+   Modèle galerie ComfyUI : un seul bouton d'export, qui DEMANDE le format au
+   moment d'enregistrer. Les libellés collants « Télécharger en JPG » de la
+   barre de sélection ont disparu avec le bouton groupé (le bloc « Actions »
+   de la colonne de gauche n'a plus qu'un « ⤓ Exporter… », qui ouvre le
+   dialogue de format). Il reste les libellés de la sauvegarde UNITAIRE
+   (vue zoom, action ⤓ des tuiles) : `gallerySaveLabel` / `gallerySaveTitle`. */
 
 /* ── SAUVEGARDE UNITAIRE : le format se choisit au moment d'enregistrer ──── */
 
@@ -4984,8 +5033,8 @@ function gallerySaveOpensFormatDialog(item) {
 }
 
 /**
- * Libellé du bouton de SAUVEGARDE unitaire (panneau d'infos, bouton ⤓ de la
- * vue zoom, action rapide ⤓ des tuiles, ⤓ de l'overlay plein écran). PUR.
+ * Libellé du bouton de SAUVEGARDE unitaire (bouton ⤓ de la vue zoom, action
+ * rapide ⤓ des tuiles, ⤓ de l'overlay plein écran). PUR.
  * @param {object|null} item
  * @returns {string}
  */
@@ -5021,51 +5070,21 @@ function gallerySaveTitle(item) {
 }
 
 /**
- * Applique le libellé + l'explication VÉRIDIQUES du bouton « Télécharger » à
- * TOUS les emplacements qui téléchargent un média : barre de sélection
- * (GROUPÉ : format préféré collant), panneau d'infos, bouton ⤓ de la vue
- * zoom, action rapide ⤓ des tuiles (UNITAIRE : le format se choisit dans la
- * modale pour une image). Appelé (1) après chaque rendu du panneau d'infos et
- * (2) à chaque changement de préférence d'export.
+ * Applique le libellé + l'explication VÉRIDIQUES de la sauvegarde UNITAIRE
+ * aux DEUX emplacements par média qui subsistent : le bouton ⤓ de la vue zoom
+ * et l'action rapide ⤓ des tuiles. Tous deux ouvrent le DIALOGUE de format
+ * pour une image, et téléchargent directement une vidéo / un audio.
+ *
+ * Plus de barre de sélection à libeller (elle n'existe plus) et plus de bouton
+ * « Télécharger » dans le panneau d'infos (il ne porte plus aucune action) :
+ * le SEUL bouton de sauvegarde de la galerie est « ⤓ Exporter… » du bloc
+ * « Actions », dont le libellé ne change jamais (`galleryActionExport`).
  * Aucune écriture HTML : `textContent`, `title` et `aria-label` seulement.
  */
 function galleryApplyDownloadFormatLabels() {
-  var label = galleryDownloadLabel();
-  var fmt = galleryNormalizeExportFormat(galleryState.exportFormat);
-
-  // 1) BARRE DE SÉLECTION (#gallery-action-download) : libellé + explication
-  //    propres à une SÉLECTION (téléchargements multiples, sans ZIP).
-  var bulkBtn = galleryById('gallery-action-download');
-  if (bulkBtn) {
-    bulkBtn.textContent = '\u2913 ' + label;
-    bulkBtn.title = fmt
-      ? ('Télécharger la sélection (images converties en ' + galleryExportFormatLabel(fmt)
-         + ', autres types dans leur format d\'origine)')
-      : 'Télécharger les originaux sélectionnés';
-  }
-
-  // 2) PANNEAU D'INFOS : bouton marqué par POSITION lors du rendu
-  //    (`data-gallery-download-action`, posé par galleryApplyToolActionHint).
-  //    La sauvegarde est UNITAIRE : son libellé suit le TYPE du média affiché
-  //    (« Télécharger… » pour une image → dialogue de format ; « Télécharger »
-  //    pour une vidéo/un audio → téléchargement direct).
-  var paneItem = galleryCurrentItem();
-  var paneLabel = gallerySaveLabel(paneItem);
-  var paneTitle = gallerySaveTitle(paneItem);
-  var paneBtn = null;
-  try {
-    paneBtn = document.querySelector(
-      '#gallery-info .holaf-infopane-actions--footer [data-gallery-download-action=\'1\']');
-  } catch (e) { paneBtn = null; }
-  if (paneBtn) {
-    paneBtn.textContent = paneLabel;
-    paneBtn.title = paneTitle;
-    paneBtn.setAttribute('aria-label', paneTitle);
-  }
-
-  // 3) VUE ZOOM : le glyphe ⤓ reste ; le title / aria-label disent ce que le
+  // 1) VUE ZOOM : le glyphe ⤓ reste ; le title / aria-label disent ce que le
   //    clic va faire (modale de format pour une image, direct sinon).
-  var zoomItem = galleryLightboxCurrentItem() || paneItem;
+  var zoomItem = galleryLightboxCurrentItem();
   var zoomLabel = gallerySaveLabel(zoomItem);
   var zoomTitle = gallerySaveTitle(zoomItem);
   var zoomBtn = null;
@@ -5075,7 +5094,7 @@ function galleryApplyDownloadFormatLabels() {
     zoomBtn.setAttribute('aria-label', zoomLabel);
   }
 
-  // 4) TUILES : l'action rapide ⤓ (data-holaf-action) — chaque tuile DIT ce que
+  // 2) TUILES : l'action rapide ⤓ (data-holaf-action) — chaque tuile DIT ce que
   //    SON média va produire, sans re-rendre la grille virtualisée (les cellules
   //    déjà montées sont mises à jour sur place ; les suivantes naissent avec
   //    le bon titre).
@@ -5211,9 +5230,9 @@ function galleryRenderExportControls() {
   if (hint) hint.textContent = galleryExportHintText(fmt, usesQuality);
   galleryUpdateExportQueueHint();
 
-  // Les boutons « Télécharger » (barre de sélection, panneau d'infos, vue zoom,
-  // tuiles) DISENT le format appliqué (une seule source de vérité : l'état, pas
-  // le libellé d'un contrôle) — plus aucune conversion silencieuse.
+  // Les libellés ⤓ par média (vue zoom, tuiles) DISENT ce que le clic va faire
+  // (dialogue de format pour une image, téléchargement direct sinon) — une
+  // seule source de vérité : le TYPE du média, pas la préférence d'export.
   galleryApplyDownloadFormatLabels();
 }
 
@@ -5741,9 +5760,8 @@ function galleryDownloadItem(item, opts) {
 }
 
 /**
- * SAUVEGARDE UNITAIRE d'un média (action « Télécharger… » du panneau d'infos,
- * bouton ⤓ de la vue zoom, action rapide ⤓ d'une tuile, ⤓ de l'overlay plein
- * écran).
+ * SAUVEGARDE UNITAIRE d'un média (bouton ⤓ de la vue zoom, action rapide ⤓
+ * d'une tuile, ⤓ de l'overlay plein écran).
  *
  * PARITÉ avec la galerie ComfyUI, où le bouton d'export ouvre le DIALOGUE de
  * format : pour une IMAGE on ouvre la modale « Format du fichier » (déjà
@@ -5790,7 +5808,12 @@ function galleryDownloadItems(items) {
   return urls;
 }
 
-/** Bouton « Télécharger » de la barre d'actions (sélection courante). */
+/**
+ * Téléchargement groupé SANS dialogue (primitive du module, plus aucun bouton
+ * ne la déclenche : le bloc « Actions » passe par le dialogue de format via
+ * `galleryActionExport`). Conservée pour les appelants programmatiques et les
+ * tests de la file (`galleryDownloadItems`).
+ */
 function galleryBulkDownload() {
   var items = gallerySelectedItems();
   if (!items.length) return [];
@@ -6598,174 +6621,88 @@ function galleryEditAvailability(item) {
 }
 
 /**
- * Index de l'action « Éditer » (outil externe miniPaint) dans les actions du
- * panneau d'infos (c'est la PREMIÈRE : cf. `actions: [...]` de
- * `HolafInfoPane.create`).
- * La brique HolafInfoPane n'expose pas d'attribut d'id d'action sur ses
- * boutons : on repère donc le bouton par sa POSITION dans le pied du panneau,
- * puis on le MARQUE (`data-gallery-tool-action`) pour que tout le reste le
- * cible par attribut — plus jamais par son texte (qui peut changer).
+ * Libellé + explications de l'UNIQUE bouton de sauvegarde de la galerie :
+ * `#gallery-action-export` (bloc « Actions » de la colonne de gauche). Il agit
+ * sur la SÉLECTION et ouvre le DIALOGUE DE FORMAT (Original / PNG / JPG /
+ * WEBP / TIFF) — même source de vérité que la modale (`exportFormat`).
+ *
+ * Parité galerie ComfyUI : un seul bouton d'export, un seul chemin de
+ * sauvegarde. Les libellés collants « Télécharger en JPG » ont disparu.
  */
-var GALLERY_TOOL_ACTION_INDEX = 0;
-// Libellé COURT (un simple mot, comme `iv.mpSend` du pack) : le préfixe de
-// l'aria-label explicité par `galleryMarkActionButton`.
-var GALLERY_TOOL_ACTION_LABEL = 'Éditer';
-
-/**
- * Index + libellé de l'action « Réinitialiser les modifications » dans le pied
- * du panneau d'infos (2e action, juste après l'outil externe).
- */
-var GALLERY_RESET_ACTION_INDEX = 1;
-var GALLERY_RESET_ACTION_LABEL = 'Réinitialiser les modifications';
-
-/**
- * Index de l'action « Télécharger… » dans le pied du panneau d'infos (3e
- * action, juste après la réinitialisation). Repérée par POSITION puis MARQUÉE
- * (`data-gallery-download-action`) pour que son libellé et son explication
- * disent ce que le clic va faire (`galleryApplyDownloadFormatLabels`).
- */
-var GALLERY_DOWNLOAD_ACTION_INDEX = 2;
-
-/**
- * Disponibilité de l'action « Télécharger… » : jamais de bouton mort — sans
- * média affiché, le bouton est DÉSACTIVÉ ET EXPLIQUÉ (title + aria-label).
- * Avec un média, la raison annonce le dialogue de format (image) ou le
- * téléchargement direct dans le format d'origine (vidéo / audio).
- * @param {object|null} item média affiché par le panneau
- * @returns {{enabled: boolean, reason: string}}
- */
-function galleryDownloadActionAvailability(item) {
-  if (!item) return { enabled: false, reason: GALLERY_SAVE_DISABLED_REASON };
-  return { enabled: true, reason: gallerySaveReason(item) };
-}
-
-/**
- * Index + libellé + explication de l'action « Exporter… » (dernière action du
- * pied du panneau d'infos : elle ouvre la modale de choix du format).
- */
-var GALLERY_EXPORT_ACTION_INDEX = 5;
-var GALLERY_EXPORT_ACTION_LABEL = 'Exporter…';
 var GALLERY_EXPORT_ACTION_TITLE = 'Choisir le format d\'export (PNG / JPG / WEBP / TIFF)';
-var GALLERY_EXPORT_ACTION_DISABLED_REASON = 'Aucun média affiché : choisissez un média pour ouvrir le choix du format d\'export.';
+var GALLERY_EXPORT_ACTION_DISABLED_REASON = 'Aucune sélection : cochez au moins un média dans la grille pour choisir son format d\'export.';
 
 /**
- * Disponibilité de l'action « Exporter… » : jamais de bouton mort — sans média
- * affiché, le bouton est DÉSACTIVÉ ET EXPLIQUÉ (title + aria-label).
- * @param {object|null} item média affiché par le panneau
+ * Disponibilité du bouton « ⤓ Exporter… » : il suit la SÉLECTION → sans cible,
+ * il est DÉSACTIVÉ ET EXPLIQUÉ (jamais de bouton mort).
+ * @param {Array<object>} targets cibles du bloc Actions (voir galleryActionTargets)
  * @returns {{enabled: boolean, reason: string}}
  */
-function galleryExportActionAvailability(item) {
-  if (!item) return { enabled: false, reason: GALLERY_EXPORT_ACTION_DISABLED_REASON };
+function galleryExportActionAvailability(targets) {
+  var list = (targets || []).filter(Boolean);
+  if (!list.length) return { enabled: false, reason: GALLERY_EXPORT_ACTION_DISABLED_REASON };
   return { enabled: true, reason: GALLERY_EXPORT_ACTION_TITLE };
 }
 
 /**
- * Pose (après rendu de la brique) l'explication d'un bouton « Éditer »
- * DÉSACTIVÉ : un bouton grisé n'est jamais muet — `title` +
- * `aria-label` disent POURQUOI. Microtâche post-rendu (la brique n'a pas de
- * slot de hint).
+ * Cibles du bloc « Actions » de la colonne de gauche : la SÉLECTION de la
+ * grille — et, à défaut, le média AFFICHÉ en vue zoom / plein écran. C'est le
+ * pendant web de `_getTargets()` du pack ComfyUI (`js/image_viewer/
+ * image_viewer_actions.js`) : les actions d'un bloc de colonne ne devinent
+ * jamais leur cible, elles la LISENT.
+ * @returns {Array<object>}
  */
-function galleryScheduleToolActionHint(av) {
-  galleryState.lastToolAvailability = av;
-  if (galleryState.toolHintScheduled) return;
-  galleryState.toolHintScheduled = true;
-  var run = function () {
-    galleryState.toolHintScheduled = false;
-    galleryApplyToolActionHint();
-  };
-  if (typeof queueMicrotask === 'function') queueMicrotask(run);
-  else Promise.resolve().then(run);
+function galleryActionTargets() {
+  var sel = gallerySelectedItems();
+  if (sel && sel.length) return sel;
+  var shown = galleryLightboxCurrentItem();
+  return shown ? [shown] : [];
 }
 
 /**
- * Même mécanisme pour l'action « Réinitialiser les modifications » : un
- * bouton grisé n'est JAMAIS muet (title + aria-label disent POURQUOI).
+ * Cible UNIQUE des actions qui ne s'appliquent qu'à UN média (Éditer,
+ * Réinitialiser l'édition) : `null` dès que la sélection est vide ou multiple
+ * (éditer deux images à la fois n'a pas de sens — le bouton le DIT).
+ * @returns {object|null}
  */
-function galleryScheduleResetActionHint(av) {
-  galleryState.lastResetAvailability = av;
-  if (galleryState.toolHintScheduled) return;
-  galleryState.toolHintScheduled = true;
-  var run = function () {
-    galleryState.toolHintScheduled = false;
-    galleryApplyToolActionHint();
-  };
-  if (typeof queueMicrotask === 'function') queueMicrotask(run);
-  else Promise.resolve().then(run);
+function galleryActionSingleTarget() {
+  var targets = galleryActionTargets();
+  return targets.length === 1 ? targets[0] : null;
+}
+
+/** Bloc « Actions » — « Éditer » : ouvre le média sélectionné dans miniPaint. */
+function galleryActionEdit() {
+  var item = galleryActionSingleTarget();
+  if (!item) {
+    galleryToast('Sélectionnez UN SEUL média pour l\'ouvrir dans l\'éditeur.', 'info');
+    return false;
+  }
+  return galleryOpenTool(item);
+}
+
+/** Bloc « Actions » — « Réinitialiser l'édition » du média sélectionné. */
+function galleryActionResetEdits() {
+  var item = galleryActionSingleTarget();
+  if (!item) {
+    galleryToast('Sélectionnez UN SEUL média pour réinitialiser son édition.', 'info');
+    return Promise.resolve(false);
+  }
+  return galleryResetEdits(item);
 }
 
 /**
- * Même mécanisme pour l'action « Télécharger… » : un bouton grisé n'est JAMAIS
- * muet (title + aria-label disent POURQUOI).
+ * Bloc « Actions » — « ⤓ Exporter… » : LE SEUL bouton de sauvegarde. Il ouvre
+ * le dialogue de format sur la SÉLECTION (cible épinglée), jamais un
+ * téléchargement silencieux dans un format choisi à l'avance.
+ * @returns {object|null} contrôleur de la modale
  */
-function galleryScheduleDownloadActionHint(av) {
-  galleryState.lastDownloadAvailability = av;
-  if (galleryState.toolHintScheduled) return;
-  galleryState.toolHintScheduled = true;
-  var run = function () {
-    galleryState.toolHintScheduled = false;
-    galleryApplyToolActionHint();
-  };
-  if (typeof queueMicrotask === 'function') queueMicrotask(run);
-  else Promise.resolve().then(run);
-}
-
-/**
- * Même mécanisme pour l'action « Exporter… » (modale de format) : un bouton
- * grisé n'est JAMAIS muet — même microtâche post-rendu que les deux autres.
- */
-function galleryScheduleExportActionHint(av) {
-  galleryState.lastExportAvailability = av;
-  if (galleryState.toolHintScheduled) return;
-  galleryState.toolHintScheduled = true;
-  var run = function () {
-    galleryState.toolHintScheduled = false;
-    galleryApplyToolActionHint();
-  };
-  if (typeof queueMicrotask === 'function') queueMicrotask(run);
-  else Promise.resolve().then(run);
-}
-
-/**
- * Marque un bouton du pied du panneau par POSITION (la brique n'expose aucun
- * attribut d'id d'action) : état + explication (title/aria-label).
- */
-function galleryMarkActionButton(btns, index, attr, enabledAttr, label, av) {
-  var b = btns[index] || null;
-  if (!b) return null;
-  var reason = (av && av.reason) ? av.reason : '';
-  b.setAttribute(attr, '1');
-  b.setAttribute(enabledAttr, (av && av.enabled) ? '1' : '0');
-  b.title = reason;
-  b.setAttribute('aria-label', reason ? (label + ' — ' + reason) : label);
-  return b;
-}
-
-function galleryApplyToolActionHint() {
-  var btns;
-  try {
-    btns = document.querySelectorAll(
-      '#gallery-info .holaf-infopane-actions--footer .holaf-infopane-button');
-  } catch (e) { return; }
-  if (!btns || !btns.length) return;
-  galleryMarkActionButton(btns, GALLERY_TOOL_ACTION_INDEX, 'data-gallery-tool-action',
-    'data-gallery-tool-enabled', GALLERY_TOOL_ACTION_LABEL,
-    galleryState.lastToolAvailability);
-  galleryMarkActionButton(btns, GALLERY_RESET_ACTION_INDEX, 'data-gallery-reset-action',
-    'data-gallery-reset-enabled', GALLERY_RESET_ACTION_LABEL,
-    galleryState.lastResetAvailability);
-  // Action « Exporter… » : marquée par position, puis état + explication
-  // (title / aria-label) — activée elle ANNONCE la modale de format.
-  galleryMarkActionButton(btns, GALLERY_EXPORT_ACTION_INDEX, 'data-gallery-export-action',
-    'data-gallery-export-enabled', GALLERY_EXPORT_ACTION_LABEL,
-    galleryState.lastExportAvailability);
-  // Bouton « Télécharger… » du panneau : marqué par position, avec l'état et
-  // l'explication (dialogue de format pour une image, direct sinon, ou raison
-  // du grisage sans média) — puis libellé/explication définitifs.
-  var cur = galleryCurrentItem();
-  galleryMarkActionButton(btns, GALLERY_DOWNLOAD_ACTION_INDEX, 'data-gallery-download-action',
-    'data-gallery-download-enabled', gallerySaveLabel(cur),
-    galleryState.lastDownloadAvailability);
-  galleryApplyDownloadFormatLabels();
+function galleryActionExport() {
+  var targets = galleryActionTargets();
+  if (!targets.length) {
+    galleryToast('Sélectionnez au moins un média à exporter.', 'info');
+    return null;
+  }
+  return galleryOpenExportModal(targets);
 }
 
 /**
@@ -6804,26 +6741,22 @@ function galleryPrimeEditCapabilities() {
   return galleryLoadExportCapabilities(false).then(done, function () { done(); return null; });
 }
 
-/** Re-rend le panneau d'infos de l'item courant (repose l'explication du bouton). */
+/**
+ * Les capacités de l'outil viennent d'arriver (ou de changer) : on remet à jour
+ * le bloc « Actions » (les boutons « Éditer » / « Réinitialiser l'édition »
+ * portent leur disponibilité ET son explication). Le panneau d'infos n'a
+ * AUCUNE action à rafraîchir : il ne porte que de l'information.
+ */
 function galleryRefreshToolActionForCurrent() {
-  var pane = galleryState.infoPane;
-  if (!pane) return;
-  var cur = null;
-  try { cur = (typeof pane.current === 'function') ? pane.current() : null; } catch (e) { cur = null; }
-  if (!cur) { galleryApplyToolActionHint(); return; }
-  if (typeof pane.refresh === 'function') pane.refresh();
-  else if (typeof pane.show === 'function') pane.show(cur);
+  galleryUpdateActionBar();
 }
 
-/** Re-rend le panneau d'infos de l'item courant (repose l'explication du bouton). */
+/**
+ * Les capacités d'édition (ancien éditeur dormant) viennent d'arriver : même
+ * remise à jour du bloc « Actions » que pour l'outil externe.
+ */
 function galleryRefreshEditActionForCurrent() {
-  var pane = galleryState.infoPane;
-  if (!pane) return;
-  var cur = null;
-  try { cur = (typeof pane.current === 'function') ? pane.current() : null; } catch (e) { cur = null; }
-  if (!cur) { galleryApplyToolActionHint(); return; }
-  if (typeof pane.refresh === 'function') pane.refresh();
-  else if (typeof pane.show === 'function') pane.show(cur);
+  galleryUpdateActionBar();
 }
 
 /* ── URLs de l'aperçu édité ─────────────────────────────────────────────── */
@@ -8222,12 +8155,12 @@ function galleryMinipaintOnSave(file) {
     galleryMinipaintBannerSet(null);
     if (cur && cur.mode === 'overlay') galleryMinipaintSetState('Prêt');
     if (item && updated) galleryApplyItemEditState(item, updated);
-    // Le panneau d'infos suit : « Réinitialiser les modifications » devient
-    // actif DÈS qu'une version éditée existe.
+    // Le bloc « Actions » suit : « Réinitialiser l'édition » devient actif DÈS
+    // qu'une version éditée existe.
     galleryRefreshToolActionForCurrent();
     galleryToast(
       "Image enregistrée dans la galerie (version éditée). L'original est "
-      + "conservé — « Réinitialiser les modifications » y revient.", 'success');
+      + "conservé — « Réinitialiser l'édition » y revient.", 'success');
     return updated;
   }, function (err) {
     var cur = galleryState.minipaint;
@@ -8273,7 +8206,7 @@ function galleryResetEdits(item) {
   var av = galleryResetAvailability(item);
   if (!av.enabled) { galleryToast(av.reason, 'info'); return Promise.resolve(false); }
   return new Promise(function (resolve) {
-    galleryConfirm('Réinitialiser les modifications ?',
+    galleryConfirm('Réinitialiser l\'édition ?',
       "La version éditée sera supprimée et l'image d'origine (jamais modifiée) "
       + 'réapparaîtra dans la galerie.',
       function (ok) {
@@ -12226,20 +12159,23 @@ window.AppGallery = {
   normalizeExportFormat: galleryNormalizeExportFormat,
   normalizeExportQuality: galleryNormalizeExportQuality,
   exportFormatLabel: galleryExportFormatLabel,
-  // Libellé / explication VÉRIDIQUES des boutons « Télécharger » (panneau
-  // d'infos, barre de sélection, vue zoom, tuiles) + texte d'aide de la modale
-  // (aucune conversion silencieuse).
-  downloadLabel: galleryDownloadLabel,
-  downloadTitle: galleryDownloadTitle,
-  // SAUVEGARDE UNITAIRE : le format se choisit dans la modale (image) ;
-  // vidéo/audio partent directement.
+  // Libellé / explication VÉRIDIQUES de la sauvegarde UNITAIRE (vue zoom,
+  // tuiles) : le panneau d'infos et la barre de sélection n'en portent plus
+  // (un SEUL bouton de sauvegarde, dans le bloc « Actions »).
   saveItem: gallerySaveItem,
   saveLabel: gallerySaveLabel,
   saveTitle: gallerySaveTitle,
   saveReason: gallerySaveReason,
   saveOpensFormatDialog: gallerySaveOpensFormatDialog,
-  downloadActionAvailability: galleryDownloadActionAvailability,
   applyDownloadFormatLabels: galleryApplyDownloadFormatLabels,
+  // BLOC « ACTIONS » de la colonne de gauche (source unique de son état).
+  actionTargets: galleryActionTargets,
+  actionSingleTarget: galleryActionSingleTarget,
+  actionEdit: galleryActionEdit,
+  actionResetEdits: galleryActionResetEdits,
+  actionExport: galleryActionExport,
+  updateActions: galleryUpdateActionBar,
+  setActionState: gallerySetActionState,
   exportHintText: galleryExportHintText,
   exportActionAvailability: galleryExportActionAvailability,
   exportUsesQuality: galleryExportUsesQuality,

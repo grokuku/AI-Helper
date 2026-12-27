@@ -847,6 +847,10 @@ console.log("11. Bouton ⤓ de la vue zoom : libellé honnête (dialogue de form
   // l'annoncent (parité avec « Exporter » de la galerie ComfyUI).
   ok(AppGallery.saveOpensFormatDialog(mediaItems[0]),
     "prérequis : le média affiché est une image (dialogue de format)");
+  // Le libellé suit le média AFFICHÉ : la visionneuse étant fermée ici, on
+  // déclare explicitement l'item affiché (même procédé que pour la vidéo plus
+  // bas — la brique garderait sinon un index courant périmé).
+  state.lightboxItem = mediaItems[0];
   AppGallery.setExportFormat("");
   await settle(4);
   eq(zoomDl().textContent, "⤓", "le glyphe du bouton reste ⤓");
@@ -885,6 +889,7 @@ console.log("11. Bouton ⤓ de la vue zoom : libellé honnête (dialogue de form
     AppGallery.applyDownloadFormatLabels();
     await settle(4);
   }
+  state.lightboxItem = null;
 }
 
 console.log("\n\u2705 test_gallery_zoom_view : " + n + " assertions PASSENT");

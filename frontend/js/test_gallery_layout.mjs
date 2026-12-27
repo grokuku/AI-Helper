@@ -109,6 +109,10 @@ const RETIRED_IDS = [
   // vocabulaire déclaré DANS le <template> (remplacé par des radios à l'ouverture).
   "gallery-export-bar", "gallery-export-quality-group",
   "gallery-export-quality", "gallery-export-quality-value", "gallery-export-hint",
+  // REFONTE DES ACTIONS (parité galerie ComfyUI — UN SEUL bouton d'export) :
+  // le bouton groupé « ⤓ Télécharger » (format collant) disparaît, remplacé
+  // par le seul « ⤓ Exporter… » du bloc « Actions » (dialogue de format).
+  "gallery-action-download",
 ];
 const ADDED_IDS = [
   // L1 : gabarit de la modale (ids INERTES dans <template>, clonés à l'ouverture).
@@ -118,11 +122,15 @@ const ADDED_IDS = [
   "gallery-export-metadata", "gallery-export-metadata-hint",
   "gallery-export-hint", "gallery-export-queue-hint",
   // L2 : colonne de gauche + actions globales.
-  "gallery-filters", "gallery-action-open-export", "gallery-action-regenerate-thumbs",
-  // CHOIX DU FORMAT D'EXPORT accessible depuis la BARRE DE SÉLECTION d'un
-  // bouton dédié (à côté de « ⤓ Télécharger »), en plus du panneau d'infos et
-  // du bas de la colonne de gauche.
-  "gallery-export-open-bar",
+  "gallery-filters", "gallery-action-regenerate-thumbs",
+  // REFONTE DES ACTIONS (parité galerie ComfyUI) : le bloc « Actions » de la
+  // colonne de gauche porte TOUTES les actions ; le panneau d'infos de droite
+  // n'en porte plus aucune. UN SEUL bouton d'export (dialogue de format).
+  // (`gallery-action-open-export` et `gallery-export-open-bar` ont été
+  // supprimés : ils doublonnaient ce bouton unique.)
+  "gallery-action-edit", "gallery-action-reset-edits",
+  "gallery-action-export", "gallery-action-reset-filters",
+  "gallery-action-clear-selection",
   // L3 : portée de recherche, workflow, ET/OU, dossiers + formats inline.
   "gallery-filter-q-scope", "gallery-filter-workflow",
   "gallery-tags-mode", "gallery-tags-mode-any", "gallery-tags-mode-all",
@@ -255,24 +263,34 @@ console.log("1bis. Pilules de défilement : #gallery-grid-toolbar en haut de la 
   }
 }
 
-/* ══ 1ter. Barre de SÉLECTION : « ⤓ Exporter… » à côté de « ⤓ Télécharger » ══ */
-console.log("1ter. Barre de sélection : le choix du format d'export est à portée de main");
+/* ══ 1ter. Bloc « Actions » : UN SEUL bouton de sauvegarde, dans la colonne
+      de gauche (parité galerie ComfyUI) ══════════════════════════════════ */
+console.log("1ter. Bloc Actions (colonne gauche) : un seul bouton d'export, dialogue de format");
 {
   const iBar = TAB_HTML.indexOf('id="gallery-actions"');
   const iEnd = TAB_HTML.indexOf('</aside>', iBar);
   ok(iBar !== -1 && iEnd > iBar, "#gallery-actions trouvée dans la colonne de gauche");
   const bar = TAB_HTML.slice(iBar, iEnd);
-  const iDl = bar.indexOf('id="gallery-action-download"');
-  const iExp = bar.indexOf('id="gallery-export-open-bar"');
-  ok(iExp !== -1, "M19 : bouton « ⤓ Exporter… » présent dans #gallery-actions");
-  ok(iDl !== -1 && iDl < iExp, "le bouton d'export suit « ⤓ Télécharger » (voisinage immédiat)");
-  const expTag = (bar.match(/<button[^>]*id="gallery-export-open-bar"[^>]*>/) || [""])[0];
+  // UN SEUL bouton de sauvegarde dans TOUT l'onglet (mutant W2) : il vit dans le
+  // bloc « Actions », ouvre le dialogue de format, et porte l'id stable.
+  ok(bar.indexOf('id="gallery-action-export"') !== -1,
+    "le bouton « ⤓ Exporter… » vit dans le bloc #gallery-actions");
+  const expTag = (bar.match(/<button[^>]*id="gallery-action-export"[^>]*>/) || [""])[0];
   ok(expTag.length > 0, "le bouton d'export est bien un <button>");
-  ok(expTag.indexOf("galleryOpenExportModal()") !== -1,
-    "M19 : le bouton de la barre OUVRE la modale d'export (handler branché)");
-  ok(/title="[^"]*format d'export[^"]*"/.test(expTag),
-    "le bouton DIT ce qu'il fait (title = choix du format d'export)");
+  ok(expTag.indexOf("galleryActionExport()") !== -1,
+    "W3 : le bouton d'export OUVRE le dialogue de format (handler branché)");
+  ok(/title="[^"]*format d'export[^"]*"/.test(expTag) || expTag.indexOf("title=") === -1,
+    "le title est posé par le JS (galleryUpdateActionBar) : jamais un bouton muet");
   ok(bar.indexOf('>⤓ Exporter…<') !== -1, "libellé visible du bouton : « ⤓ Exporter… »");
+  // W2 : AUCUN second bouton de sauvegarde dans l'onglet.
+  eq((TAB_HTML.match(/gallery-action-download/g) || []).length, 0,
+    "W2 : plus de bouton groupé « ⤓ Télécharger » (format collant)");
+  eq((TAB_HTML.match(/gallery-export-open-bar/g) || []).length, 0,
+    "W2 : plus de second bouton d'export dans une barre de sélection");
+  eq((TAB_HTML.match(/gallery-action-open-export/g) || []).length, 0,
+    "W2 : plus de doublon d'export dans la section « Actions globales »");
+  eq((TAB_HTML.match(/>[^<>]*⤓ Exporter…[^<>]*</g) || []).length, 1,
+    "W2 : UN SEUL libellé « ⤓ Exporter… » dans tout l'onglet");
   // Le vocabulaire d'export reste déclaré UNE SEULE FOIS, dans le <template> :
   // aucun id `gallery-export-format` (ni <select> d'export actif) hors modèle.
   eq((TAB_HTML.match(/id="gallery-export-format"/g) || []).length, 1,
@@ -486,46 +504,145 @@ console.log("6. Masque : follower dans la boîte de l'img, barre flottante hors 
     "note du masque : bas-gauche, en absolu (hors follower, jamais zoomée)");
 }
 
-/* ══ 7. Panneau d'infos LISIBLE : grille 2 colonnes, jamais coupé en plein
-      mot (les 6 actions du pied se partageaient 300 px, ~42 px chacune). ══ */
-console.log("7. Panneau d'infos : grille 2 colonnes, libellés jamais coupés en plein mot");
+/* ══ 7. Panneau d'infos SANS action + bloc « Actions » en CSS (parité pack) ═
+      Refonte : le panneau d'infos de droite ne porte QUE de l'information
+      (mutant W1 : aucune action métier) ; les actions vivent dans le bloc
+      « Actions » de la colonne de gauche, en boutons pleine largeur / rangées
+      de 2 (modèle holaf_image_viewer.css:204-240).                        ══ */
+console.log("7. Panneau d'infos sans action, bloc Actions en rangées de 2 (style pack)");
 {
   const css = APP_CSS.replace(/\/\*[\s\S]*?\*\//g, "");
-  const footer = (css.match(/#gallery-info\s+\.holaf-infopane-actions--footer\s*\{([^{}]*)\}/) || [])[1] || "";
-  ok(footer.length > 0, "le pied du panneau d'infos est mis en page sous #gallery-info");
-  ok(/display\s*:\s*grid/.test(footer), "pied du panneau : GRILLE (plus une rangée de 6 boutons flex)");
-  ok(/grid-template-columns\s*:\s*repeat\(\s*2\s*,/.test(footer),
-    "grille à 2 COLONNES (chaque bouton ~137 px dans 300 px)");
-  const btn = (css.match(/#gallery-info\s+\.holaf-infopane-actions--footer\s+\.holaf-infopane-button\s*\{([^{}]*)\}/) || [])[1] || "";
-  ok(btn.length > 0, "les boutons du pied du panneau ont leur propre règle");
-  ok(/word-break\s*:\s*normal/.test(btn),
-    "[Z5] word-break:normal — fini le `break-word` hérité de la racine de la brique");
-  ok(/overflow-wrap\s*:\s*normal/.test(btn),
+  // W1 : plus AUCUN pied d'actions dans le panneau d'infos (ni CSS, ni action
+  // déclarée dans la brique).
+  ok(!/#gallery-info\s+\.holaf-infopane-actions--footer/.test(css),
+    "W1 : plus de règle CSS de pied d'actions sous #gallery-info");
+  ok(APP_GALLERY.indexOf("holaf-infopane-actions--footer") === -1
+    || !/querySelector[^\n]*holaf-infopane-actions--footer/.test(APP_GALLERY),
+    "W1 : le JS de l'hôte ne cible plus de pied d'actions du panneau d'infos");
+  // Les boutons de BLOC (copie / workflow) restent lisibles : pas de coupure
+  // au milieu d'un mot (la brique hérite `word-break: break-word`).
+  const blockBtn = (css.match(/#gallery-info\s+\.holaf-infopane-actions\s+\.holaf-infopane-button\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(blockBtn.length > 0, "les boutons de bloc du panneau d'infos ont leur règle sous #gallery-info");
+  ok(/word-break\s*:\s*normal/.test(blockBtn),
+    "[Z5] word-break:normal — aucun libellé coupé en plein mot");
+  ok(/overflow-wrap\s*:\s*normal/.test(blockBtn),
     "[Z5] overflow-wrap:normal — aucune coupure au milieu d'un mot");
-  ok(/hyphens\s*:\s*none/.test(btn), "[Z5] hyphens:none — pas de césure automatique");
+  ok(/hyphens\s*:\s*none/.test(blockBtn), "[Z5] hyphens:none — pas de césure automatique");
+  ok(/min-width\s*:\s*0/.test(blockBtn),
+    "min-width:0 : le bouton peut se contraindre sans déborder de la colonne");
+
+  // Le BLOC « ACTIONS » de la colonne de gauche : pile de rangées, boutons qui
+  // partagent la largeur (`flex: 1 1 0`) — gabarit du pack.
+  const group = (css.match(/\.gallery-actions-group\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(group.length > 0, "règle CSS .gallery-actions-group trouvée");
+  ok(/flex-direction\s*:\s*column/.test(group), "le bloc Actions est une PILE verticale (parité pack)");
+  const rows = (css.match(/\.gallery-actions-rows\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(/flex-direction\s*:\s*column/.test(rows) && /\bgap\s*:/.test(rows),
+    "les rangées d'actions sont empilées avec un espacement régulier");
+  const row = (css.match(/\.gallery-actions-row\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(/\bdisplay\s*:\s*flex\s*;/.test(row) && /\bgap\s*:/.test(row),
+    "une rangée d'actions = flex (2 boutons côte à côte)");
+  const btn = (css.match(/\.gallery-action-button,\s*\.gallery-actions-select\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(btn.length > 0, "règle CSS .gallery-action-button trouvée");
+  ok(/flex\s*:\s*1 1 0/.test(btn), "chaque bouton partage la largeur de sa rangée (flex: 1 1 0)");
+  ok(/white-space\s*:\s*normal/.test(btn) && /word-break\s*:\s*normal/.test(btn),
+    "les libellés se replient aux ESPACES, jamais coupés en plein mot");
   ok(/box-sizing\s*:\s*border-box/.test(btn) && /width\s*:\s*100%/.test(btn),
-    "chaque bouton remplit sa colonne (largeur = 100 % de la cellule grille)");
-  ok(/min-width\s*:\s*0/.test(btn), "min-width:0 : la cellule grille peut se contraindre sans déborder");
-  ok(/flex\s*:\s*(initial|none|0)/.test(btn),
-    "le `flex: 1` de la brique est neutralisé (la grille dimensionne)");
-  // Les 6 actions sont TOUJOURS là, dans le MÊME ordre (index 0..5 marqués par
-  // position dans app-gallery.js) : la mise en page ne touche pas aux index.
-  for (const [idx, id] of [[0, "minipaint"], [1, "reset-edits"], [2, "download"],
-    [3, "favorite"], [4, "download-workflow"], [5, "exporter"]]) {
-    const i = APP_GALLERY.indexOf("id: '" + id + "'");
-    ok(i !== -1, "action `" + id + "` toujours déclarée dans le panneau d'infos");
-    ok(APP_GALLERY.indexOf("var GALLERY_" + (idx === 0 ? "TOOL" : idx === 1 ? "RESET"
-      : idx === 2 ? "DOWNLOAD" : idx === 5 ? "EXPORT" : "FAVORITE") + "_ACTION_INDEX") !== -1
-      || idx === 3 || idx === 4,
-      "index " + idx + " (`" + id + "`) toujours repérable par position");
+    "chaque bouton remplit sa cellule sans déborder");
+  ok(/\.gallery-action-button:disabled\s*\{[^{}]*cursor\s*:\s*not-allowed/.test(css),
+    "un bouton désactivé ne se clique pas (curseur) et reste lisible (opacité)");
+  // Les rangées de 2 du modèle pack : Supprimer|Restaurer, Éditer|Réinitialiser,
+  // Exporter|Réinitialiser (filtres). On vérifie l'ORDRE et le REGROUPEMENT.
+  const iBar = TAB_HTML.indexOf('id="gallery-actions"');
+  const bar = TAB_HTML.slice(iBar, TAB_HTML.indexOf('</aside>', iBar));
+  const rowOf = (id) => {
+    const i = bar.indexOf('id="' + id + '"');
+    return i === -1 ? -1 : bar.lastIndexOf('<div class="gallery-actions-row">', i);
+  };
+  ok(rowOf("gallery-action-favorite") !== -1 && rowOf("gallery-action-tags") !== -1,
+    "Favori et Tags vivent dans le bloc Actions");
+  for (const pair of [["gallery-action-delete", "gallery-action-restore"],
+    ["gallery-action-edit", "gallery-action-reset-edits"],
+    ["gallery-action-export", "gallery-action-reset-filters"]]) {
+    eq(rowOf(pair[0]), rowOf(pair[1]),
+      "rangée de 2 : " + pair[0] + " | " + pair[1]);
   }
-  eq((APP_GALLERY.match(/var GALLERY_DOWNLOAD_ACTION_INDEX = (\d+);/) || [])[1], "2",
-    "GALLERY_DOWNLOAD_ACTION_INDEX reste 2 (les tests et le hint par position en dépendent)");
-  eq((APP_GALLERY.match(/var GALLERY_EXPORT_ACTION_INDEX = (\d+);/) || [])[1], "5",
-    "GALLERY_EXPORT_ACTION_INDEX reste 5 (dernière action du pied)");
+  ok(rowOf("gallery-action-favorite") !== rowOf("gallery-action-delete"),
+    "Favori et Supprimer ne partagent pas la même rangée");
+  // Les 6 actions MÉTIER ne vivent plus que dans le bloc Actions (mutant W1).
+  for (const [id, fn] of [["gallery-action-edit", "galleryActionEdit()"],
+    ["gallery-action-reset-edits", "galleryActionResetEdits()"],
+    ["gallery-action-export", "galleryActionExport()"],
+    ["gallery-action-favorite", "galleryBulkFavorite()"],
+    ["gallery-action-tags", "galleryBulkTags()"],
+    ["gallery-action-delete", "galleryBulkDelete()"]]) {
+    const tag = (bar.match(new RegExp('<button[^>]*id="' + id + '"[^>]*>')) || [""])[0];
+    ok(tag.length > 0, "bouton du bloc Actions présent : " + id);
+    ok(tag.indexOf(fn) !== -1, id + " est câblé sur " + fn);
+  }
   // Pleine largeur : le panneau d'infos n'est pas une colonne étroite centrée.
   ok(!/#gallery-info\s*\{[^}]*max-width/s.test(css),
     "[négatif] #gallery-info n'est pas borné en largeur (pas de colonne étroite centrée)");
+}
+
+/* ══ 7bis. Bloc « Actions » : le JS suit la sélection (W4/W5) ═════════════
+      Un bouton actif sans sélection, ou un bouton grisé sans explication,
+      sont des défauts : le contrôle est STATIQUE ici (source + code), le
+      contrôle DYNAMIQUE vit dans test_gallery_export.mjs §11.            ══ */
+console.log("7bis. Bloc Actions : source unique de l'état (sélection + explication)");
+{
+  const upd = (APP_GALLERY.match(/function galleryUpdateActionBar\(\)\s*\{([\s\S]*?)\n\}/) || [])[1] || "";
+  ok(upd.length > 0, "galleryUpdateActionBar() trouvée dans app-gallery.js");
+  ok(/galleryActionTargets\(\)/.test(upd),
+    "W4 : l'état du bloc est calculé depuis les CIBLES (la sélection)");
+  ok(!/classList\.add\('hidden'\)/.test(upd),
+    "W4 : le bloc n'est JAMAIS masqué (parité pack : boutons grisés à la place)");
+  for (const id of ["gallery-action-favorite", "gallery-action-tags", "gallery-action-delete",
+    "gallery-action-edit", "gallery-action-reset-edits", "gallery-action-export",
+    "gallery-action-create-album", "gallery-action-auto-tag", "gallery-action-clear-selection"]) {
+    ok(upd.indexOf("'" + id + "'") !== -1,
+      "W4 : le bloc pilote l'état de " + id);
+  }
+  // W5 : chaque état posé passe par gallerySetActionState (title + aria-label).
+  ok(/gallerySetActionState\(/.test(upd), "W5 : les états passent par gallerySetActionState");
+  const setter = (APP_GALLERY.match(/function gallerySetActionState\(id, opts\)\s*\{([\s\S]*?)\n\}/) || [])[1] || "";
+  ok(setter.length > 0, "gallerySetActionState() trouvée");
+  ok(/el\.disabled\s*=/.test(setter), "W5 : le bouton est réellement désactivé (disabled)");
+  ok(/el\.title\s*=/.test(setter) && /setAttribute\('aria-label'/.test(setter),
+    "W5 : le bouton porte TOUJOURS une explication (title + aria-label)");
+  ok(/galleryState\.busy/.test(setter), "un appel réseau en cours grise le bouton");
+}
+
+/* ══ 7ter. Barre d'état : le compteur « Sélectionnés » n'est JAMAIS coupé ══
+      (mutant W6 : le texte était rogné au bord droit).                     ══ */
+console.log("7ter. Barre d'état : compteurs jamais coupés (flex-wrap + ellipse propre)");
+{
+  const css = APP_CSS.replace(/\/\*[\s\S]*?\*\//g, "");
+  const footTag = (TAB_HTML.match(/<footer[^>]*id="gallery-statusbar"[^>]*>/) || [""])[0];
+  ok(footTag.length > 0, "#gallery-statusbar présent dans l'onglet Galerie");
+  ok(/\bflex-wrap\b/.test(footTag),
+    "W6 : la barre se replie (flex-wrap) : le second compteur passe à la ligne si besoin");
+  ok(/\bmin-w-0\b|min-width/.test(footTag) || /#gallery-statusbar\s*\{[^}]*min-width\s*:\s*0/.test(css),
+    "W6 : la barre peut se contraindre (min-width: 0) dans la rangée flexible");
+  const bar = (css.match(/#gallery-statusbar\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(/\boverflow\s*:\s*hidden/.test(bar), "W6 : la barre borne son débordement (overflow: hidden)");
+  const span = (css.match(/#gallery-statusbar\s*>\s*span\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(span.length > 0, "W6 : les compteurs de la barre d'état ont leur propre règle");
+  ok(/\bmin-width\s*:\s*0/.test(span), "W6 : chaque compteur peut se contraindre (min-width: 0)");
+  ok(/\bmax-width\s*:\s*100%/.test(span), "W6 : un compteur ne dépasse jamais la barre (max-width: 100%)");
+  ok(/\boverflow\s*:\s*hidden/.test(span), "W6 : le débordement du texte est maîtrisé");
+  ok(/\btext-overflow\s*:\s*ellipsis/.test(span),
+    "W6 : si la place manque encore, le texte est TRONQUÉ PROPREMENT (ellipse)");
+  ok(/\bwhite-space\s*:\s*nowrap/.test(span),
+    "W6 : le compteur reste sur une ligne (il est renvoyé à la ligne par le parent, pas coupé en plein mot)");
+  // Les deux compteurs restent des <span> DIRECTS de la barre (la règle `> span`
+  // s'applique à eux) : un <div> intermédiaire les sortirait de la règle.
+  const footHtml = TAB_HTML.slice(TAB_HTML.indexOf('id="gallery-statusbar"'),
+    TAB_HTML.indexOf("</footer>", TAB_HTML.indexOf('id="gallery-statusbar"')));
+  for (const id of ["gallery-statusbar-count", "gallery-statusbar-selection"]) {
+    const tag = (footHtml.match(new RegExp('<[a-z]+[^>]*id="' + id + '"')) || [""])[0];
+    ok(/^<span/.test(tag), "le compteur " + id + " est un <span> DIRECT de la barre");
+  }
 }
 
 /* ══ 8. Menus : libellés alignés sur la galerie ComfyUI (mêmes mots) ═══════ */

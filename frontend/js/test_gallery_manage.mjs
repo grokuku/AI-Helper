@@ -50,20 +50,76 @@ const dom = new JSDOM(`<!doctype html><html><body>
       <option value="created_at_desc">Récents</option>
       <option value="created_at_asc">Anciens</option>
       <option value="name_asc">Nom (A→Z)</option>
+      <option value="name_desc">Nom (Z→A)</option>
       <option value="size_desc">Taille (↓)</option>
+      <option value="size_asc">Taille (↑)</option>
     </select>
     <div class="gallery-body">
-      <!-- Colonne de GAUCHE : filtres + barre d'ACTIONS de sélection (L2) —
-           reflète index.html (la barre a quitté la colonne de droite). -->
+      <!-- Colonne de GAUCHE : filtres + bloc d'ACTIONS de la sélection —
+           miroir de index.html (section #gallery-actions de la colonne
+           gauche, parité galerie ComfyUI : mêmes ids, mêmes classes, mêmes
+           rangées). -->
       <aside id="gallery-filters">
-        <div id="gallery-actions" class="hidden">
-          <span id="gallery-actions-label"></span>
-          <button id="gallery-action-download" data-gallery-action>⤓ Télécharger</button>
-          <button id="gallery-action-favorite" data-gallery-action>★ Favori</button>
-          <button id="gallery-action-delete" data-gallery-action>🗑 Supprimer</button>
-          <button id="gallery-action-restore" data-gallery-action class="hidden">♻ Restaurer</button>
-          <button id="gallery-action-purge" data-gallery-action class="hidden">✖ Purger</button>
-        </div>
+        <section id="gallery-actions" class="gallery-actions-group" aria-label="Actions sur la sélection">
+          <div class="gallery-actions-head">
+            <span class="gallery-filter-label">Actions</span>
+            <span id="gallery-actions-label" class="gallery-actions-state" role="status" aria-live="polite">Aucune sélection</span>
+          </div>
+          <div class="gallery-actions-rows">
+            <div class="gallery-actions-row">
+              <button type="button" id="gallery-action-favorite" data-gallery-action
+                      class="gallery-action-button gallery-action-button--fav" aria-pressed="false">★ Favori</button>
+            </div>
+            <div class="gallery-actions-row">
+              <button type="button" id="gallery-action-tags" data-gallery-action
+                      class="gallery-action-button">🏷 Tags</button>
+            </div>
+            <div class="gallery-actions-row">
+              <button type="button" id="gallery-action-delete" data-gallery-action
+                      class="gallery-action-button gallery-action-button--danger">🗑 Supprimer</button>
+              <button type="button" id="gallery-action-restore" data-gallery-action
+                      class="gallery-action-button hidden">♻ Restaurer</button>
+              <button type="button" id="gallery-action-purge" data-gallery-action
+                      class="gallery-action-button gallery-action-button--danger hidden">✖ Purger</button>
+            </div>
+            <div class="gallery-actions-row">
+              <button type="button" id="gallery-action-edit" data-gallery-action
+                      class="gallery-action-button">Éditer</button>
+              <button type="button" id="gallery-action-reset-edits" data-gallery-action
+                      class="gallery-action-button">Réinitialiser l'édition</button>
+            </div>
+            <div class="gallery-actions-row">
+              <button type="button" id="gallery-action-export" data-gallery-action
+                      class="gallery-action-button">⤓ Exporter…</button>
+              <button type="button" id="gallery-action-reset-filters"
+                      class="gallery-action-button">Réinitialiser</button>
+            </div>
+            <div class="gallery-actions-row">
+              <button type="button" id="gallery-action-create-album" data-gallery-action
+                      class="gallery-action-button">🖼 Créer un album</button>
+            </div>
+            <div class="gallery-actions-row">
+              <select id="gallery-auto-tag-preset" class="gallery-actions-select"></select>
+            </div>
+            <div class="gallery-actions-row">
+              <button type="button" id="gallery-action-auto-tag" data-gallery-action
+                      class="gallery-action-button">🤖 Auto-tag (IA)</button>
+            </div>
+            <div class="gallery-actions-row">
+              <button type="button" id="gallery-action-autotag-cancel"
+                      class="gallery-action-button hidden">✖ Annuler l'auto-tag</button>
+            </div>
+            <div class="gallery-actions-row">
+              <button type="button" id="gallery-action-regenerate-thumbs"
+                      class="gallery-action-button">⟳ Regen miniatures</button>
+            </div>
+            <div class="gallery-actions-row">
+              <button type="button" id="gallery-action-clear-selection" data-gallery-action
+                      class="gallery-action-button gallery-action-button--ghost">Désélectionner</button>
+            </div>
+          </div>
+          <div id="gallery-autotag-progress" class="hidden gallery-actions-progress" role="status" aria-live="polite"></div>
+        </section>
       </aside>
       <div id="gallery-main">
         <div id="gallery-grid"></div>
@@ -308,6 +364,30 @@ const keyDown = (el, k, mods = {}) => el.dispatchEvent(new window.KeyboardEvent(
 const cellEl = (i) => window.document.querySelector('.holaf-grid-surface [data-holaf-index="' + i + '"]');
 const surfaceEl = () => window.document.querySelector(".holaf-grid-surface");
 const actionsBar = () => window.document.getElementById("gallery-actions");
+const actionBtn = (id) => window.document.getElementById(id);
+
+// ACTIONS DE SÉLECTION (refonte « parité galerie ComfyUI ») : le bloc
+// #gallery-actions n'est JAMAIS masqué — sans cible, ses actions sont
+// DÉSACTIVÉES et EXPLIQUÉES (title/aria-label) et le libellé d'état le dit.
+// `Réinitialiser`, `Regen miniatures` sont hors sélection : elles restent
+// actives (et ne sont donc pas dans cette liste).
+const SELECTION_ACTIONS = [
+  "gallery-action-favorite", "gallery-action-tags", "gallery-action-delete",
+  "gallery-action-edit", "gallery-action-reset-edits", "gallery-action-export",
+  "gallery-action-create-album", "gallery-action-auto-tag",
+];
+/** Aucune cible : bloc visible, libellé « Aucune sélection », actions inertes. */
+function noSelectionState(msg) {
+  ok(!actionsBar().classList.contains("hidden"), msg + " : le bloc Actions reste VISIBLE (jamais masqué)");
+  eq(actionBtn("gallery-actions-label").textContent, "Aucune sélection", msg + " : libellé d'état « Aucune sélection »");
+  const actives = SELECTION_ACTIONS.filter((id) => actionBtn(id) && actionBtn(id).disabled === false);
+  eq(JSON.stringify(actives), "[]", msg + " : toutes les actions de sélection sont désactivées");
+  const muettes = SELECTION_ACTIONS.filter((id) => {
+    const el = actionBtn(id);
+    return el && !String(el.title || "").trim();
+  });
+  eq(JSON.stringify(muettes), "[]", msg + " : chaque action désactivée est EXPLIQUÉE (title)");
+}
 function collectionHasId(id) {
   let found = false;
   state.collection.forEachLoaded((x) => { if (String(x.id) === String(id)) found = true; });
@@ -318,7 +398,11 @@ function collectionHasId(id) {
 console.log("1. Construction de la requête (filtres + tri + statut)");
 ok(typeof AppGallery.mediaUrl === "function", "AppGallery.mediaUrl exposé");
 eq(AppGallery.constants.SEARCH_DEBOUNCE, 350, "debounce de recherche = 350 ms");
-eq(AppGallery.constants.SORTS.join(","), "created_at_desc,created_at_asc,name_asc,size_desc", "tris exposés");
+// Les 6 tris serveur (miroir `GALLERY_SORTS`, verrouillé sur les 4 étages HTML /
+// backend / hôte / brique par test_gallery_contract_parity.mjs) : la liste
+// exposée par l'hôte est celle du contrat, dans son ordre.
+eq(AppGallery.constants.SORTS.join(","),
+   "created_at_desc,created_at_asc,name_asc,name_desc,size_desc,size_asc", "tris exposés");
 eq(AppGallery.mediaUrl(1, 60, {}, "created_at_desc"), "/api/media?page=1&limit=60&sort=created_at_desc", "requête sans filtre");
 eq(AppGallery.mediaUrl(2, 30, { kind: "video" }, "name_asc"), "/api/media?page=2&limit=30&sort=name_asc&kind=video", "kind + tri");
 {
@@ -555,7 +639,7 @@ ok(window.document.getElementById("gallery-action-purge").classList.contains("hi
 setSelect("gallery-filter-kind", "image");
 await settle();
 eq(state.selectionIds.length, 0, "[négatif] filtre → sélection vidée");
-ok(actionsBar().classList.contains("hidden"), "[négatif] filtre → barre d'actions masquée");
+noSelectionState("[négatif] filtre");
 AppGallery.resetFilters();
 await settle();
 
@@ -572,7 +656,7 @@ const idAt = (i) => state.collection.at(i).id;
   surfaceEl().dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
   await settle();
   eq(state.selectionIds.length, 0, "[point 2] clic dans le vide → sélection VIDÉE");
-  ok(actionsBar().classList.contains("hidden"), "[point 2] clic dans le vide → barre d'actions MASQUÉE");
+  noSelectionState("[point 2] clic dans le vide");
   eq(window.document.getElementById("gallery-selected").textContent, "", "[point 2] libellé de sélection vidé");
 }
 // Contrôles négatifs : cellule et action rapide NE SONT PAS « le vide ».
@@ -661,7 +745,7 @@ const idAt = (i) => state.collection.at(i).id;
   surfaceEl().dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
   await settle();
   eq(state.selectionIds.length, 0, "[négatif] clic dans le vide sans sélection → rien à faire");
-  ok(actionsBar().classList.contains("hidden"), "barre toujours masquée");
+  noSelectionState("[négatif] clic dans le vide sans sélection");
 }
 // Non-régressions CLAVIER : la case focalisée ne bloque pas les flèches, et
 // « Espace » n'est pas doublé (activation native unique du navigateur).
@@ -856,13 +940,18 @@ await settle();
   deferred = d;
   const p = AppGallery.bulkDelete();
   eq(state.busy, true, "state.busy = true pendant l'appel");
-  ok(window.document.getElementById("gallery-action-download").disabled === true, "boutons désactivés pendant l'appel");
-  ok(window.document.getElementById("gallery-action-delete").disabled === true, "bouton Supprimer désactivé");
+  ok(actionBtn("gallery-action-regenerate-thumbs").disabled === true,
+    "bouton hors sélection désactivé pendant l'appel (Regen miniatures)");
+  ok(actionBtn("gallery-action-delete").disabled === true, "bouton Supprimer désactivé");
   d.resolve(makeRes(200, { trashed: 2, skipped: [] }));
   await p;
   await settle();
   eq(state.busy, false, "state.busy relâché après l'appel");
-  ok(window.document.getElementById("gallery-action-download").disabled === false, "boutons réactivés après l'appel");
+  ok(actionBtn("gallery-action-regenerate-thumbs").disabled === false,
+    "bouton hors sélection réactivé après l'appel (Regen miniatures)");
+  // Les items supprimés ont vidé la sélection : le bloc « Actions » ne ment
+  // pas — les actions de sélection sont de nouveau désactivées et expliquées.
+  noSelectionState("après suppression de toute la sélection");
 }
 
 /* ═══ 11. Téléchargement (URL) ════════════════════════════════════════════ */

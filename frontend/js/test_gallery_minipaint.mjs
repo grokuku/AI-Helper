@@ -76,9 +76,15 @@ const dom = new JSDOM(`<!doctype html><html><body>
     <div id="gallery-empty" class="hidden"></div>
     <div id="gallery-error" class="hidden"></div>
     <aside id="gallery-info"></aside>
-    <div id="gallery-actions" class="hidden">
+    <div id="gallery-actions">
       <span id="gallery-actions-label"></span>
-      <button type="button" id="gallery-action-download">⤓ Télécharger</button>
+      <button type="button" id="gallery-action-favorite" data-gallery-action>★ Favori</button>
+      <button type="button" id="gallery-action-tags" data-gallery-action>🏷 Tags</button>
+      <button type="button" id="gallery-action-delete" data-gallery-action>🗑 Supprimer</button>
+      <button type="button" id="gallery-action-edit" data-gallery-action>Éditer</button>
+      <button type="button" id="gallery-action-reset-edits" data-gallery-action>Réinitialiser l'édition</button>
+      <button type="button" id="gallery-action-export" data-gallery-action>⤓ Exporter…</button>
+      <button type="button" id="gallery-action-reset-filters">Réinitialiser</button>
     </div>
     <button type="button" id="gallery-action-regenerate-thumbs">⟳ Regen miniatures</button>
     <footer id="gallery-statusbar">
@@ -319,12 +325,13 @@ function eq(a, b, msg) {
 }
 const settle = async (times = 16) => { for (let i = 0; i < times; i++) await new Promise((r) => setTimeout(r, 0)); };
 const byId = (id) => window.document.getElementById(id);
-const footerButtons = () => Array.from(
-  window.document.querySelectorAll("#gallery-info .holaf-infopane-actions--footer .holaf-infopane-button"));
-const toolButton = () => window.document.querySelector(
-  "#gallery-info .holaf-infopane-actions--footer [data-gallery-tool-action='1']");
-const resetButton = () => window.document.querySelector(
-  "#gallery-info .holaf-infopane-actions--footer [data-gallery-reset-action='1']");
+// REFONTE (parité galerie ComfyUI) : les actions ne vivent plus dans le panneau
+// d'infos de droite — elles sont dans le bloc « Actions » de la COLONNE DE
+// GAUCHE et se ciblent par leur ID (plus de repérage par position).
+const actionButtons = () => Array.from(
+  window.document.querySelectorAll("#gallery-actions button"));
+const toolButton = () => byId("gallery-action-edit");
+const resetButton = () => byId("gallery-action-reset-edits");
 window.confirm = () => true;
 
 // La surveillance est pilotée À LA MAIN dans les tests (tick explicite) : on
@@ -365,15 +372,20 @@ console.log("0. Câblage statique");
     "l'iframe porte le sandbox attendu (same-origin obligatoire pour l'API JS)");
   ok(INDEX_HTML.indexOf("/api/media/") === -1 || INDEX_HTML.indexOf("/export") === -1,
     "aucune URL /export dans le HTML de l'outil");
-  ok(APP_GALLERY.indexOf("id: 'minipaint'") !== -1, "l'action du panneau d'infos est 'minipaint'");
-  ok(APP_GALLERY.indexOf("id: 'reset-edits'") !== -1,
-    "l'action « Réinitialiser les modifications » existe dans le panneau");
+  ok(INDEX_HTML.indexOf('id="gallery-action-edit"') !== -1,
+    "le bouton « Éditer » (outil externe) vit dans le bloc Actions de gauche");
+  ok(INDEX_HTML.indexOf('id="gallery-action-reset-edits"') !== -1,
+    "le bouton « Réinitialiser l'édition » vit dans le bloc Actions de gauche");
+  ok(APP_GALLERY.indexOf("id: 'minipaint'") === -1,
+    "plus AUCUNE action de panneau d'infos (le pied du panneau est vide)");
+  ok(APP_GALLERY.indexOf("id: 'reset-edits'") === -1,
+    "plus AUCUNE action de panneau d'infos (reset-edits)");
   ok(!/id:\s*'edit'/.test(APP_GALLERY), "U8 : l'action 'edit' a DISPARU des actions du panneau");
   ok(APP_GALLERY.indexOf("label: '✎ Éditer'") === -1, "U8 : plus de libellé « ✎ Éditer »");
   ok(APP_GALLERY.indexOf("Envoyer vers l'outil") === -1,
     "le libellé long « Envoyer vers l'outil » a DISPARU de la source");
-  ok(APP_GALLERY.indexOf("label: 'Éditer'") !== -1,
-    "l'action outil porte le libellé COURT « Éditer »");
+  ok(/INDEX_HTML[\s\S]*|>Éditer</.test(INDEX_HTML) && INDEX_HTML.indexOf('>Éditer<') !== -1,
+    "l'action outil porte le libellé COURT « Éditer » (bouton du bloc Actions)");
   ok(APP_GALLERY.indexOf("galleryDownloadUrl") !== -1, "l'URL source passe par galleryDownloadUrl");
   ok(APP_GALLERY.indexOf("window.open(") !== -1, "l'outil s'ouvre par window.open (nouvelle fenêtre)");
   // V1 : plus AUCUN appel au flux d'upload dérivé (init/chunk/complete).
@@ -391,16 +403,16 @@ await settle(24);
 {
   await selectItem(1);
   const btn = toolButton();
-  ok(!!btn, "bouton présent dans le panneau d'infos");
+  ok(!!btn, "bouton présent dans le bloc Actions de gauche");
   eq(btn.disabled, false, "ACTIF sur une image");
   eq(btn.textContent.trim(), "Éditer", "libellé COURT de l'action outil = « Éditer »");
-  eq(footerButtons()[0], btn, "l'action « Éditer » reste l'action d'INDEX 0 du pied");
-  eq(btn.getAttribute("data-gallery-tool-enabled"), "1", "état exposé");
+  eq(byId("gallery-action-edit"), btn, "l'action « Éditer » a un ID stable dans le bloc Actions");
+  eq(btn.getAttribute("data-gallery-action") !== null, true, "bouton d'action (data-gallery-action)");
   ok(/jamais écrasé/i.test(btn.title), "title explique (« l'original n'est jamais écrasé ») : " + btn.title);
   ok(/^Éditer — /.test(btn.getAttribute("aria-label") || ""),
     "aria-label explicité (préfixe du libellé court) : " + btn.getAttribute("aria-label"));
-  eq(footerButtons().filter((b) => /Éditer/.test(b.textContent)).length, 1,
-    "un seul bouton « Éditer » dans le pied du panneau (l'action outil)");
+  eq(actionButtons().filter((b) => /Éditer/.test(b.textContent)).length, 1,
+    "un seul bouton « Éditer » dans le bloc Actions (l'action outil)");
 }
 
 /* ══ 2. Vidéo : désactivé ET expliqué (U2) ════════════════════════════════ */
@@ -461,11 +473,10 @@ console.log("4. « Réinitialiser les modifications » : désactivée+expliquée
 {
   await selectItem(1);
   const btn = resetButton();
-  ok(!!btn, "action « Réinitialiser les modifications » présente dans le panneau");
+  ok(!!btn, "bouton « Réinitialiser l'édition » présent dans le bloc Actions de gauche");
   eq(btn.disabled, true, "V5 : DÉSACTIVÉE quand le média n'a aucune édition");
-  eq(btn.getAttribute("data-gallery-reset-enabled"), "0", "état exposé (0)");
   ok(/rien à réinitialiser/i.test(btn.title), "title dit POURQUOI : " + btn.title);
-  ok(/^Réinitialiser les modifications — /.test(btn.getAttribute("aria-label") || ""),
+  ok(/^Réinitialiser l'édition — /.test(btn.getAttribute("aria-label") || ""),
     "aria-label explicité : " + btn.getAttribute("aria-label"));
   eq(AppGallery.resetAvailability({ id: 1, has_edits: false }).enabled, false,
     "disponibilité : aucune édition → refusée");
@@ -565,8 +576,8 @@ console.log("6. on_save : PUT /api/media/<id>/edition, item rafraîchi, AUCUN no
   // Le panneau d'infos suit : « Réinitialiser » devient ACTIF.
   await selectItem(1);
   const rbtn = resetButton();
-  eq(rbtn.disabled, false, "« Réinitialiser les modifications » devient ACTIVE");
-  eq(rbtn.getAttribute("data-gallery-reset-enabled"), "1", "état exposé (1)");
+  eq(rbtn.disabled, false, "« Réinitialiser l'édition » devient ACTIVE");
+  eq(rbtn.getAttribute("data-gallery-action") !== null, true, "bouton d'action (data-gallery-action)");
   ok(/revenir à l'image d'origine/i.test(rbtn.title),
     "title explique ce que fait la réinitialisation : " + rbtn.title);
   ok(/Version éditée/.test(AppGallery.editionStatusLabel({ has_edits: true, has_edition: true })),

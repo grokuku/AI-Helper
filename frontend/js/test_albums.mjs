@@ -446,7 +446,10 @@ console.log("2. Bouton « Créer un album » (barre d'actions)");
 
   state.grid.selection.clear();
   await settle();
-  ok(bar.classList.contains("hidden"), "0 sélection → barre d'actions masquée");
+  // REFONTE (parité galerie ComfyUI) : le bloc « Actions » reste TOUJOURS
+  // visible ; sans sélection ses boutons sont DÉSACTIVÉS (plus jamais masqué).
+  ok(!bar.classList.contains("hidden"), "0 sélection → bloc Actions visible (boutons grisés)");
+  eq(btn.disabled, true, "0 sélection → bouton créer DÉSACTIVÉ (jamais actif à vide)");
 
   state.grid.selection.set([1]);
   await settle();

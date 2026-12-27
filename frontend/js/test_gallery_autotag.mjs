@@ -253,8 +253,29 @@ eq(state.selectionIds.length, 2, "2 médias sélectionnés");
   ok(newCalls.every((c) => c.body && c.body.preset_id === 10), "payload {preset_id} correct");
   eq(state.lastAutoTagRequest.preset_id, 10, "observable lastAutoTagRequest.preset_id");
   eq(state.lastAutoTagRequest.ids.join(","), "1,2", "observable lastAutoTagRequest.ids");
-  eq(byId("gallery-action-auto-tag").disabled, false, "bouton réactivé après exécution");
+  // APRÈS : le rechargement qui suit la boucle VIDE la sélection (galleryReload
+  // → galleryClearSelection) — le bloc « Actions » suit la sélection : le
+  // bouton redevient donc DÉSACTIVÉ, et il DIT pourquoi. (Le verrou « auto-tag
+  // en cours » est bien retombé : cf. state.autoTagRunning.)
+  eq(state.autoTagRunning, false, "le verrou « auto-tag en cours » est retombé");
+  eq(byId("gallery-action-auto-tag").disabled, true,
+    "sélection vidée par le rechargement → bouton de nouveau DÉSACTIVÉ");
+  ok(/sélection/i.test(byId("gallery-action-auto-tag").title || ""),
+    "bouton désactivé EXPLIQUÉ (title) : " + byId("gallery-action-auto-tag").title);
   ok(byId("gallery-autotag-progress").textContent.indexOf("/2") !== -1, "progression finale n/total");
+}
+
+/* ═══ 3bis. Le bloc « Actions » suit la sélection (jamais actif à vide) ═══ */
+console.log("3bis. Bloc « Actions » : désactivé et expliqué sans sélection");
+{
+  AppGallery.clearSelection();
+  await settle();
+  const btn = byId("gallery-action-auto-tag");
+  eq(btn.disabled, true, "sans sélection, « Auto-tag (IA) » est DÉSACTIVÉ");
+  await selectFirst(1);
+  await settle();
+  eq(byId("gallery-action-auto-tag").disabled, false,
+    "dès 1 média sélectionné, « Auto-tag (IA) » est ACTIF");
 }
 
 /* ═══ 4. Récap final (toast) ═════════════════════════════════════════════ */

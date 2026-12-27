@@ -135,9 +135,15 @@ const dom = new JSDOM(`<!doctype html><html><body>
     <div id="gallery-empty" class="hidden"></div>
     <div id="gallery-error" class="hidden"></div>
     <aside id="gallery-info"></aside>
-    <div id="gallery-actions" class="hidden">
+    <div id="gallery-actions">
       <span id="gallery-actions-label"></span>
-      <button type="button" id="gallery-action-download">⤓ Télécharger</button>
+      <button type="button" id="gallery-action-favorite" data-gallery-action>★ Favori</button>
+      <button type="button" id="gallery-action-tags" data-gallery-action>🏷 Tags</button>
+      <button type="button" id="gallery-action-delete" data-gallery-action>🗑 Supprimer</button>
+      <button type="button" id="gallery-action-edit" data-gallery-action>Éditer</button>
+      <button type="button" id="gallery-action-reset-edits" data-gallery-action>Réinitialiser l'édition</button>
+      <button type="button" id="gallery-action-export" data-gallery-action>⤓ Exporter…</button>
+      <button type="button" id="gallery-action-reset-filters">Réinitialiser</button>
     </div>
     <button type="button" id="gallery-action-regenerate-thumbs">⟳ Regen miniatures</button>
     <footer id="gallery-statusbar">
@@ -438,15 +444,17 @@ function eq(a, b, msg) {
 }
 const settle = async (times = 16) => { for (let i = 0; i < times; i++) await new Promise((r) => setTimeout(r, 0)); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const footerButtons = () => Array.from(
+// REFONTE (parité galerie ComfyUI) : le panneau d'infos de droite ne porte PLUS
+// aucune action — les actions vivent dans le bloc « Actions » de la COLONNE DE
+// GAUCHE et se ciblent par leur ID (plus de repérage par position).
+const actionButton = (id) => window.document.getElementById(id);
+const infoPaneActionButtons = () => Array.from(
   window.document.querySelectorAll("#gallery-info .holaf-infopane-actions--footer .holaf-infopane-button"));
-// U8 : l'ancien bouton « Éditer » de l'éditeur `.edt` (dormant) a DISPARU du
-// pied du panneau. Le libellé court « Éditer » appartient désormais à l'action
-// OUTIL EXTERNE (index 0), repérée par ATTRIBUT (data-gallery-tool-action).
-const editButtons = () => footerButtons().filter((b) => /Éditer/.test(b.textContent));
-// Le bouton de l'outil EXTERNE est repéré par ATTRIBUT (jamais par son texte).
-const toolButton = () => window.document.querySelector(
-  "#gallery-info .holaf-infopane-actions--footer [data-gallery-tool-action='1']");
+// U8 : l'ancien bouton « Éditer » de l'éditeur `.edt` (dormant) a DISPARU.
+// Le libellé court « Éditer » appartient à l'action OUTIL EXTERNE (bloc Actions).
+const editButtons = () => Array.from(
+  window.document.querySelectorAll("#gallery-actions button")).filter((b) => /Éditer/.test(b.textContent));
+const toolButton = () => actionButton("gallery-action-edit");
 const byId = (id) => window.document.getElementById(id);
 
 // jsdom n'implémente pas URL.createObjectURL : on l'instrumente pour vérifier
@@ -498,21 +506,22 @@ await settle(24);
 {
   await selectItem(1);
   const btn = toolButton();
-  ok(!!btn, "bouton « Éditer » (outil externe) présent dans le panneau d'infos");
+  ok(!!btn, "bouton « Éditer » (outil externe) présent dans le bloc Actions de gauche");
   eq(btn.disabled, false, "ACTIF sur une image (l'original n'est jamais écrasé)");
   ok(/jamais écrasé/i.test(btn.title), "title explique l'état (title=" + btn.title + ")");
-  eq(btn.getAttribute("data-gallery-tool-action"), "1",
-    "le bouton est repérable par ATTRIBUT (data-gallery-tool-action), jamais par son texte");
-  eq(btn.getAttribute("data-gallery-tool-enabled"), "1", "état exposé (data-gallery-tool-enabled)");
+  eq(btn.getAttribute("data-gallery-action") !== null, true,
+    "le bouton est repérable par son ID (gallery-action-edit) + data-gallery-action");
+  eq(infoPaneActionButtons().length, 0,
+    "le panneau d'infos n'a AUCUNE action (ni pied, ni bouton)");
   const av = AppGallery.toolAvailability(items[0]);
   eq(av.enabled, true, "disponibilité : image + capacités minipaint → actif");
   eq(!!AppGallery.toolCapability(), true, "capacités de l'outil chargées depuis /export/capabilities");
   // U8 : l'ancien bouton « Éditer » de l'éditeur dormant a DISPARU ; le seul
-  // bouton « Éditer » est l'action OUTIL EXTERNE (libellé court, index 0).
+  // bouton « Éditer » est l'action OUTIL EXTERNE du bloc Actions.
   eq(btn.textContent.trim(), "Éditer", "libellé COURT de l'action outil = « Éditer »");
-  eq(editButtons().length, 1, "un seul bouton « Éditer » dans le pied du panneau");
+  eq(editButtons().length, 1, "un seul bouton « Éditer » dans la galerie");
   ok(editButtons()[0] === btn,
-    "le bouton « Éditer » est bien l'action OUTIL EXTERNE (data-gallery-tool-action)");
+    "le bouton « Éditer » est bien l'action OUTIL EXTERNE (gallery-action-edit)");
   ok(!/id:\s*'edit'/.test(APP_GALLERY),
     "U8 : l'action 'edit' (ancien éditeur dormant) reste absente du panneau");
 }

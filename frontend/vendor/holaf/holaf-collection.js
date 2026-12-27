@@ -1,5 +1,5 @@
 /* ═══════════════════════════════════════════════════════════════════════════
- * Holaf UI — Brique HolafCollection · version 0.2.0
+ * Holaf UI — Brique HolafCollection · version 0.2.1
  * ─────────────────────────────────────────────────────────────────────────────
  * Cœur de DONNÉES PUR (sans DOM, sans CSS) pour une liste paginée
  * virtualisée : tableau creux (« sparse ») + cache de fenêtres alignées sur la
@@ -74,7 +74,7 @@
  * charge via <script type="module"> ou `import { HolafCollection }`.
  * ═════════════════════════════════════════════════════════════════════════ */
 
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 
 /**
  * Au-delà de ce nombre de suppressions dans un delta, ré-ancrer les index
@@ -182,6 +182,14 @@ class HolafCollection {
         this._loading = new Map();         // start -> AbortController
         this._loadingPromises = new Map(); // start -> Promise
         this._listeners = new Map();       // evt -> Set<fn>
+
+        // 0.2.1 — mémoïsation de `_loadedPrefixEnd()`. Sans elle, le parcours
+        // du tableau était O(n) à CHAQUE frame en mode `append`
+        // (missingStarts() l'appelle sur chaque rendu). La mémo est indexée
+        // sur (tableau, longueur, compteur de mutation interne) : toute
+        // écriture interne passe par `_touch()`.
+        this._memoPrefixEnd = { arr: null, len: -1, gen: -1, value: 0 };
+        this._gen = 0;
     }
 
     // ── Accesseurs ──────────────────────────────────────────────────────────
@@ -273,6 +281,7 @@ class HolafCollection {
         for (let i = 0; i < list.length; i++) this._images[from + i] = list[i];
         this._images.length = Math.max(this._images.length, from + list.length);
         this._loaded.add(from);
+        this._touch();
         return this;
     }
 
@@ -286,6 +295,7 @@ class HolafCollection {
         if (!Array.isArray(state.images)) state.images = [];
         this._images = state.images;
         if (typeof state.totalCount === 'number') this._total = state.totalCount;
+        this._touch();
         return this;
     }
 
@@ -297,16 +307,43 @@ class HolafCollection {
      * frontière valable du mode « append » — `_images.length` (longueur du
      * tableau creux) ne dit rien de l'étendue réellement chargée dès qu'il
      * contient un trou.
+     *
+     * 0.2.1 : RÉSULTAT MÉMOÏSÉ (indexé sur tableau + longueur + génération
+     * de mutation interne) — le parcours complet n'a lieu qu'une fois par
+     * modification du tableau, pas à chaque `missingStarts()`.
      * @returns {number} index qui suit le dernier item de la plage (0 si vide).
      */
     _loadedPrefixEnd() {
         const imgs = this._images;
+        const memo = this._memoPrefixEnd;
+        if (memo && memo.arr === imgs && memo.len === imgs.length && memo.gen === this._gen) {
+            return memo.value;
+        }
         let first = 0;
         while (first < imgs.length && imgs[first] === undefined) first++;
-        if (first >= imgs.length) return 0;
-        let end = first;
-        while (end < imgs.length && imgs[end] !== undefined) end++;
-        return end;
+        let value = 0;
+        if (first < imgs.length) {
+            let end = first;
+            while (end < imgs.length && imgs[end] !== undefined) end++;
+            value = end;
+        }
+        if (memo) {
+            memo.arr = imgs;
+            memo.len = imgs.length;
+            memo.gen = this._gen;
+            memo.value = value;
+        }
+        return value;
+    }
+
+    /**
+     * Marque un changement de contenu (invalide les mémoïsations). Appelé
+     * après toute écriture dans `_images`.
+     * @private
+     */
+    _touch() {
+        this._gen++;
+        return this;
     }
 
     /**
@@ -596,6 +633,7 @@ class HolafCollection {
         if (oldImages.length > extent) oldImages.length = extent;
         for (let i = 0; i < extent; i++) oldImages[i] = shifted[i];
 
+        this._touch();
         this._setTotal(newTotal);
         return n;
     }
@@ -649,6 +687,7 @@ class HolafCollection {
         if (oldImages.length > extent) oldImages.length = extent;
         for (let i = 0; i < extent; i++) oldImages[i] = next[i];
 
+        this._touch();
         this._setTotal(newTotal);
         return remove.size;
     }
@@ -696,6 +735,7 @@ class HolafCollection {
     reset() {
         this.resetWindowCache();
         this._images.length = 0;
+        this._touch();
         this._setTotal(0);
         return this;
     }
