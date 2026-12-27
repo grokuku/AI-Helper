@@ -211,7 +211,9 @@ const dom = new JSDOM(`<!doctype html><html><body>
     <div id="gallery-actions" class="hidden">
       <span id="gallery-actions-label"></span>
       <button type="button" id="gallery-action-download">⤓ Télécharger</button>
+      <button type="button" id="gallery-export-open-bar">⤓ Exporter…</button>
     </div>
+    <button type="button" id="gallery-zoom-download" title="Télécharger">⤓</button>
     ${TEMPLATE_HTML}
   </div>
 </body></html>`, { pretendToBeVisual: true, url: "http://localhost/" });
@@ -577,5 +579,174 @@ eq(AppGallery.exportCapabilitiesUrl(), "/api/media/export/capabilities",
   "URL des capacités exposée telle quelle");
 eq(fetchCalls.filter((u) => u.indexOf("/export/capabilities") !== -1).length, 1,
   "capacités chargées UNE seule fois (cache de session)");
+
+/* ══ 11. Le CHOIX DU FORMAT est accessible, et la conversion N'EST JAMAIS
+      SILENCIEUSE : action du panneau d'infos, bouton de la barre de sélection,
+      libellés/tooltips véridiques partout (panneau, barre, vue zoom, tuiles). ══ */
+console.log("11. Accès au choix du format + libellés véridiques (aucune conversion silencieuse)");
+{
+  const footer = () => Array.prototype.slice.call(
+    window.document.querySelectorAll("#gallery-info .holaf-infopane-actions--footer .holaf-infopane-button"));
+  const paneExportBtn = () => window.document.querySelector(
+    "#gallery-info .holaf-infopane-actions--footer [data-gallery-export-action='1']");
+  const paneDownloadBtn = () => window.document.querySelector(
+    "#gallery-info .holaf-infopane-actions--footer [data-gallery-download-action='1']");
+  const bulkBtn = () => window.document.getElementById("gallery-action-download");
+  const zoomBtn = () => window.document.getElementById("gallery-zoom-download");
+
+  // 0) État connu : original, une sélection, panneau d'infos affiché.
+  AppGallery.setExportFormat("");
+  state.grid.selection.set([1]);
+  await settle();
+  await state.infoPane.show(mediaItems[0]);
+  await settle(16);
+
+  // 1) Y1 : l'action « Exporter… » existe dans le PIED du panneau d'infos,
+  //    en DERNIÈRE position (les index 0/1 restent outil + réinitialisation).
+  const btns = footer();
+  ok(btns.length >= 6, "prérequis : le pied du panneau exposes ses actions (" + btns.length + ")");
+  eq(btns.filter((b) => b.textContent.trim() === "Exporter…").length, 1,
+    "Y1 : une seule action « Exporter… » dans le panneau d'infos");
+  eq(btns[btns.length - 1].textContent.trim(), "Exporter…",
+    "Y1 : « Exporter… » est la DERNIÈRE action du pied (index stable)");
+  ok(!!paneExportBtn(), "Y1 : le bouton d'export est marqué `data-gallery-export-action`");
+  eq(paneExportBtn().disabled, false, "avec un média affiché, « Exporter… » est ACTIF");
+  eq(paneExportBtn().getAttribute("data-gallery-export-enabled"), "1", "état actif marqué");
+  eq(paneExportBtn().title, "Choisir le format d'export (PNG / JPG / WEBP / TIFF)",
+    "l'action ANNONCE ce qu'elle ouvre (title)");
+  ok(paneExportBtn().getAttribute("aria-label").indexOf("Exporter…") === 0,
+    "aria-label de l'action d'export");
+
+  // 2) Y5 : sans média affiché, l'action est DÉSACTIVÉE ET EXPLIQUÉE (jamais
+  //    de bouton mort). On interroge l'action telle que la brique la consomme.
+  {
+    const actions = (state.infoPane && state.infoPane._actions) || [];
+    const exp = actions.filter((a) => a && a.id === "exporter")[0] || null;
+    ok(!!exp, "action `exporter` déclarée dans le panneau d'infos");
+    eq(exp.isEnabled(null), false, "Y5 : isEnabled(null) = false (bouton DÉSACTIVÉ sans média)");
+    eq(exp.isEnabled(undefined), false, "Y5 : isEnabled(undefined) = false");
+    ok(state.lastExportAvailability && state.lastExportAvailability.enabled === false,
+      "Y5 : la disponibilité évaluée est mémorisée (pour le title/aria-label)");
+    ok(!!(state.lastExportAvailability && state.lastExportAvailability.reason),
+      "Y5 : un bouton désactivé n'est JAMAIS muet (raison non vide)");
+    eq(AppGallery.exportActionAvailability(null).enabled, false,
+      "helper : aucun média → indisponible");
+    eq(AppGallery.exportActionAvailability(IMG).enabled, true, "helper : média affiché → disponible");
+    eq(exp.isEnabled(IMG), true, "isEnabled(média) = true (bouton actif)");
+    ok(typeof exp.run === "function", "action `exporter` : `run` branché");
+    // Re-rendu pour rétablir l'état du bouton (l'appel ci-dessus l'a évalué à vide).
+    await state.infoPane.show(mediaItems[0]);
+    await settle(16);
+    eq(paneExportBtn().disabled, false, "bouton d'export réactivé après réaffichage du média");
+  }
+
+  // 3) Clic sur l'action du PANNEAU → modale ouverte (Y1).
+  paneExportBtn().click();
+  await settle(16);
+  ok(!!modalRoot(), "Y1 : l'action « Exporter… » du panneau OUVRE la modale d'export");
+  ok(modalRoot().textContent.indexOf("Ajouter à la file d'export") !== -1,
+    "c'est bien la modale d'export (bouton de validation)");
+  ok(radios().length === htmlOptions.length, "la modale expose les radios de format");
+  modalBtn("Annuler").click();
+  await settle(16);
+  ok(!modalRoot(), "la modale se referme (Annuler)");
+
+  // 4) Y2 : le bouton « ⤓ Exporter… » de la BARRE DE SÉLECTION ouvre la MÊME
+  //    modale. Le handler vient du HTML (onclick inline) : on le résout contre
+  //    le GLOBAL que la page expose (script classique), comme le navigateur.
+  {
+    const barTag = (INDEX_HTML.match(/<button[^>]*id="gallery-export-open-bar"[^>]*>/) || [""])[0];
+    ok(barTag.length > 0, "Y2 : bouton #gallery-export-open-bar présent dans index.html");
+    const onclickCode = (barTag.match(/onclick="([^"]+)"/) || [])[1] || "";
+    eq(onclickCode, "galleryOpenExportModal()",
+      "Y2 : le bouton de la barre appelle bien galleryOpenExportModal()");
+    ok(/^\s*function galleryOpenExportModal\(/m.test(APP_GALLERY),
+      "Y2 : galleryOpenExportModal est une fonction GLOBALE (résolue par l'onclick)");
+    const bar = window.document.getElementById("gallery-export-open-bar");
+    globalThis.galleryOpenExportModal = AppGallery.openExportModal;
+    bar.addEventListener("click", new Function(onclickCode));
+    bar.click();
+    await settle(16);
+    ok(!!modalRoot(), "Y2 : le bouton de la barre de sélection OUVRE la modale d'export");
+    modalBtn("Annuler").click();
+    await settle(16);
+  }
+
+  // 5) Y3 : les libellés/tooltips DISENT le format réellement produit — plus
+  //    aucune conversion silencieuse (même règle que l'export groupé).
+  eq(AppGallery.downloadLabel(), "Télécharger",
+    "sans préférence : libellé inchangé (« Télécharger »)");
+  eq(paneDownloadBtn().textContent, "Télécharger", "panneau d'infos : « Télécharger » (original)");
+  eq(bulkBtn().textContent.trim(), "⤓ Télécharger", "barre de sélection : « ⤓ Télécharger » (original)");
+  ok(zoomBtn().title.indexOf("aucune conversion") !== -1,
+    "vue zoom : le title dit que c'est l'original (aucune conversion)");
+  ok(paneDownloadBtn().title.indexOf("aucune conversion") !== -1,
+    "panneau d'infos : le title dit que c'est l'original");
+
+  AppGallery.setExportFormat("jpg");
+  await settle();
+  eq(AppGallery.downloadLabel(), "Télécharger en JPG",
+    "format actif : downloadLabel() dit le format");
+  ok(AppGallery.downloadTitle().indexOf("Télécharger en JPG") === 0,
+    "format actif : downloadTitle() dit le format");
+  ok(paneDownloadBtn().textContent.indexOf("Télécharger en JPG") !== -1,
+    "Y3 : panneau d'infos → « Télécharger en JPG » (plus de conversion silencieuse)");
+  ok(paneDownloadBtn().title.indexOf("JPG") !== -1,
+    "Y3 : panneau d'infos : le title dit aussi le format");
+  ok(bulkBtn().textContent.indexOf("Télécharger en JPG") !== -1,
+    "Y3 : barre de sélection → « ⤓ Télécharger en JPG »");
+  ok(String(zoomBtn().title).indexOf("Télécharger en JPG") !== -1,
+    "Y3 : vue zoom → title « Télécharger en JPG… »");
+  eq(zoomBtn().getAttribute("aria-label"), "Télécharger en JPG",
+    "vue zoom : aria-label = libellé (le glyphe ⤓ ne change pas)");
+  eq(zoomBtn().textContent, "⤓", "le glyphe de la vue zoom est inchangé");
+  {
+    const tileDl = window.document.querySelector('#gallery-grid [data-holaf-action="download"]');
+    ok(!!tileDl, "prérequis : action ⤓ d'une tuile");
+    ok(String(tileDl.title).indexOf("Télécharger en JPG") !== -1,
+      "Y3 : tuile → le titre de l'action ⤓ dit le format");
+    eq(tileDl.getAttribute("aria-label"), AppGallery.downloadTitle(),
+      "tuile : aria-label aligné sur le title");
+  }
+  // Retour à l'original : les libellés redeviennent neutres (aucune trace).
+  AppGallery.setExportFormat("");
+  await settle();
+  eq(paneDownloadBtn().textContent, "Télécharger", "retour à l'original : libellé neutre");
+  eq(bulkBtn().textContent.trim(), "⤓ Télécharger", "retour à l'original : barre neutre");
+  eq(zoomBtn().getAttribute("aria-label"), "Télécharger", "retour à l'original : vue zoom neutre");
+  eq(AppGallery.downloadLabel(), "Télécharger", "retour à l'original : downloadLabel() neutre");
+
+  // 6) Cible SANS IMAGE (vidéo seule) : la modale le DIT au lieu de promettre
+  //    une conversion qui n'aura pas lieu (le backend ne convertit pas la vidéo).
+  AppGallery.setExportFormat("jpg");
+  state.grid.selection.clear();
+  await settle();
+  await state.infoPane.show(mediaItems[2]);          // c.mp4 (vidéo)
+  await settle(16);
+  const ctrl3 = AppGallery.openExportModal();
+  ok(!!ctrl3, "modale ouverte sur une vidéo");
+  await settle(16);
+  const hintEl = () => window.document.getElementById("gallery-export-hint");
+  ok(hintEl().textContent.indexOf("Aucune image") !== -1,
+    "cible vidéo seule : la modale DIT qu'aucune conversion n'aura lieu");
+  ok(hintEl().textContent.indexOf("JPEG") === -1 && hintEl().textContent.indexOf("JPG") !== -1,
+    "l'aide nomme quand même le format qui ne s'applique pas");
+  ok(radios().some((r) => r.value === "jpg"), "les radios restent proposées (le backend gère le repli)");
+  modalBtn("Annuler").click();
+  await settle(16);
+  // Cible MIXTE (image + vidéo) : la phrase historique reste vraie.
+  state.grid.selection.set([1, 3]);
+  await settle();
+  const ctrl4 = AppGallery.openExportModal();
+  ok(!!ctrl4, "modale ouverte sur une sélection mixte");
+  await settle(16);
+  ok(hintEl().textContent.indexOf("Images reconverties en JPG") !== -1,
+    "cible mixte : « Images reconverties en JPG ; vidéos et audio … »");
+  modalBtn("Annuler").click();
+  await settle(16);
+  AppGallery.setExportFormat("");
+  state.grid.selection.clear();
+  await settle();
+}
 
 console.log("\n\u2705 test_gallery_export : " + n + " assertions PASSENT");

@@ -816,6 +816,8 @@ var galleryState = {
   lastToolAvailability: null,
   // Dernière disponibilité évaluée pour « Réinitialiser les modifications ».
   lastResetAvailability: null,
+  // Dernière disponibilité évaluée pour « Exporter… » (modale de format).
+  lastExportAvailability: null,
   // Période de surveillance de la fenêtre d'édition (surchargeable en test).
   minipaintWatchMs: GALLERY_MINIPAINT_WATCH_MS,
   // Délai entre deux tentatives d'aperçu (surchargeable en test headless).
@@ -1395,6 +1397,22 @@ function galleryInit() {
         isEnabled: function (item) { return !!(item && item.has_workflow); },
         run: function (item) { return galleryDownloadWorkflowJson(item); },
       },
+      // CHOIX DU FORMAT D'EXPORT (modale) : ouvre la modale « Format du fichier »
+      // depuis le panneau d'infos — le choix de format n'est plus enterré en bas
+      // de la colonne de gauche. JAMAIS de bouton mort : désactivé ET EXPLIQUÉ
+      // quand aucun média n'est affiché (title + aria-label posés après rendu).
+      // Dernière action : INDEX 5 (les index 0 et 1 restent ceux de l'outil et
+      // de la réinitialisation).
+      {
+        id: 'exporter',
+        label: GALLERY_EXPORT_ACTION_LABEL,
+        isEnabled: function (item) {
+          var av = galleryExportActionAvailability(item);
+          galleryScheduleExportActionHint(av);
+          return av.enabled;
+        },
+        run: function () { return galleryOpenExportModal(); },
+      },
     ],
     labels: {
       copy: 'Copier',
@@ -1834,8 +1852,9 @@ function galleryCellRenderer() {
       var actions = document.createElement('div');
       actions.className = 'gallery-cell-actions';
       // Titre HONNÊTE : le fichier livré respecte le format d'export choisi
-      // dans la barre (et non forcément l'original).
-      actions.appendChild(makeAction('download', '⤓', "Télécharger (format d'export de la galerie)"));
+      // dans la barre (et non forcément l'original) — le titre DIT le format
+      // réellement produit dès qu'une préférence est active.
+      actions.appendChild(makeAction('download', '⤓', galleryDownloadTitle()));
       actions.appendChild(makeAction('delete', '🗑', 'Mettre à la corbeille'));
       actions.appendChild(makeAction('restore', '♻', 'Restaurer'));
       actions.appendChild(makeAction('purge', '✖', 'Supprimer définitivement'));
@@ -1928,6 +1947,9 @@ function galleryCellRenderer() {
       gallerySetActionVisibility(el, 'delete', !trashed);
       gallerySetActionVisibility(el, 'restore', trashed);
       gallerySetActionVisibility(el, 'purge', trashed);
+      // Action ⤓ : son titre dit le FORMAT réellement téléchargé (recalculé à
+      // chaque (re)liaison — la préférence d'export a pu changer entre-temps).
+      galleryCellApplyDownloadTitle(el);
 
       var img = el._gImg;
 
@@ -4869,6 +4891,102 @@ function galleryExportAppliesTo(item, fmt) {
   return !!item && item.kind === 'image' && galleryNormalizeExportFormat(fmt) !== '';
 }
 
+/**
+ * Libellé VÉRIDIQUE d'un bouton « Télécharger » unitaire (panneau d'infos, vue
+ * zoom, action rapide de tuile) : dès qu'une préférence d'export est active, le
+ * bouton DIT le format réellement produit — la conversion n'est JAMAIS
+ * silencieuse. Sans préférence : « Télécharger » (original, inchangé).
+ * PUR (l'état est passé en paramètre implicite : `galleryState.exportFormat`),
+ * liste fermée de libellés, même règle que le bouton d'export groupé.
+ * @returns {string}
+ */
+function galleryDownloadLabel() {
+  var fmt = galleryNormalizeExportFormat(galleryState.exportFormat);
+  return fmt ? ('Télécharger en ' + galleryExportFormatLabel(fmt)) : 'Télécharger';
+}
+
+/**
+ * Explication (title / aria-label) qui ACCOMPAGNE le libellé ci-dessus : elle
+ * dit aussi ce que deviennent les vidéos et l'audio (jamais convertis, aucune
+ * enveloppe de transcodage côté backend).
+ * @returns {string}
+ */
+function galleryDownloadTitle() {
+  var fmt = galleryNormalizeExportFormat(galleryState.exportFormat);
+  if (!fmt) return 'Télécharger l\'original (aucune conversion)';
+  return 'Télécharger en ' + galleryExportFormatLabel(fmt)
+    + ' (vidéos et audio dans leur format d\'origine)';
+}
+
+/**
+ * Applique le libellé + l'explication VÉRIDIQUES du bouton « Télécharger » à
+ * TOUS les emplacements qui téléchargent un média : barre de sélection,
+ * panneau d'infos, bouton ⤓ de la vue zoom, action rapide ⤓ des tuiles. Appelé
+ * (1) après chaque rendu du panneau d'infos et (2) à chaque changement de
+ * préférence d'export → l'écran dit toujours ce qui va être produit.
+ * Aucune écriture HTML : `textContent`, `title` et `aria-label` seulement.
+ */
+function galleryApplyDownloadFormatLabels() {
+  var label = galleryDownloadLabel();
+  var title = galleryDownloadTitle();
+  var fmt = galleryNormalizeExportFormat(galleryState.exportFormat);
+
+  // 1) BARRE DE SÉLECTION (#gallery-action-download) : libellé + explication
+  //    propres à une SÉLECTION (téléchargements multiples, sans ZIP).
+  var bulkBtn = galleryById('gallery-action-download');
+  if (bulkBtn) {
+    bulkBtn.textContent = '\u2913 ' + label;
+    bulkBtn.title = fmt
+      ? ('Télécharger la sélection (images converties en ' + galleryExportFormatLabel(fmt)
+         + ', autres types dans leur format d\'origine)')
+      : 'Télécharger les originaux sélectionnés';
+  }
+
+  // 2) PANNEAU D'INFOS : bouton marqué par POSITION lors du rendu
+  //    (`data-gallery-download-action`, posé par galleryApplyToolActionHint).
+  var paneBtn = null;
+  try {
+    paneBtn = document.querySelector(
+      '#gallery-info .holaf-infopane-actions--footer [data-gallery-download-action=\'1\']');
+  } catch (e) { paneBtn = null; }
+  if (paneBtn) {
+    paneBtn.textContent = label;
+    paneBtn.title = title;
+    paneBtn.setAttribute('aria-label', title);
+  }
+
+  // 3) VUE ZOOM : le glyphe ⤓ reste, le title / aria-label disent le format.
+  var zoomBtn = null;
+  try { zoomBtn = document.querySelector('#gallery-zoom-download'); } catch (e) { zoomBtn = null; }
+  if (zoomBtn) {
+    zoomBtn.title = title;
+    zoomBtn.setAttribute('aria-label', label);
+  }
+
+  // 4) TUILES : l'action rapide ⤓ (data-holaf-action) — même vérité, sans
+  //    re-rendre la grille virtualisée (les cellules déjà montées sont mises à
+  //    jour sur place ; les suivantes naissent avec le bon titre).
+  var tiles = null;
+  try { tiles = document.querySelectorAll('#gallery-grid [data-holaf-action="download"]'); } catch (e) { tiles = null; }
+  if (tiles) {
+    for (var i = 0; i < tiles.length; i++) {
+      tiles[i].title = title;
+      tiles[i].setAttribute('aria-label', title);
+    }
+  }
+}
+
+/** Applique le titre ⤓ à la cellule (re)liée (create ET update de la cellule). */
+function galleryCellApplyDownloadTitle(el) {
+  if (!el || !el._gActions) return;
+  var b = null;
+  try { b = el._gActions.querySelector('[data-holaf-action="download"]'); } catch (e) { b = null; }
+  if (!b) return;
+  var title = galleryDownloadTitle();
+  b.title = title;
+  b.setAttribute('aria-label', title);
+}
+
 /** Format d'export mémorisé (localStorage), replié sur le DÉFAUT (original). */
 function galleryReadExportFormat() {
   var saved = '';
@@ -4969,25 +5087,41 @@ function galleryRenderExportControls() {
 
   // 4) Résumé honnête du format + rappel de la file.
   var hint = galleryById('gallery-export-hint');
-  if (hint) {
-    hint.textContent = !fmt
-      ? 'Fichiers téléchargés tels quels (aucune conversion).'
-      : ('Images reconverties en ' + galleryExportFormatLabel(fmt)
-         + (usesQuality ? ' (qualité ' + galleryState.exportQuality + ')' : '')
-         + ' ; vidéos et audio téléchargés dans leur format d\'origine.');
-  }
+  if (hint) hint.textContent = galleryExportHintText(fmt, usesQuality);
   galleryUpdateExportQueueHint();
 
-  // Le bouton d'export GROUPÉ annonce le format appliqué (une seule source de
-  // vérité : l'état, pas le libellé d'un contrôle).
-  var bulkBtn = galleryById('gallery-action-download');
-  if (bulkBtn) {
-    bulkBtn.textContent = '\u2913 Télécharger' + (fmt ? ' en ' + galleryExportFormatLabel(fmt) : '');
-    bulkBtn.title = fmt
-      ? ('Télécharger la sélection (images converties en ' + galleryExportFormatLabel(fmt)
-         + ', autres types dans leur format d\'origine)')
-      : 'Télécharger les originaux sélectionnés';
+  // Les boutons « Télécharger » (barre de sélection, panneau d'infos, vue zoom,
+  // tuiles) DISENT le format appliqué (une seule source de vérité : l'état, pas
+  // le libellé d'un contrôle) — plus aucune conversion silencieuse.
+  galleryApplyDownloadFormatLabels();
+}
+
+/**
+ * Texte d'aide de la modale : ce que l'export va RÉELLEMENT produire pour la
+ * cible courante (sélection, sinon média affiché).
+ *
+ * Cas particulier DIT explicitement : une cible sans AUCUNE image (vidéos et/ou
+ * audio seulement) — le backend ne convertit ni les unes ni les autres, la
+ * modale ne doit donc pas promettre « Images reconverties en X ».
+ *
+ * @param {string} fmt format normalisé (`''` = original)
+ * @param {boolean} usesQuality le format accepte-t-il une qualité ?
+ * @returns {string}
+ */
+function galleryExportHintText(fmt, usesQuality) {
+  if (!fmt) return 'Fichiers téléchargés tels quels (aucune conversion).';
+  var targets = galleryExportTargetItems();
+  var convertible = 0;
+  for (var i = 0; i < targets.length; i++) {
+    if (galleryExportAppliesTo(targets[i], fmt)) convertible++;
   }
+  if (targets.length && convertible === 0) {
+    return 'Aucune image dans la cible : les vidéos et l\'audio sont téléchargés dans leur '
+      + 'format d\'origine (' + galleryExportFormatLabel(fmt) + ' ne s\'applique qu\'aux images).';
+  }
+  return 'Images reconverties en ' + galleryExportFormatLabel(fmt)
+    + (usesQuality ? ' (qualité ' + galleryState.exportQuality + ')' : '')
+    + ' ; vidéos et audio téléchargés dans leur format d\'origine.';
 }
 
 /**
@@ -6311,6 +6445,34 @@ var GALLERY_RESET_ACTION_INDEX = 1;
 var GALLERY_RESET_ACTION_LABEL = 'Réinitialiser les modifications';
 
 /**
+ * Index de l'action « Télécharger » dans le pied du panneau d'infos (3e action,
+ * juste après la réinitialisation). Repérée par POSITION puis MARQUÉE
+ * (`data-gallery-download-action`) pour que son libellé et son explication
+ * puissent dire le FORMAT réellement produit (`galleryApplyDownloadFormatLabels`).
+ */
+var GALLERY_DOWNLOAD_ACTION_INDEX = 2;
+
+/**
+ * Index + libellé + explication de l'action « Exporter… » (dernière action du
+ * pied du panneau d'infos : elle ouvre la modale de choix du format).
+ */
+var GALLERY_EXPORT_ACTION_INDEX = 5;
+var GALLERY_EXPORT_ACTION_LABEL = 'Exporter…';
+var GALLERY_EXPORT_ACTION_TITLE = 'Choisir le format d\'export (PNG / JPG / WEBP / TIFF)';
+var GALLERY_EXPORT_ACTION_DISABLED_REASON = 'Aucun média affiché : choisissez un média pour ouvrir le choix du format d\'export.';
+
+/**
+ * Disponibilité de l'action « Exporter… » : jamais de bouton mort — sans média
+ * affiché, le bouton est DÉSACTIVÉ ET EXPLIQUÉ (title + aria-label).
+ * @param {object|null} item média affiché par le panneau
+ * @returns {{enabled: boolean, reason: string}}
+ */
+function galleryExportActionAvailability(item) {
+  if (!item) return { enabled: false, reason: GALLERY_EXPORT_ACTION_DISABLED_REASON };
+  return { enabled: true, reason: GALLERY_EXPORT_ACTION_TITLE };
+}
+
+/**
  * Pose (après rendu de la brique) l'explication d'un bouton « Envoyer vers
  * l'outil » DÉSACTIVÉ : un bouton grisé n'est jamais muet — `title` +
  * `aria-label` disent POURQUOI. Microtâche post-rendu (la brique n'a pas de
@@ -6334,6 +6496,22 @@ function galleryScheduleToolActionHint(av) {
  */
 function galleryScheduleResetActionHint(av) {
   galleryState.lastResetAvailability = av;
+  if (galleryState.toolHintScheduled) return;
+  galleryState.toolHintScheduled = true;
+  var run = function () {
+    galleryState.toolHintScheduled = false;
+    galleryApplyToolActionHint();
+  };
+  if (typeof queueMicrotask === 'function') queueMicrotask(run);
+  else Promise.resolve().then(run);
+}
+
+/**
+ * Même mécanisme pour l'action « Exporter… » (modale de format) : un bouton
+ * grisé n'est JAMAIS muet — même microtâche post-rendu que les deux autres.
+ */
+function galleryScheduleExportActionHint(av) {
+  galleryState.lastExportAvailability = av;
   if (galleryState.toolHintScheduled) return;
   galleryState.toolHintScheduled = true;
   var run = function () {
@@ -6372,6 +6550,16 @@ function galleryApplyToolActionHint() {
   galleryMarkActionButton(btns, GALLERY_RESET_ACTION_INDEX, 'data-gallery-reset-action',
     'data-gallery-reset-enabled', GALLERY_RESET_ACTION_LABEL,
     galleryState.lastResetAvailability);
+  // Action « Exporter… » : marquée par position, puis état + explication
+  // (title / aria-label) — activée elle ANNONCE la modale de format.
+  galleryMarkActionButton(btns, GALLERY_EXPORT_ACTION_INDEX, 'data-gallery-export-action',
+    'data-gallery-export-enabled', GALLERY_EXPORT_ACTION_LABEL,
+    galleryState.lastExportAvailability);
+  // Bouton « Télécharger » du panneau : marqué pour que son libellé et son
+  // explication puissent dire le FORMAT réellement produit.
+  var dl = btns[GALLERY_DOWNLOAD_ACTION_INDEX] || null;
+  if (dl) dl.setAttribute('data-gallery-download-action', '1');
+  galleryApplyDownloadFormatLabels();
 }
 
 /**
@@ -11832,6 +12020,14 @@ window.AppGallery = {
   normalizeExportFormat: galleryNormalizeExportFormat,
   normalizeExportQuality: galleryNormalizeExportQuality,
   exportFormatLabel: galleryExportFormatLabel,
+  // Libellé / explication VÉRIDIQUES des boutons « Télécharger » (panneau
+  // d'infos, barre de sélection, vue zoom, tuiles) + texte d'aide de la modale
+  // (aucune conversion silencieuse).
+  downloadLabel: galleryDownloadLabel,
+  downloadTitle: galleryDownloadTitle,
+  applyDownloadFormatLabels: galleryApplyDownloadFormatLabels,
+  exportHintText: galleryExportHintText,
+  exportActionAvailability: galleryExportActionAvailability,
   exportUsesQuality: galleryExportUsesQuality,
   exportAppliesTo: galleryExportAppliesTo,
   setExportFormat: gallerySetExportFormat,

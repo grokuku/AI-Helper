@@ -102,7 +102,7 @@ const dom = new JSDOM(`<!doctype html><html><body>
               class="gallery-zoom-btn gallery-zoom-btn--favorite gallery-lightbox-favorite"
               title="Marquer comme favori">☆</button>
       <button type="button" id="gallery-zoom-download" class="gallery-zoom-btn gallery-zoom-btn--download"
-              title="Télécharger">⤓</button>
+              title="Télécharger (format d'export de la galerie)" aria-label="Télécharger">⤓</button>
       <button type="button" id="gallery-zoom-fullscreen" class="gallery-zoom-btn gallery-zoom-btn--fullscreen"
               title="Plein écran (Ctrl+Entrée)">⛶</button>
     </div>
@@ -836,6 +836,33 @@ console.log("10. Badges de tuile : 🔍 (zoom), ⛶ (plein écran), ⭐ + 4 acti
     eq(JSON.stringify(state.selectionIds.slice().sort()), JSON.stringify(sel),
       "[négatif] actionId inconnu → sélection inchangée");
   }
+}
+
+/* ══ 11. Bouton ⤓ de la vue zoom : il DIT le format réellement téléchargé ══ */
+console.log("11. Bouton ⤓ de la vue zoom : le titre dit le format (aucune conversion silencieuse)");
+{
+  const zoomDl = () => window.document.getElementById("gallery-zoom-download");
+  ok(!!zoomDl(), "prérequis : bouton ⤓ présent dans la vue zoom");
+  AppGallery.setExportFormat("");
+  await settle(4);
+  eq(zoomDl().textContent, "⤓", "le glyphe du bouton reste ⤓");
+  eq(zoomDl().getAttribute("aria-label"), "Télécharger", "sans préférence : aria-label neutre (« Télécharger »)");
+  ok(String(zoomDl().title).indexOf("aucune conversion") !== -1,
+    "sans préférence : le title dit que c'est l'original (aucune conversion)");
+  AppGallery.setExportFormat("jpg");
+  await settle(4);
+  eq(zoomDl().getAttribute("aria-label"), "Télécharger en JPG",
+    "format JPG actif : l'aria-label dit le format");
+  ok(String(zoomDl().title).indexOf("Télécharger en JPG") === 0,
+    "format JPG actif : le title dit le format");
+  ok(String(zoomDl().title).indexOf("format d'origine") !== -1,
+    "le title rappelle que vidéos et audio restent dans leur format d'origine");
+  AppGallery.setExportFormat("webp");
+  await settle(4);
+  eq(zoomDl().getAttribute("aria-label"), "Télécharger en WEBP", "format WEBP : libellé suivi");
+  AppGallery.setExportFormat("");
+  await settle(4);
+  eq(zoomDl().getAttribute("aria-label"), "Télécharger", "retour à l'original : libellé neutre");
 }
 
 console.log("\n\u2705 test_gallery_zoom_view : " + n + " assertions PASSENT");

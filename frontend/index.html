@@ -1246,6 +1246,13 @@
               <div class="flex flex-wrap items-center gap-2">
                 <button type="button" id="gallery-action-download" data-gallery-action onclick="galleryBulkDownload()"
                         class="gallery-action-btn" title="Télécharger les originaux sélectionnés">⤓ Télécharger</button>
+                <!-- CHOIX DU FORMAT d'export à portée de main : ouvre la même
+                     modale que l'action du panneau d'infos et que le bouton de
+                     la colonne de gauche (une seule modale, un seul état).
+                     Id DISTINCT du vocabulaire d'export, qui reste déclaré
+                     DANS le <template> et n'est jamais dupliqué. -->
+                <button type="button" id="gallery-export-open-bar" data-gallery-action onclick="galleryOpenExportModal()"
+                        class="gallery-action-btn" title="Choisir le format d'export (PNG / JPG / WEBP / TIFF)">⤓ Exporter…</button>
                 <button type="button" id="gallery-action-create-album" data-gallery-action onclick="galleryAlbumsOpenCreate()"
                         class="gallery-action-btn hidden" title="Créer un album public à partir de la sélection">🖼 Créer un album</button>
                 <button type="button" id="gallery-action-favorite" data-gallery-action onclick="galleryBulkFavorite()"
@@ -1330,7 +1337,7 @@
                         class="gallery-zoom-btn gallery-zoom-btn--favorite gallery-lightbox-favorite"
                         title="Marquer comme favori" aria-label="Marquer comme favori">☆</button>
                 <button type="button" id="gallery-zoom-download" class="gallery-zoom-btn gallery-zoom-btn--download"
-                        title="Télécharger (format d'export de la galerie)" aria-label="Télécharger">⤓</button>
+                        title="Télécharger l'original (aucune conversion)" aria-label="Télécharger">⤓</button>
                 <button type="button" id="gallery-zoom-fullscreen" class="gallery-zoom-btn gallery-zoom-btn--fullscreen"
                         title="Plein écran (Ctrl+Entrée)" aria-label="Plein écran">⛶</button>
               </div>

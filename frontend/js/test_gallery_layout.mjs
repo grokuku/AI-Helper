@@ -119,6 +119,10 @@ const ADDED_IDS = [
   "gallery-export-hint", "gallery-export-queue-hint",
   // L2 : colonne de gauche + actions globales.
   "gallery-filters", "gallery-action-open-export", "gallery-action-regenerate-thumbs",
+  // CHOIX DU FORMAT D'EXPORT accessible depuis la BARRE DE SÉLECTION d'un
+  // bouton dédié (à côté de « ⤓ Télécharger »), en plus du panneau d'infos et
+  // du bas de la colonne de gauche.
+  "gallery-export-open-bar",
   // L3 : portée de recherche, workflow, ET/OU, dossiers + formats inline.
   "gallery-filter-q-scope", "gallery-filter-workflow",
   "gallery-tags-mode", "gallery-tags-mode-any", "gallery-tags-mode-all",
@@ -249,6 +253,33 @@ console.log("1bis. Pilules de défilement : #gallery-grid-toolbar en haut de la 
     ok(!/\bposition\s*:\s*absolute\b/.test(tool),
       "[négatif] la barre est dans le FLUX (jamais un calque au-dessus de la grille)");
   }
+}
+
+/* ══ 1ter. Barre de SÉLECTION : « ⤓ Exporter… » à côté de « ⤓ Télécharger » ══ */
+console.log("1ter. Barre de sélection : le choix du format d'export est à portée de main");
+{
+  const iBar = TAB_HTML.indexOf('id="gallery-actions"');
+  const iEnd = TAB_HTML.indexOf('</aside>', iBar);
+  ok(iBar !== -1 && iEnd > iBar, "#gallery-actions trouvée dans la colonne de gauche");
+  const bar = TAB_HTML.slice(iBar, iEnd);
+  const iDl = bar.indexOf('id="gallery-action-download"');
+  const iExp = bar.indexOf('id="gallery-export-open-bar"');
+  ok(iExp !== -1, "M19 : bouton « ⤓ Exporter… » présent dans #gallery-actions");
+  ok(iDl !== -1 && iDl < iExp, "le bouton d'export suit « ⤓ Télécharger » (voisinage immédiat)");
+  const expTag = (bar.match(/<button[^>]*id="gallery-export-open-bar"[^>]*>/) || [""])[0];
+  ok(expTag.length > 0, "le bouton d'export est bien un <button>");
+  ok(expTag.indexOf("galleryOpenExportModal()") !== -1,
+    "M19 : le bouton de la barre OUVRE la modale d'export (handler branché)");
+  ok(/title="[^"]*format d'export[^"]*"/.test(expTag),
+    "le bouton DIT ce qu'il fait (title = choix du format d'export)");
+  ok(bar.indexOf('>⤓ Exporter…<') !== -1, "libellé visible du bouton : « ⤓ Exporter… »");
+  // Le vocabulaire d'export reste déclaré UNE SEULE FOIS, dans le <template> :
+  // aucun id `gallery-export-format` (ni <select> d'export actif) hors modèle.
+  eq((TAB_HTML.match(/id="gallery-export-format"/g) || []).length, 1,
+    "M19 : un seul id `gallery-export-format` dans l'onglet (jamais dupliqué)");
+  ok(TAB_HTML.indexOf('id="gallery-export-format"')
+    > TAB_HTML.indexOf('<template id="gallery-export-template">'),
+    "M19 : cet id vit APRÈS le début du <template> (contenu inerte, cloné à l'ouverture)");
 }
 
 /* ══ 2. L'ENSEMBLE des ids est IDENTIQUE (le test qui protège du silence) ══ */
