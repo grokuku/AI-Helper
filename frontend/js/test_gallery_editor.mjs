@@ -243,7 +243,7 @@ const CAPS = {
     max_mask_side: 4096,
   },
   // OUTIL EXTERNE (miniPaint) : bloc annoncé par le serveur. C'est lui qui
-  // décide du bouton « Envoyer vers l'outil » du panneau d'infos.
+  // décide du bouton « Éditer » (outil externe) du panneau d'infos.
   minipaint: {
     enabled: true,
     url: "/minipaint/",
@@ -440,10 +440,10 @@ const settle = async (times = 16) => { for (let i = 0; i < times; i++) await new
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const footerButtons = () => Array.from(
   window.document.querySelectorAll("#gallery-info .holaf-infopane-actions--footer .holaf-infopane-button"));
-// U8 : l'ancien bouton « Éditer » ne doit PLUS exister. Ce sélecteur reste
-// pour le VÉRIFIER (eq(editButton(), null)) — plus aucun test ne s'en sert
-// comme point d'entrée.
-const editButton = () => footerButtons().filter((b) => /Éditer/.test(b.textContent))[0] || null;
+// U8 : l'ancien bouton « Éditer » de l'éditeur `.edt` (dormant) a DISPARU du
+// pied du panneau. Le libellé court « Éditer » appartient désormais à l'action
+// OUTIL EXTERNE (index 0), repérée par ATTRIBUT (data-gallery-tool-action).
+const editButtons = () => footerButtons().filter((b) => /Éditer/.test(b.textContent));
 // Le bouton de l'outil EXTERNE est repéré par ATTRIBUT (jamais par son texte).
 const toolButton = () => window.document.querySelector(
   "#gallery-info .holaf-infopane-actions--footer [data-gallery-tool-action='1']");
@@ -484,20 +484,21 @@ console.log("0. Câblage statique (index.html + app-gallery.js)");
     "le renderer de la visionneuse lit le statut de /preview pour une image éditée");
 }
 
-/* ══ 1. Action « Envoyer vers l'outil » : présente et ACTIVE sur une image ═
+/* ══ 1. Action « Éditer » (outil externe) : présente et ACTIVE sur une image ═
 
    Depuis le remplacement du `.edt` par l'outil EXTERNE (miniPaint), le
-   panneau d'infos n'a plus d'action « Éditer » : la première action est
-   « Envoyer vers l'outil ». Le reste du fichier continue d'exercer l'ANCIEN
-   éditeur, DORMANT, via `AppGallery.openEditor(...)` (les médias
-   `has_edits=1` gardent leur aperçu /preview). */
-console.log("1. « Envoyer vers l'outil » : active sur une image, plus d'« Éditer »");
+   panneau d'infos n'a plus d'action « Éditer » de l'ancien éditeur : la
+   première action (index 0) est l'action OUTIL EXTERNE, de libellé COURT
+   « Éditer » (comme la clé `iv.mpSend` du pack). Le reste du fichier continue
+   d'exercer l'ANCIEN éditeur, DORMANT, via `AppGallery.openEditor(...)` (les
+   médias `has_edits=1` gardent leur aperçu /preview). */
+console.log("1. « Éditer » (outil externe) : active sur une image, un seul bouton");
 AppGallery.start();
 await settle(24);
 {
   await selectItem(1);
   const btn = toolButton();
-  ok(!!btn, "bouton « Envoyer vers l'outil » présent dans le panneau d'infos");
+  ok(!!btn, "bouton « Éditer » (outil externe) présent dans le panneau d'infos");
   eq(btn.disabled, false, "ACTIF sur une image (l'original n'est jamais écrasé)");
   ok(/jamais écrasé/i.test(btn.title), "title explique l'état (title=" + btn.title + ")");
   eq(btn.getAttribute("data-gallery-tool-action"), "1",
@@ -506,10 +507,14 @@ await settle(24);
   const av = AppGallery.toolAvailability(items[0]);
   eq(av.enabled, true, "disponibilité : image + capacités minipaint → actif");
   eq(!!AppGallery.toolCapability(), true, "capacités de l'outil chargées depuis /export/capabilities");
-  // U8 : l'ancien bouton « Éditer » a DISPARU du panneau.
-  eq(editButton(), null, "U8 : plus AUCUN bouton « Éditer » dans le panneau");
-  eq(footerButtons().filter((b) => /Éditer/.test(b.textContent)).length, 0,
-    "U8 : aucun bouton dont le texte contient « Éditer »");
+  // U8 : l'ancien bouton « Éditer » de l'éditeur dormant a DISPARU ; le seul
+  // bouton « Éditer » est l'action OUTIL EXTERNE (libellé court, index 0).
+  eq(btn.textContent.trim(), "Éditer", "libellé COURT de l'action outil = « Éditer »");
+  eq(editButtons().length, 1, "un seul bouton « Éditer » dans le pied du panneau");
+  ok(editButtons()[0] === btn,
+    "le bouton « Éditer » est bien l'action OUTIL EXTERNE (data-gallery-tool-action)");
+  ok(!/id:\s*'edit'/.test(APP_GALLERY),
+    "U8 : l'action 'edit' (ancien éditeur dormant) reste absente du panneau");
 }
 
 /* ══ 2. Vidéo : bouton PRÉSENT mais désactivé ET expliqué (mutant N1/U2) ══ */
@@ -521,7 +526,7 @@ console.log("2. Vidéo : bouton désactivé, expliqué, sans effet (N1/U2)");
   eq(btn.disabled, true, "N1/U2 : désactivé sur une vidéo");
   ok(/image/i.test(btn.title) && /vidéo/i.test(btn.title),
     "title explique POURQUOI (seule une image s'édite) : " + btn.title);
-  ok(/Envoyer vers l'outil — /.test(btn.getAttribute("aria-label") || ""),
+  ok(/^Éditer — /.test(btn.getAttribute("aria-label") || ""),
     "aria-label porte aussi l'explication");
   const before = calls.filter((c) => /\/edits$/.test(c.url)).length;
   btn.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));

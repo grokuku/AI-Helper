@@ -697,6 +697,11 @@ var galleryState = {
   exportCapabilitiesPromise: null,
   exportMetadataSupported: false,
   exportModal: null,
+  // CIBLE ÉPINGLÉE de la modale ouverte par une SAUVEGARDE unitaire (bouton
+  // « Télécharger… » du panneau d'infos, ⤓ de la vue zoom, ⤓ d'une tuile) :
+  // un TABLEAU d'items, ou `null` = cible par défaut (sélection, sinon média
+  // affiché). Remis à `null` à la fermeture de la modale.
+  exportTargets: null,
   // FILE D'EXPORT (CLIENTE) : N téléchargements SÉQUENTIELS, aucun ZIP. La
   // vérité serveur ne change pas — on suit juste l'avancement pour l'utilisateur.
   exporting: { queue: [], running: false, done: 0, total: 0, toast: null },
@@ -816,6 +821,8 @@ var galleryState = {
   lastToolAvailability: null,
   // Dernière disponibilité évaluée pour « Réinitialiser les modifications ».
   lastResetAvailability: null,
+  // Dernière disponibilité évaluée pour « Télécharger… » (sauvegarde unitaire).
+  lastDownloadAvailability: null,
   // Dernière disponibilité évaluée pour « Exporter… » (modale de format).
   lastExportAvailability: null,
   // Période de surveillance de la fenêtre d'édition (surchargeable en test).
@@ -1332,9 +1339,12 @@ function galleryInit() {
     actions: [
       // OUTIL EXTERNE (miniPaint) : envoie l'image vers l'éditeur vendoré
       // (/minipaint/), dans une NOUVELLE FENÊTRE same-origin (repli : overlay
-      // plein onglet si le navigateur la bloque). Remplace l'action
-      // « Éditer » de l'ancien éditeur `.edt` (dormant, plus aucun point
-      // d'entrée). JAMAIS retiré : désactivé ET EXPLIQUÉ (title + aria-label
+      // plein onglet si le navigateur la bloque). Remplace l'action de
+      // l'ancien éditeur `.edt` (dormant, plus aucun point d'entrée).
+      // LIBELLÉ COURT « Éditer » (décision produit : un simple mot, comme la
+      // clé `iv.mpSend` du pack ComfyUI-AI-Helper) ; l'explication (miniPaint,
+      // nouvelle fenêtre, original jamais écrasé) vit dans le title/aria-label.
+      // JAMAIS retiré : désactivé ET EXPLIQUÉ (title + aria-label
       // posés après rendu) quand l'outil est indisponible — média non-image,
       // outil désactivé dans les réglages, vendor absent du serveur. ACTIF
       // sur une image même si elle n'a jamais été éditée. L'ORIGINAL N'EST
@@ -1344,7 +1354,7 @@ function galleryInit() {
       // pied du panneau puis la marque par attribut (jamais par son texte).
       {
         id: 'minipaint',
-        label: 'Envoyer vers l\'outil',
+        label: 'Éditer',
         isEnabled: function (item) {
           var av = galleryToolAvailability(item);
           galleryScheduleToolActionHint(av);
@@ -1367,11 +1377,23 @@ function galleryInit() {
         },
         run: function (item) { return galleryResetEdits(item); },
       },
+      // SAUVEGARDE (INDEX 2) : parité avec « Exporter » du pack ComfyUI — le
+      // bouton DEMANDE le format au moment d'enregistrer. IMAGE → la modale
+      // d'export s'ouvre (pré-remplie avec la préférence locale, cible = CE
+      // média) ; VIDÉO / AUDIO → téléchargement direct (aucune conversion
+      // possible). Le libellé (`Télécharger…` / `Télécharger`) et l'explication
+      // sont posés après rendu par `galleryApplyDownloadFormatLabels` (le
+      // libellé dépend du TYPE du média affiché, inconnu à la déclaration).
+      // Jamais de bouton mort : sans média, désactivé ET EXPLIQUÉ.
       {
         id: 'download',
         label: 'Télécharger',
-        isEnabled: function (item) { return !!item; },
-        run: function (item) { galleryDownloadItem(item); },
+        isEnabled: function (item) {
+          var av = galleryDownloadActionAvailability(item);
+          galleryScheduleDownloadActionHint(av);
+          return av.enabled;
+        },
+        run: function (item) { return gallerySaveItem(item); },
       },
       {
         id: 'favorite',
@@ -1403,6 +1425,15 @@ function galleryInit() {
       // quand aucun média n'est affiché (title + aria-label posés après rendu).
       // Dernière action : INDEX 5 (les index 0 et 1 restent ceux de l'outil et
       // de la réinitialisation).
+      //
+      // DÉCISION (deux voies assumées, libellés qui ne se contredisent pas) :
+      //   • index 2 « Télécharger… » = SAUVEGARDER le média affiché (IMAGE →
+      //     dialogue de format, cible = CE média) ;
+      //   • index 5 « Exporter… » = OUVRIR le CHOIX DU FORMAT de la CIBLE
+      //     (sélection groupée / file d'export), utile même quand plusieurs
+      //     médias sont sélectionnés. Les deux ouvrent la MÊME modale, avec la
+      //     même source de vérité (`galleryState.exportFormat`) — aucune
+      //     contradiction possible.
       {
         id: 'exporter',
         label: GALLERY_EXPORT_ACTION_LABEL,
@@ -1453,8 +1484,8 @@ function galleryInit() {
   galleryBindInfoPaneEvents();
   galleryBindEditorControls();
   // Capacités serveur (dont `minipaint` — outil externe — et `edits` pour
-  // l'ancien éditeur dormant) : chargées tôt pour que l'action « Envoyer vers
-  // l'outil » soit active dès la première sélection (sinon elle resterait
+  // l'ancien éditeur dormant) : chargées tôt pour que l'action « Éditer »
+  // (outil externe) soit active dès la première sélection (sinon elle resterait
   // désactivée à tort). Silencieux en échec : le bouton reste alors désactivé
   // ET expliqué.
   galleryPrimeEditCapabilities();
@@ -1851,10 +1882,12 @@ function galleryCellRenderer() {
       el.appendChild(badges);
       var actions = document.createElement('div');
       actions.className = 'gallery-cell-actions';
-      // Titre HONNÊTE : le fichier livré respecte le format d'export choisi
-      // dans la barre (et non forcément l'original) — le titre DIT le format
-      // réellement produit dès qu'une préférence est active.
-      actions.appendChild(makeAction('download', '⤓', galleryDownloadTitle()));
+      // Titre HONNÊTE de l'action ⤓ : pour une IMAGE il annonce le dialogue de
+      // format (« Télécharger… »), pour une vidéo/un audio le téléchargement
+      // direct. Le titre DÉFINITIF est posé par `galleryCellApplyDownloadTitle`
+      // dans `update` (le média n'est pas connu ici) ; cette valeur de départ
+      // n'est qu'un repli neutre.
+      actions.appendChild(makeAction('download', '⤓', gallerySaveTitle(null)));
       actions.appendChild(makeAction('delete', '🗑', 'Mettre à la corbeille'));
       actions.appendChild(makeAction('restore', '♻', 'Restaurer'));
       actions.appendChild(makeAction('purge', '✖', 'Supprimer définitivement'));
@@ -2394,7 +2427,7 @@ function galleryOnActivate(item, index, kind) {
 /** Clic sur une action rapide d'une cellule (`data-holaf-action`). */
 function galleryOnAction(actionId, item, index) {
   if (!item) return;
-  if (actionId === 'download') galleryDownloadItem(item);
+  if (actionId === 'download') gallerySaveItem(item);
   else if (actionId === 'delete') galleryDeleteItem(item);
   else if (actionId === 'restore') galleryRestoreItem(item);
   else if (actionId === 'purge') {
@@ -2638,7 +2671,7 @@ function galleryZoomBindControls() {
     dlBtn.addEventListener('click', function (e) {
       e.stopPropagation();
       var cur = galleryLightboxCurrentItem();
-      if (cur) galleryDownloadItem(cur);
+      if (cur) gallerySaveItem(cur);
     });
   }
   var fsBtn = zoomEl.querySelector('#gallery-zoom-fullscreen');
@@ -2731,7 +2764,7 @@ function galleryInjectLightboxControls() {
         function () {
           var cur = galleryState.lightboxItem ||
             ((galleryState.lightbox && galleryState.lightbox.current) ? galleryState.lightbox.current() : null);
-          if (cur) galleryDownloadItem(cur);
+          if (cur) gallerySaveItem(cur);
         }));
     }
     if (!ov.querySelector('.gallery-lightbox-favorite')) {
@@ -4892,12 +4925,15 @@ function galleryExportAppliesTo(item, fmt) {
 }
 
 /**
- * Libellé VÉRIDIQUE d'un bouton « Télécharger » unitaire (panneau d'infos, vue
- * zoom, action rapide de tuile) : dès qu'une préférence d'export est active, le
+ * Libellé VÉRIDIQUE du bouton de TÉLÉCHARGEMENT GROUPÉ (barre de sélection,
+ * #gallery-action-download) : dès qu'une préférence d'export est active, le
  * bouton DIT le format réellement produit — la conversion n'est JAMAIS
  * silencieuse. Sans préférence : « Télécharger » (original, inchangé).
+ *
+ * La sauvegarde UNITAIRE (panneau d'infos, vue zoom, tuile ⤓) n'utilise plus
+ * ce libellé : elle passe par un DIALOGUE de format (`gallerySaveLabel`).
  * PUR (l'état est passé en paramètre implicite : `galleryState.exportFormat`),
- * liste fermée de libellés, même règle que le bouton d'export groupé.
+ * liste fermée de libellés.
  * @returns {string}
  */
 function galleryDownloadLabel() {
@@ -4906,7 +4942,7 @@ function galleryDownloadLabel() {
 }
 
 /**
- * Explication (title / aria-label) qui ACCOMPAGNE le libellé ci-dessus : elle
+ * Explication (title) qui ACCOMPAGNE le libellé du téléchargement GROUPÉ : elle
  * dit aussi ce que deviennent les vidéos et l'audio (jamais convertis, aucune
  * enveloppe de transcodage côté backend).
  * @returns {string}
@@ -4918,17 +4954,83 @@ function galleryDownloadTitle() {
     + ' (vidéos et audio dans leur format d\'origine)';
 }
 
+/* ── SAUVEGARDE UNITAIRE : le format se choisit au moment d'enregistrer ──── */
+
+/** Libellé du bouton de sauvegarde d'une IMAGE : les points de suspension
+ * annoncent le dialogue de format qui suit (parité avec « Exporter » du pack
+ * ComfyUI, où le bouton ouvre le choix du format). */
+var GALLERY_SAVE_IMAGE_LABEL = 'Télécharger…';
+/** Libellé du bouton de sauvegarde d'un média NON convertible (vidéo, audio) :
+ * aucun dialogue, le fichier part directement dans son format d'origine. */
+var GALLERY_SAVE_DIRECT_LABEL = 'Télécharger';
+/** Raison annoncée pour une IMAGE : le dialogue de format va s'ouvrir. */
+var GALLERY_SAVE_IMAGE_REASON = 'Choisir le format du fichier (PNG / JPG / WEBP / TIFF) avant l\'enregistrement';
+/** Raison annoncée pour une VIDÉO / un AUDIO : téléchargement direct assumé. */
+var GALLERY_SAVE_DIRECT_REASON = 'Format d\'origine, aucune conversion possible (vidéo et audio)';
+/** Raison annoncée quand aucun média n'est affiché (jamais de bouton mort). */
+var GALLERY_SAVE_DISABLED_REASON = 'Aucun média affiché : choisissez un média pour le télécharger.';
+
+/**
+ * La sauvegarde de CE média passe-t-elle par le DIALOGUE de format ? PUR.
+ *
+ * IMAGE seulement : la modale d'export choisit entre original, PNG, JPG, WEBP
+ * et TIFF. Vidéo et audio n'ont AUCUNE conversion possible (le backend répond
+ * 400) → ils partent directement, sans question inutile.
+ * @param {object|null} item
+ * @returns {boolean}
+ */
+function gallerySaveOpensFormatDialog(item) {
+  return !!(item && item.kind === 'image');
+}
+
+/**
+ * Libellé du bouton de SAUVEGARDE unitaire (panneau d'infos, bouton ⤓ de la
+ * vue zoom, action rapide ⤓ des tuiles, ⤓ de l'overlay plein écran). PUR.
+ * @param {object|null} item
+ * @returns {string}
+ */
+function gallerySaveLabel(item) {
+  return gallerySaveOpensFormatDialog(item) ? GALLERY_SAVE_IMAGE_LABEL : GALLERY_SAVE_DIRECT_LABEL;
+}
+
+/**
+ * Explication (title / aria-label) de la sauvegarde unitaire : elle dit ce qui
+ * va se passer — dialogue de format pour une image, téléchargement direct pour
+ * une vidéo/un audio, et POURQUOI le bouton est grisé quand il n'y a rien à
+ * sauvegarder. PUR.
+ * @param {object|null} item
+ * @returns {string}
+ */
+function gallerySaveReason(item) {
+  if (!item) return GALLERY_SAVE_DISABLED_REASON;
+  return gallerySaveOpensFormatDialog(item) ? GALLERY_SAVE_IMAGE_REASON : GALLERY_SAVE_DIRECT_REASON;
+}
+
+/**
+ * Texte complet (title / aria-label) d'un bouton de sauvegarde unitaire :
+ * « <libellé> — <raison> ». PUR.
+ * @param {object|null} item
+ * @returns {string}
+ */
+function gallerySaveTitle(item) {
+  var label = gallerySaveLabel(item);
+  var reason = gallerySaveReason(item);
+  if (!label) return reason;
+  if (!reason) return label;
+  return label + ' — ' + reason;
+}
+
 /**
  * Applique le libellé + l'explication VÉRIDIQUES du bouton « Télécharger » à
- * TOUS les emplacements qui téléchargent un média : barre de sélection,
- * panneau d'infos, bouton ⤓ de la vue zoom, action rapide ⤓ des tuiles. Appelé
- * (1) après chaque rendu du panneau d'infos et (2) à chaque changement de
- * préférence d'export → l'écran dit toujours ce qui va être produit.
+ * TOUS les emplacements qui téléchargent un média : barre de sélection
+ * (GROUPÉ : format préféré collant), panneau d'infos, bouton ⤓ de la vue
+ * zoom, action rapide ⤓ des tuiles (UNITAIRE : le format se choisit dans la
+ * modale pour une image). Appelé (1) après chaque rendu du panneau d'infos et
+ * (2) à chaque changement de préférence d'export.
  * Aucune écriture HTML : `textContent`, `title` et `aria-label` seulement.
  */
 function galleryApplyDownloadFormatLabels() {
   var label = galleryDownloadLabel();
-  var title = galleryDownloadTitle();
   var fmt = galleryNormalizeExportFormat(galleryState.exportFormat);
 
   // 1) BARRE DE SÉLECTION (#gallery-action-download) : libellé + explication
@@ -4944,34 +5046,53 @@ function galleryApplyDownloadFormatLabels() {
 
   // 2) PANNEAU D'INFOS : bouton marqué par POSITION lors du rendu
   //    (`data-gallery-download-action`, posé par galleryApplyToolActionHint).
+  //    La sauvegarde est UNITAIRE : son libellé suit le TYPE du média affiché
+  //    (« Télécharger… » pour une image → dialogue de format ; « Télécharger »
+  //    pour une vidéo/un audio → téléchargement direct).
+  var paneItem = galleryCurrentItem();
+  var paneLabel = gallerySaveLabel(paneItem);
+  var paneTitle = gallerySaveTitle(paneItem);
   var paneBtn = null;
   try {
     paneBtn = document.querySelector(
       '#gallery-info .holaf-infopane-actions--footer [data-gallery-download-action=\'1\']');
   } catch (e) { paneBtn = null; }
   if (paneBtn) {
-    paneBtn.textContent = label;
-    paneBtn.title = title;
-    paneBtn.setAttribute('aria-label', title);
+    paneBtn.textContent = paneLabel;
+    paneBtn.title = paneTitle;
+    paneBtn.setAttribute('aria-label', paneTitle);
   }
 
-  // 3) VUE ZOOM : le glyphe ⤓ reste, le title / aria-label disent le format.
+  // 3) VUE ZOOM : le glyphe ⤓ reste ; le title / aria-label disent ce que le
+  //    clic va faire (modale de format pour une image, direct sinon).
+  var zoomItem = galleryLightboxCurrentItem() || paneItem;
+  var zoomLabel = gallerySaveLabel(zoomItem);
+  var zoomTitle = gallerySaveTitle(zoomItem);
   var zoomBtn = null;
   try { zoomBtn = document.querySelector('#gallery-zoom-download'); } catch (e) { zoomBtn = null; }
   if (zoomBtn) {
-    zoomBtn.title = title;
-    zoomBtn.setAttribute('aria-label', label);
+    zoomBtn.title = zoomTitle;
+    zoomBtn.setAttribute('aria-label', zoomLabel);
   }
 
-  // 4) TUILES : l'action rapide ⤓ (data-holaf-action) — même vérité, sans
-  //    re-rendre la grille virtualisée (les cellules déjà montées sont mises à
-  //    jour sur place ; les suivantes naissent avec le bon titre).
+  // 4) TUILES : l'action rapide ⤓ (data-holaf-action) — chaque tuile DIT ce que
+  //    SON média va produire, sans re-rendre la grille virtualisée (les cellules
+  //    déjà montées sont mises à jour sur place ; les suivantes naissent avec
+  //    le bon titre).
   var tiles = null;
   try { tiles = document.querySelectorAll('#gallery-grid [data-holaf-action="download"]'); } catch (e) { tiles = null; }
   if (tiles) {
     for (var i = 0; i < tiles.length; i++) {
-      tiles[i].title = title;
-      tiles[i].setAttribute('aria-label', title);
+      // Le bouton ⤓ vit DANS la cellule : le média est porté par l'ancêtre
+      // `.gallery-cell` (`_gItem`, posé par `update`).
+      var tileItem = tiles[i]._gItem || null;
+      if (!tileItem && typeof tiles[i].closest === 'function') {
+        var cell = tiles[i].closest('.gallery-cell');
+        tileItem = (cell && cell._gItem) || null;
+      }
+      var tileTitle = gallerySaveTitle(tileItem);
+      tiles[i].title = tileTitle;
+      tiles[i].setAttribute('aria-label', tileTitle);
     }
   }
 }
@@ -4982,7 +5103,7 @@ function galleryCellApplyDownloadTitle(el) {
   var b = null;
   try { b = el._gActions.querySelector('[data-holaf-action="download"]'); } catch (e) { b = null; }
   if (!b) return;
-  var title = galleryDownloadTitle();
+  var title = gallerySaveTitle(el._gItem || null);
   b.title = title;
   b.setAttribute('aria-label', title);
 }
@@ -5299,10 +5420,14 @@ function gallerySetExportIncludeMetadata(on) {
 var GALLERY_EXPORT_QUEUE_DELAY = 400;
 
 /**
- * Items concernés par la modale : la SÉLECTION, sinon le média AFFICHÉ
- * (panneau d'infos / visionneuse). Un export sans cible ne s'ouvre pas.
+ * Items concernés par la modale : la CIBLE ÉPINGLÉE (sauvegarde unitaire
+ * depuis le panneau d'infos, la vue zoom ou une tuile), sinon la SÉLECTION,
+ * sinon le média AFFICHÉ (panneau d'infos / visionneuse). Un export sans cible
+ * ne s'ouvre pas.
  */
 function galleryExportTargetItems() {
+  var pinned = galleryState.exportTargets;
+  if (pinned && pinned.length) return pinned.slice();
   var sel = gallerySelectedItems();
   if (sel && sel.length) return sel;
   var cur = galleryCurrentItem();
@@ -5333,16 +5458,30 @@ function galleryUpdateExportQueueHint() {
  * Ouvre la MODALE d'export (brique holaf-modal, NON modifiée).
  * Le contenu vient de `<template id="gallery-export-template">` : un seul
  * exemplaire dans le HTML, clone par ouverture, donc aucun id en double.
+ *
+ * @param {object|Array<object>} [target] CIBLE EXPLICITE (média ou liste de
+ *        médias) : la sauvegarde UNITAIRE d'une image épingle ainsi SON média
+ *        même si d'autres sont sélectionnés. Omis → cible par défaut
+ *        (sélection, sinon média affiché).
  * @returns {object|null} contrôleur de la modale
  */
-function galleryOpenExportModal() {
+function galleryOpenExportModal(target) {
+  var pinned = null;
+  if (Object.prototype.toString.call(target) === '[object Array]') {
+    pinned = target.filter(Boolean);
+  } else if (target) {
+    pinned = [target];
+  }
+  galleryState.exportTargets = (pinned && pinned.length) ? pinned : null;
   var modalApi = window.HolafModal;
   if (!modalApi || typeof modalApi.open !== 'function') {
+    galleryState.exportTargets = null;
     galleryToast('Modale indisponible (vendor/holaf).', 'error');
     return null;
   }
   var items = galleryExportTargetItems();
   if (!items.length) {
+    galleryState.exportTargets = null;
     galleryToast('Sélectionnez un média (ou affichez-le) pour l\'exporter.', 'info');
     return null;
   }
@@ -5352,6 +5491,7 @@ function galleryOpenExportModal() {
   }
   var tpl = galleryById('gallery-export-template');
   if (!tpl || !tpl.content || typeof tpl.content.cloneNode !== 'function') {
+    galleryState.exportTargets = null;
     galleryToast('Modèle d\'export introuvable (index.html).', 'error');
     return null;
   }
@@ -5373,7 +5513,10 @@ function galleryOpenExportModal() {
         onClick: function () { return galleryExportFromModal(); },
       },
     ],
-    onClose: function () { galleryState.exportModal = null; },
+    onClose: function () {
+      galleryState.exportModal = null;
+      galleryState.exportTargets = null;
+    },
   });
   galleryState.exportModal = ctrl;
 
@@ -5595,6 +5738,33 @@ function galleryDownloadItem(item, opts) {
     if (a.parentNode) a.parentNode.removeChild(a);
   } catch (e) { /* environnement sans DOM complet */ }
   return url;
+}
+
+/**
+ * SAUVEGARDE UNITAIRE d'un média (action « Télécharger… » du panneau d'infos,
+ * bouton ⤓ de la vue zoom, action rapide ⤓ d'une tuile, ⤓ de l'overlay plein
+ * écran).
+ *
+ * PARITÉ avec la galerie ComfyUI, où le bouton d'export ouvre le DIALOGUE de
+ * format : pour une IMAGE on ouvre la modale « Format du fichier » (déjà
+ * pré-remplie avec `galleryState.exportFormat`, cible = CE média) au lieu de
+ * télécharger en silence. Pour une VIDÉO ou un AUDIO, aucune conversion n'est
+ * possible (le backend répondrait 400) : téléchargement direct.
+ *
+ * Repli : si la modale n'a pas pu s'ouvrir (brique vendor ou modèle
+ * introuvable), on télécharge quand même l'original — le clic ne reste JAMAIS
+ * sans effet.
+ *
+ * @param {object|null} item
+ * @returns {string|null} URL téléchargée, ou null si la modale a pris la main
+ */
+function gallerySaveItem(item) {
+  if (!item) return null;
+  if (gallerySaveOpensFormatDialog(item)) {
+    var ctrl = galleryOpenExportModal(item);
+    if (ctrl) return null; // la modale enfilera le fichier à la validation
+  }
+  return galleryDownloadItem(item);
 }
 
 /**
@@ -6348,7 +6518,8 @@ function galleryToolCapability() {
 }
 
 /**
- * L'action « Envoyer vers l'outil » est-elle possible pour CE média ?
+ * L'action « Éditer » (outil externe miniPaint) est-elle possible pour CE
+ * média ?
  * Rend `{enabled, reason}` — un bouton grisé n'est JAMAIS muet.
  *
  * Quatre refus RÉELS, tous expliqués :
@@ -6364,7 +6535,7 @@ function galleryToolAvailability(item) {
   if (item.kind !== 'image') {
     return {
       enabled: false,
-      reason: "Outil indisponible : seule une image peut être éditée (média de type "
+      reason: "Édition indisponible : seule une image peut être éditée (média de type "
         + galleryKindLabel(item.kind).toLowerCase() + ').',
     };
   }
@@ -6372,24 +6543,24 @@ function galleryToolAvailability(item) {
   if (!caps) {
     return {
       enabled: false,
-      reason: "Outil indisponible : ce serveur n'annonce pas les capacités de l'éditeur externe.",
+      reason: "Édition indisponible : ce serveur n'annonce pas les capacités de l'éditeur externe.",
     };
   }
   if (caps.available === false) {
     return {
       enabled: false,
-      reason: "Outil indisponible : l'éditeur externe (miniPaint) n'est pas installé sur ce serveur.",
+      reason: "Édition indisponible : l'éditeur externe (miniPaint) n'est pas installé sur ce serveur.",
     };
   }
   if (caps.enabled === false) {
     return {
       enabled: false,
-      reason: "Outil désactivé dans les réglages (Admin → Édition d'images).",
+      reason: "Édition désactivée dans les réglages (Admin → Édition d'images).",
     };
   }
   return {
     enabled: true,
-    reason: "Ouvrir l'image dans l'outil d'édition externe (miniPaint) — l'original n'est jamais écrasé",
+    reason: "Ouvrir dans l'éditeur d'images (miniPaint) — l'original n'est jamais écrasé",
   };
 }
 
@@ -6427,15 +6598,18 @@ function galleryEditAvailability(item) {
 }
 
 /**
- * Index de l'action « Envoyer vers l'outil » dans les actions du panneau
- * d'infos (c'est la PREMIÈRE : cf. `actions: [...]` de `HolafInfoPane.create`).
+ * Index de l'action « Éditer » (outil externe miniPaint) dans les actions du
+ * panneau d'infos (c'est la PREMIÈRE : cf. `actions: [...]` de
+ * `HolafInfoPane.create`).
  * La brique HolafInfoPane n'expose pas d'attribut d'id d'action sur ses
  * boutons : on repère donc le bouton par sa POSITION dans le pied du panneau,
  * puis on le MARQUE (`data-gallery-tool-action`) pour que tout le reste le
  * cible par attribut — plus jamais par son texte (qui peut changer).
  */
 var GALLERY_TOOL_ACTION_INDEX = 0;
-var GALLERY_TOOL_ACTION_LABEL = "Envoyer vers l'outil";
+// Libellé COURT (un simple mot, comme `iv.mpSend` du pack) : le préfixe de
+// l'aria-label explicité par `galleryMarkActionButton`.
+var GALLERY_TOOL_ACTION_LABEL = 'Éditer';
 
 /**
  * Index + libellé de l'action « Réinitialiser les modifications » dans le pied
@@ -6445,12 +6619,25 @@ var GALLERY_RESET_ACTION_INDEX = 1;
 var GALLERY_RESET_ACTION_LABEL = 'Réinitialiser les modifications';
 
 /**
- * Index de l'action « Télécharger » dans le pied du panneau d'infos (3e action,
- * juste après la réinitialisation). Repérée par POSITION puis MARQUÉE
+ * Index de l'action « Télécharger… » dans le pied du panneau d'infos (3e
+ * action, juste après la réinitialisation). Repérée par POSITION puis MARQUÉE
  * (`data-gallery-download-action`) pour que son libellé et son explication
- * puissent dire le FORMAT réellement produit (`galleryApplyDownloadFormatLabels`).
+ * disent ce que le clic va faire (`galleryApplyDownloadFormatLabels`).
  */
 var GALLERY_DOWNLOAD_ACTION_INDEX = 2;
+
+/**
+ * Disponibilité de l'action « Télécharger… » : jamais de bouton mort — sans
+ * média affiché, le bouton est DÉSACTIVÉ ET EXPLIQUÉ (title + aria-label).
+ * Avec un média, la raison annonce le dialogue de format (image) ou le
+ * téléchargement direct dans le format d'origine (vidéo / audio).
+ * @param {object|null} item média affiché par le panneau
+ * @returns {{enabled: boolean, reason: string}}
+ */
+function galleryDownloadActionAvailability(item) {
+  if (!item) return { enabled: false, reason: GALLERY_SAVE_DISABLED_REASON };
+  return { enabled: true, reason: gallerySaveReason(item) };
+}
 
 /**
  * Index + libellé + explication de l'action « Exporter… » (dernière action du
@@ -6473,8 +6660,8 @@ function galleryExportActionAvailability(item) {
 }
 
 /**
- * Pose (après rendu de la brique) l'explication d'un bouton « Envoyer vers
- * l'outil » DÉSACTIVÉ : un bouton grisé n'est jamais muet — `title` +
+ * Pose (après rendu de la brique) l'explication d'un bouton « Éditer »
+ * DÉSACTIVÉ : un bouton grisé n'est jamais muet — `title` +
  * `aria-label` disent POURQUOI. Microtâche post-rendu (la brique n'a pas de
  * slot de hint).
  */
@@ -6496,6 +6683,22 @@ function galleryScheduleToolActionHint(av) {
  */
 function galleryScheduleResetActionHint(av) {
   galleryState.lastResetAvailability = av;
+  if (galleryState.toolHintScheduled) return;
+  galleryState.toolHintScheduled = true;
+  var run = function () {
+    galleryState.toolHintScheduled = false;
+    galleryApplyToolActionHint();
+  };
+  if (typeof queueMicrotask === 'function') queueMicrotask(run);
+  else Promise.resolve().then(run);
+}
+
+/**
+ * Même mécanisme pour l'action « Télécharger… » : un bouton grisé n'est JAMAIS
+ * muet (title + aria-label disent POURQUOI).
+ */
+function galleryScheduleDownloadActionHint(av) {
+  galleryState.lastDownloadAvailability = av;
   if (galleryState.toolHintScheduled) return;
   galleryState.toolHintScheduled = true;
   var run = function () {
@@ -6555,16 +6758,19 @@ function galleryApplyToolActionHint() {
   galleryMarkActionButton(btns, GALLERY_EXPORT_ACTION_INDEX, 'data-gallery-export-action',
     'data-gallery-export-enabled', GALLERY_EXPORT_ACTION_LABEL,
     galleryState.lastExportAvailability);
-  // Bouton « Télécharger » du panneau : marqué pour que son libellé et son
-  // explication puissent dire le FORMAT réellement produit.
-  var dl = btns[GALLERY_DOWNLOAD_ACTION_INDEX] || null;
-  if (dl) dl.setAttribute('data-gallery-download-action', '1');
+  // Bouton « Télécharger… » du panneau : marqué par position, avec l'état et
+  // l'explication (dialogue de format pour une image, direct sinon, ou raison
+  // du grisage sans média) — puis libellé/explication définitifs.
+  var cur = galleryCurrentItem();
+  galleryMarkActionButton(btns, GALLERY_DOWNLOAD_ACTION_INDEX, 'data-gallery-download-action',
+    'data-gallery-download-enabled', gallerySaveLabel(cur),
+    galleryState.lastDownloadAvailability);
   galleryApplyDownloadFormatLabels();
 }
 
 /**
  * Charge les capacités (une seule requête par session, mise en cache) pour que
- * l'action « Envoyer vers l'outil » ne reste pas désactivée faute de connaître
+ * l'action « Éditer » (outil externe) ne reste pas désactivée faute de connaître
  * le bloc `minipaint`.
  * Re-rend le panneau courant UNIQUEMENT si la disponibilité change.
  */
@@ -7533,7 +7739,7 @@ function galleryMinipaintHideOverlay() {
  * peut répondre 202/503.
  */
 function galleryOpenTool(item) {
-  if (!item) { galleryToast("Sélectionnez une image à envoyer vers l'outil.", 'info'); return false; }
+  if (!item) { galleryToast("Sélectionnez une image à éditer.", 'info'); return false; }
   var av = galleryToolAvailability(item);
   if (!av.enabled) { galleryToast(av.reason, 'info'); return false; }
   var mp = galleryState.minipaint;
@@ -7579,7 +7785,7 @@ function galleryCloseTool(force) {
   var mp = galleryState.minipaint;
   if (!mp || !mp.open) return false;
   if (!force && mp.saving && typeof window.confirm === 'function') {
-    if (!window.confirm("Fermer l'outil ? L'enregistrement en cours sera abandonné.")) return false;
+    if (!window.confirm("Fermer l'éditeur ? L'enregistrement en cours sera abandonné.")) return false;
   }
   galleryMinipaintStopWatch();
   if (mp.mode === 'fenetre' && mp.win) {
@@ -12025,6 +12231,14 @@ window.AppGallery = {
   // (aucune conversion silencieuse).
   downloadLabel: galleryDownloadLabel,
   downloadTitle: galleryDownloadTitle,
+  // SAUVEGARDE UNITAIRE : le format se choisit dans la modale (image) ;
+  // vidéo/audio partent directement.
+  saveItem: gallerySaveItem,
+  saveLabel: gallerySaveLabel,
+  saveTitle: gallerySaveTitle,
+  saveReason: gallerySaveReason,
+  saveOpensFormatDialog: gallerySaveOpensFormatDialog,
+  downloadActionAvailability: galleryDownloadActionAvailability,
   applyDownloadFormatLabels: galleryApplyDownloadFormatLabels,
   exportHintText: galleryExportHintText,
   exportActionAvailability: galleryExportActionAvailability,

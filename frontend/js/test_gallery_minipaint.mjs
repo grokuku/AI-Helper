@@ -2,8 +2,10 @@
 // Usage : node frontend/js/test_gallery_minipaint.mjs   (via ./js/run_js_tests.sh)
 //
 // Modèle verrouillé ici (version éditée + nouvelle fenêtre) :
-//   1. l'action du panneau d'infos est « Envoyer vers l'outil » et PLUS
-//      « Éditer » (mutant U8) ; elle est ACTIVE sur une image ;
+//   1. l'action du panneau d'infos (index 0) est l'OUTIL EXTERNE, de libellé
+//      COURT « Éditer » (comme la clé `iv.mpSend` du pack) et PLUS le
+//      libellé long « Envoyer vers l'outil » (mutant U8) ; elle est ACTIVE
+//      sur une image ;
 //   2. elle est DÉSACTIVÉE ET EXPLIQUÉE (title + aria-label) sur une vidéo
 //      (U2), quand l'outil est désactivé dans les réglages (U1) et quand le
 //      serveur ne le sert pas (available=false) ou n'annonce rien (U9) ;
@@ -368,6 +370,10 @@ console.log("0. Câblage statique");
     "l'action « Réinitialiser les modifications » existe dans le panneau");
   ok(!/id:\s*'edit'/.test(APP_GALLERY), "U8 : l'action 'edit' a DISPARU des actions du panneau");
   ok(APP_GALLERY.indexOf("label: '✎ Éditer'") === -1, "U8 : plus de libellé « ✎ Éditer »");
+  ok(APP_GALLERY.indexOf("Envoyer vers l'outil") === -1,
+    "le libellé long « Envoyer vers l'outil » a DISPARU de la source");
+  ok(APP_GALLERY.indexOf("label: 'Éditer'") !== -1,
+    "l'action outil porte le libellé COURT « Éditer »");
   ok(APP_GALLERY.indexOf("galleryDownloadUrl") !== -1, "l'URL source passe par galleryDownloadUrl");
   ok(APP_GALLERY.indexOf("window.open(") !== -1, "l'outil s'ouvre par window.open (nouvelle fenêtre)");
   // V1 : plus AUCUN appel au flux d'upload dérivé (init/chunk/complete).
@@ -378,8 +384,8 @@ console.log("0. Câblage statique");
   ok(APP_GALLERY.indexOf("/edition'") !== -1, "le front écrit la version éditée sur /edition");
 }
 
-/* ══ 1. Bouton « Envoyer vers l'outil » : actif sur une image ═════════════ */
-console.log("1. Bouton « Envoyer vers l'outil » : actif sur une image, aucun « Éditer »");
+/* ══ 1. Bouton « Éditer » (outil externe) : actif sur une image ══════════ */
+console.log("1. Bouton « Éditer » (outil externe) : actif sur une image");
 AppGallery.start();
 await settle(24);
 {
@@ -387,10 +393,14 @@ await settle(24);
   const btn = toolButton();
   ok(!!btn, "bouton présent dans le panneau d'infos");
   eq(btn.disabled, false, "ACTIF sur une image");
+  eq(btn.textContent.trim(), "Éditer", "libellé COURT de l'action outil = « Éditer »");
+  eq(footerButtons()[0], btn, "l'action « Éditer » reste l'action d'INDEX 0 du pied");
   eq(btn.getAttribute("data-gallery-tool-enabled"), "1", "état exposé");
   ok(/jamais écrasé/i.test(btn.title), "title explique (« l'original n'est jamais écrasé ») : " + btn.title);
-  eq(footerButtons().filter((b) => /Éditer/.test(b.textContent)).length, 0,
-    "U8 : aucun bouton « Éditer » dans le pied du panneau");
+  ok(/^Éditer — /.test(btn.getAttribute("aria-label") || ""),
+    "aria-label explicité (préfixe du libellé court) : " + btn.getAttribute("aria-label"));
+  eq(footerButtons().filter((b) => /Éditer/.test(b.textContent)).length, 1,
+    "un seul bouton « Éditer » dans le pied du panneau (l'action outil)");
 }
 
 /* ══ 2. Vidéo : désactivé ET expliqué (U2) ════════════════════════════════ */
@@ -401,7 +411,7 @@ console.log("2. Vidéo : bouton désactivé, expliqué, sans effet (U2)");
   ok(!!btn, "bouton toujours présent sur une vidéo");
   eq(btn.disabled, true, "U2 : désactivé sur une vidéo");
   ok(/image/i.test(btn.title) && /vidéo/i.test(btn.title), "title dit POURQUOI : " + btn.title);
-  ok(/^Envoyer vers l'outil — /.test(btn.getAttribute("aria-label") || ""), "aria-label explicité");
+  ok(/^Éditer — /.test(btn.getAttribute("aria-label") || ""), "aria-label explicité");
   const before = calls.length;
   btn.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
   await settle();

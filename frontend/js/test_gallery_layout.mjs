@@ -486,4 +486,69 @@ console.log("6. Masque : follower dans la boîte de l'img, barre flottante hors 
     "note du masque : bas-gauche, en absolu (hors follower, jamais zoomée)");
 }
 
+/* ══ 7. Panneau d'infos LISIBLE : grille 2 colonnes, jamais coupé en plein
+      mot (les 6 actions du pied se partageaient 300 px, ~42 px chacune). ══ */
+console.log("7. Panneau d'infos : grille 2 colonnes, libellés jamais coupés en plein mot");
+{
+  const css = APP_CSS.replace(/\/\*[\s\S]*?\*\//g, "");
+  const footer = (css.match(/#gallery-info\s+\.holaf-infopane-actions--footer\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(footer.length > 0, "le pied du panneau d'infos est mis en page sous #gallery-info");
+  ok(/display\s*:\s*grid/.test(footer), "pied du panneau : GRILLE (plus une rangée de 6 boutons flex)");
+  ok(/grid-template-columns\s*:\s*repeat\(\s*2\s*,/.test(footer),
+    "grille à 2 COLONNES (chaque bouton ~137 px dans 300 px)");
+  const btn = (css.match(/#gallery-info\s+\.holaf-infopane-actions--footer\s+\.holaf-infopane-button\s*\{([^{}]*)\}/) || [])[1] || "";
+  ok(btn.length > 0, "les boutons du pied du panneau ont leur propre règle");
+  ok(/word-break\s*:\s*normal/.test(btn),
+    "[Z5] word-break:normal — fini le `break-word` hérité de la racine de la brique");
+  ok(/overflow-wrap\s*:\s*normal/.test(btn),
+    "[Z5] overflow-wrap:normal — aucune coupure au milieu d'un mot");
+  ok(/hyphens\s*:\s*none/.test(btn), "[Z5] hyphens:none — pas de césure automatique");
+  ok(/box-sizing\s*:\s*border-box/.test(btn) && /width\s*:\s*100%/.test(btn),
+    "chaque bouton remplit sa colonne (largeur = 100 % de la cellule grille)");
+  ok(/min-width\s*:\s*0/.test(btn), "min-width:0 : la cellule grille peut se contraindre sans déborder");
+  ok(/flex\s*:\s*(initial|none|0)/.test(btn),
+    "le `flex: 1` de la brique est neutralisé (la grille dimensionne)");
+  // Les 6 actions sont TOUJOURS là, dans le MÊME ordre (index 0..5 marqués par
+  // position dans app-gallery.js) : la mise en page ne touche pas aux index.
+  for (const [idx, id] of [[0, "minipaint"], [1, "reset-edits"], [2, "download"],
+    [3, "favorite"], [4, "download-workflow"], [5, "exporter"]]) {
+    const i = APP_GALLERY.indexOf("id: '" + id + "'");
+    ok(i !== -1, "action `" + id + "` toujours déclarée dans le panneau d'infos");
+    ok(APP_GALLERY.indexOf("var GALLERY_" + (idx === 0 ? "TOOL" : idx === 1 ? "RESET"
+      : idx === 2 ? "DOWNLOAD" : idx === 5 ? "EXPORT" : "FAVORITE") + "_ACTION_INDEX") !== -1
+      || idx === 3 || idx === 4,
+      "index " + idx + " (`" + id + "`) toujours repérable par position");
+  }
+  eq((APP_GALLERY.match(/var GALLERY_DOWNLOAD_ACTION_INDEX = (\d+);/) || [])[1], "2",
+    "GALLERY_DOWNLOAD_ACTION_INDEX reste 2 (les tests et le hint par position en dépendent)");
+  eq((APP_GALLERY.match(/var GALLERY_EXPORT_ACTION_INDEX = (\d+);/) || [])[1], "5",
+    "GALLERY_EXPORT_ACTION_INDEX reste 5 (dernière action du pied)");
+  // Pleine largeur : le panneau d'infos n'est pas une colonne étroite centrée.
+  ok(!/#gallery-info\s*\{[^}]*max-width/s.test(css),
+    "[négatif] #gallery-info n'est pas borné en largeur (pas de colonne étroite centrée)");
+}
+
+/* ══ 8. Menus : libellés alignés sur la galerie ComfyUI (mêmes mots) ═══════ */
+console.log("8. Menus : tri, plage de dates et recherche alignés sur le pack");
+{
+  const sortSel = (TAB_HTML.match(/<select id="gallery-filter-sort"[\s\S]*?<\/select>/) || [""])[0];
+  ok(sortSel.length > 0, "#gallery-filter-sort trouvé");
+  ok(/<option value="created_at_desc">Plus récents<\/option>/.test(sortSel),
+    "[Z7] tri par défaut : « Plus récents » (comme le pack)");
+  ok(/<option value="created_at_asc">Plus anciens<\/option>/.test(sortSel),
+    "[Z7] tri inverse : « Plus anciens » (comme le pack)");
+  ok(!/>Récents</.test(sortSel) && !/>Anciens</.test(sortSel),
+    "[Z7] [négatif] plus de libellé « Récents » / « Anciens » isolés dans le tri");
+  const fromLabel = (TAB_HTML.match(/<label for="gallery-filter-from"[^>]*>([^<]*)</) || [])[1] || "";
+  const toLabel = (TAB_HTML.match(/<label for="gallery-filter-to"[^>]*>([^<]*)</) || [])[1] || "";
+  eq(fromLabel.trim(), "De", "[Z7] plage de dates : borne basse « De » (comme le pack)");
+  eq(toLabel.trim(), "À", "[Z7] plage de dates : borne haute « À » (comme le pack)");
+  const search = (TAB_HTML.match(/<input id="gallery-search"[^>]*>/) || [])[0] || "";
+  ok(search.indexOf('placeholder="Rechercher un nom de fichier..."') !== -1,
+    "[Z7] recherche : placeholder « Rechercher un nom de fichier... » (comme le pack)");
+  // Les libellés des formats (modale d'export) ne bougent pas.
+  ok(TAB_HTML.indexOf("Original (sans conversion)") !== -1,
+    "les libellés de format de la modale restent inchangés");
+}
+
 console.log("\n\u2705 test_gallery_layout : " + n + " assertions PASSENT");

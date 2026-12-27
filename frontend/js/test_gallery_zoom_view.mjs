@@ -838,31 +838,53 @@ console.log("10. Badges de tuile : 🔍 (zoom), ⛶ (plein écran), ⭐ + 4 acti
   }
 }
 
-/* ══ 11. Bouton ⤓ de la vue zoom : il DIT le format réellement téléchargé ══ */
-console.log("11. Bouton ⤓ de la vue zoom : le titre dit le format (aucune conversion silencieuse)");
+/* ══ 11. Bouton ⤓ de la vue zoom : le libellé DIT ce que le clic fait ══════ */
+console.log("11. Bouton ⤓ de la vue zoom : libellé honnête (dialogue de format pour une image)");
 {
   const zoomDl = () => window.document.getElementById("gallery-zoom-download");
   ok(!!zoomDl(), "prérequis : bouton ⤓ présent dans la vue zoom");
+  // Une IMAGE : le format se choisit dans la modale → les points de suspension
+  // l'annoncent (parité avec « Exporter » de la galerie ComfyUI).
+  ok(AppGallery.saveOpensFormatDialog(mediaItems[0]),
+    "prérequis : le média affiché est une image (dialogue de format)");
   AppGallery.setExportFormat("");
   await settle(4);
   eq(zoomDl().textContent, "⤓", "le glyphe du bouton reste ⤓");
-  eq(zoomDl().getAttribute("aria-label"), "Télécharger", "sans préférence : aria-label neutre (« Télécharger »)");
-  ok(String(zoomDl().title).indexOf("aucune conversion") !== -1,
-    "sans préférence : le title dit que c'est l'original (aucune conversion)");
+  eq(zoomDl().getAttribute("aria-label"), "Télécharger…",
+    "image : aria-label « Télécharger… » (un dialogue de format suit)");
+  ok(String(zoomDl().title).indexOf("Télécharger…") === 0,
+    "image : le title annonce le dialogue de format");
+  ok(/PNG \/ JPG \/ WEBP \/ TIFF/.test(String(zoomDl().title)),
+    "le title nomme les formats proposés par la modale");
+  ok(String(zoomDl().title).indexOf("aucune conversion") === -1,
+    "[négatif] une image n'annonce PAS un téléchargement direct silencieux");
   AppGallery.setExportFormat("jpg");
   await settle(4);
-  eq(zoomDl().getAttribute("aria-label"), "Télécharger en JPG",
-    "format JPG actif : l'aria-label dit le format");
-  ok(String(zoomDl().title).indexOf("Télécharger en JPG") === 0,
-    "format JPG actif : le title dit le format");
-  ok(String(zoomDl().title).indexOf("format d'origine") !== -1,
-    "le title rappelle que vidéos et audio restent dans leur format d'origine");
-  AppGallery.setExportFormat("webp");
-  await settle(4);
-  eq(zoomDl().getAttribute("aria-label"), "Télécharger en WEBP", "format WEBP : libellé suivi");
+  eq(zoomDl().getAttribute("aria-label"), "Télécharger…",
+    "format préféré actif : le bouton reste un dialogue (« Télécharger… »)");
   AppGallery.setExportFormat("");
   await settle(4);
-  eq(zoomDl().getAttribute("aria-label"), "Télécharger", "retour à l'original : libellé neutre");
+  // Une VIDÉO : aucune conversion possible → téléchargement direct assumé.
+  {
+    const video = {
+      id: 990, filename: "clip.mp4", kind: "video", ext: ".mp4", size: 2000,
+      created_at: "2025-01-02T03:00:00Z", subfolder: "s", thumb_available: true, favorite: false,
+    };
+    mediaItems.push(video);
+    state.lightboxItem = video;
+    AppGallery.applyDownloadFormatLabels();
+    await settle(4);
+    eq(zoomDl().getAttribute("aria-label"), "Télécharger",
+      "vidéo : aria-label « Télécharger » (aucun dialogue)");
+    ok(String(zoomDl().title).indexOf("Télécharger…") === -1,
+      "[négatif] une vidéo n'annonce PAS de dialogue de format");
+    ok(String(zoomDl().title).indexOf("origine") !== -1,
+      "vidéo : le title dit que le fichier part dans son format d'origine");
+    state.lightboxItem = null;
+    mediaItems.pop();
+    AppGallery.applyDownloadFormatLabels();
+    await settle(4);
+  }
 }
 
 console.log("\n\u2705 test_gallery_zoom_view : " + n + " assertions PASSENT");

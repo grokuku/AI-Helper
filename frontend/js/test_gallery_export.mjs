@@ -213,7 +213,9 @@ const dom = new JSDOM(`<!doctype html><html><body>
       <button type="button" id="gallery-action-download">⤓ Télécharger</button>
       <button type="button" id="gallery-export-open-bar">⤓ Exporter…</button>
     </div>
-    <button type="button" id="gallery-zoom-download" title="Télécharger">⤓</button>
+    <div id="gallery-zoom-view" class="gallery-zoom-view" style="display: none">
+      <button type="button" id="gallery-zoom-download" title="Télécharger">⤓</button>
+    </div>
     ${TEMPLATE_HTML}
   </div>
 </body></html>`, { pretendToBeVisual: true, url: "http://localhost/" });
@@ -672,48 +674,67 @@ console.log("11. Accès au choix du format + libellés véridiques (aucune conve
     await settle(16);
   }
 
-  // 5) Y3 : les libellés/tooltips DISENT le format réellement produit — plus
-  //    aucune conversion silencieuse (même règle que l'export groupé).
+  // 5) Y3 : les libellés/tooltips DISENT ce que le clic va faire — plus
+  //    aucune conversion silencieuse. TROIS niveaux :
+  //      • sauvegarde UNITAIRE d'une IMAGE = « Télécharger… » (dialogue de
+  //        format, parité avec « Exporter » du pack ComfyUI) ;
+  //      • sauvegarde UNITAIRE d'une VIDÉO / AUDIO = « Télécharger » (direct) ;
+  //      • téléchargement GROUPÉ (barre de sélection) = format préféré collant.
   eq(AppGallery.downloadLabel(), "Télécharger",
-    "sans préférence : libellé inchangé (« Télécharger »)");
-  eq(paneDownloadBtn().textContent, "Télécharger", "panneau d'infos : « Télécharger » (original)");
+    "sans préférence : libellé groupé inchangé (« Télécharger »)");
+  ok(AppGallery.saveOpensFormatDialog(mediaItems[0]),
+    "prérequis : mediaItems[0] est une image → dialogue de format");
+  eq(AppGallery.saveLabel(mediaItems[0]), "Télécharger…",
+    "[Z4] image : libellé « Télécharger… » (les points de suspension annoncent la modale)");
+  eq(AppGallery.saveLabel(mediaItems[2]), "Télécharger",
+    "vidéo : libellé « Télécharger » (aucun dialogue)");
+  eq(AppGallery.saveLabel(mediaItems[3]), "Télécharger",
+    "audio : libellé « Télécharger » (aucun dialogue)");
+  eq(paneDownloadBtn().textContent, "Télécharger…",
+    "[Z4] panneau d'infos, image affichée : « Télécharger… »");
+  ok(paneDownloadBtn().title.indexOf("Télécharger…") === 0,
+    "panneau d'infos : le title reprend le libellé");
+  ok(/PNG \/ JPG \/ WEBP \/ TIFF/.test(paneDownloadBtn().title),
+    "panneau d'infos : le title nomme les formats de la modale");
   eq(bulkBtn().textContent.trim(), "⤓ Télécharger", "barre de sélection : « ⤓ Télécharger » (original)");
-  ok(zoomBtn().title.indexOf("aucune conversion") !== -1,
-    "vue zoom : le title dit que c'est l'original (aucune conversion)");
-  ok(paneDownloadBtn().title.indexOf("aucune conversion") !== -1,
-    "panneau d'infos : le title dit que c'est l'original");
+  ok(bulkBtn().title.indexOf("originaux") !== -1,
+    "barre de sélection : le title dit « les originaux sélectionnés »");
+  eq(zoomBtn().getAttribute("aria-label"), "Télécharger…",
+    "vue zoom (image) : aria-label « Télécharger… »");
+  ok(/PNG \/ JPG \/ WEBP \/ TIFF/.test(String(zoomBtn().title)),
+    "vue zoom : le title nomme les formats de la modale");
 
   AppGallery.setExportFormat("jpg");
   await settle();
   eq(AppGallery.downloadLabel(), "Télécharger en JPG",
-    "format actif : downloadLabel() dit le format");
+    "format actif : downloadLabel() (GROUPÉ) dit le format");
   ok(AppGallery.downloadTitle().indexOf("Télécharger en JPG") === 0,
-    "format actif : downloadTitle() dit le format");
-  ok(paneDownloadBtn().textContent.indexOf("Télécharger en JPG") !== -1,
-    "Y3 : panneau d'infos → « Télécharger en JPG » (plus de conversion silencieuse)");
+    "format actif : downloadTitle() (GROUPÉ) dit le format");
+  eq(paneDownloadBtn().textContent, "Télécharger…",
+    "Y3 : panneau d'infos, image : reste « Télécharger… » (le format se choisit dans la modale)");
   ok(paneDownloadBtn().title.indexOf("JPG") !== -1,
-    "Y3 : panneau d'infos : le title dit aussi le format");
+    "Y3 : panneau d'infos : le title nomme quand même JPG (formats proposés)");
   ok(bulkBtn().textContent.indexOf("Télécharger en JPG") !== -1,
-    "Y3 : barre de sélection → « ⤓ Télécharger en JPG »");
-  ok(String(zoomBtn().title).indexOf("Télécharger en JPG") !== -1,
-    "Y3 : vue zoom → title « Télécharger en JPG… »");
-  eq(zoomBtn().getAttribute("aria-label"), "Télécharger en JPG",
-    "vue zoom : aria-label = libellé (le glyphe ⤓ ne change pas)");
+    "Y3 : barre de sélection → « ⤓ Télécharger en JPG » (groupé, format préféré collant)");
+  eq(zoomBtn().getAttribute("aria-label"), "Télécharger…",
+    "vue zoom (image) : aria-label « Télécharger… » (le glyphe ⤓ ne change pas)");
   eq(zoomBtn().textContent, "⤓", "le glyphe de la vue zoom est inchangé");
   {
     const tileDl = window.document.querySelector('#gallery-grid [data-holaf-action="download"]');
     ok(!!tileDl, "prérequis : action ⤓ d'une tuile");
-    ok(String(tileDl.title).indexOf("Télécharger en JPG") !== -1,
-      "Y3 : tuile → le titre de l'action ⤓ dit le format");
-    eq(tileDl.getAttribute("aria-label"), AppGallery.downloadTitle(),
-      "tuile : aria-label aligné sur le title");
+    ok(String(tileDl.title).indexOf("Télécharger…") === 0,
+      "Y3 : tuile d'image → le titre de l'action ⤓ annonce le dialogue de format");
+    ok(String(tileDl.title).indexOf("PNG / JPG / WEBP / TIFF") !== -1,
+      "tuile : le titre nomme les formats proposés");
+    eq(tileDl.getAttribute("aria-label"), tileDl.title,
+      "tuile : aria-label aligné sur le title (média de CETTE tuile)");
   }
-  // Retour à l'original : les libellés redeviennent neutres (aucune trace).
+  // Retour à l'original : le groupé redevient neutre (aucune trace).
   AppGallery.setExportFormat("");
   await settle();
-  eq(paneDownloadBtn().textContent, "Télécharger", "retour à l'original : libellé neutre");
+  eq(paneDownloadBtn().textContent, "Télécharger…", "retour à l'original : panneau toujours « Télécharger… »");
   eq(bulkBtn().textContent.trim(), "⤓ Télécharger", "retour à l'original : barre neutre");
-  eq(zoomBtn().getAttribute("aria-label"), "Télécharger", "retour à l'original : vue zoom neutre");
+  eq(zoomBtn().getAttribute("aria-label"), "Télécharger…", "retour à l'original : vue zoom « Télécharger… »");
   eq(AppGallery.downloadLabel(), "Télécharger", "retour à l'original : downloadLabel() neutre");
 
   // 6) Cible SANS IMAGE (vidéo seule) : la modale le DIT au lieu de promettre
@@ -746,6 +767,185 @@ console.log("11. Accès au choix du format + libellés véridiques (aucune conve
   await settle(16);
   AppGallery.setExportFormat("");
   state.grid.selection.clear();
+  await settle();
+}
+
+/* ══ 12. SAUVEGARDE : le format se choisit AU MOMENT D'ENREGISTRER ═══════
+   Parité avec la galerie ComfyUI (le bouton d'export ouvre le dialogue de
+   format) : le bouton « Télécharger… » d'une IMAGE ouvre la modale ; une
+   VIDÉO / un AUDIO part directement (aucune conversion possible).            */
+console.log("12. Sauvegarde unitaire : modale de format pour une image, direct sinon");
+{
+  const paneDownloadBtn = () => window.document.querySelector(
+    "#gallery-info .holaf-infopane-actions--footer [data-gallery-download-action='1']");
+  const zoomBtn = () => window.document.getElementById("gallery-zoom-download");
+  const tileDl = () => window.document.querySelector('#gallery-grid [data-holaf-action="download"]');
+  const resetLog = () => { state.downloadLog.length = 0; state.lastDownload = null; };
+
+  // État connu : aucune préférence, UNE image sélectionnée, panneau d'infos sur
+  // une AUTRE image (id 1 vs id 2) → prouve que la cible est ÉPINGLÉE sur le
+  // média sauvegardé, pas sur la sélection.
+  AppGallery.setExportFormat("");
+  state.grid.selection.set([2]);
+  await settle();
+  await state.infoPane.show(mediaItems[0]);        // a.png (image, id 1)
+  await settle(16);
+  ok(!modalRoot(), "prérequis : aucune modale ouverte");
+
+  // 1) Z1 : clic « Télécharger… » sur une IMAGE → MODALE, aucun téléchargement
+  //    direct.
+  resetLog();
+  eq(paneDownloadBtn().textContent, "Télécharger…",
+    "[Z4] image affichée : le bouton dit « Télécharger… »");
+  paneDownloadBtn().click();
+  await settle(16);
+  ok(!!modalRoot(), "[Z1] « Télécharger… » sur une image OUVRE la modale de format");
+  eq(state.downloadLog.length, 0,
+    "[Z1] aucun téléchargement direct avant le choix du format");
+  eq(state.lastDownload, null, "[Z1] state.lastDownload reste vide (rien n'est parti)");
+  ok(modalRoot().textContent.indexOf("Ajouter à la file d'export") !== -1,
+    "c'est bien la modale d'export");
+  ok(modalRoot().querySelector(".holaf-modal-header").textContent.indexOf("Exportation de 1") !== -1,
+    "la modale cible UN seul élément (le média sauvegardé)");
+
+  // 2) Validation : le fichier part au format choisi, pour la cible ÉPINGLÉE.
+  pickRadio("jpg");
+  modalBtn("Ajouter à la file d'export").click();
+  await settle(16);
+  eq(state.downloadLog.length, 1, "1 fichier enfilé après validation");
+  eq(state.downloadLog[0].id, 1, "cible épinglée : le média SAUVEGARDÉ (id 1), pas la sélection (id 2)");
+  ok(state.downloadLog[0].url.indexOf("/api/media/1/export?format=jpg") === 0,
+    "le fichier part bien au format choisi dans la modale (JPG)");
+  ok(!modalRoot(), "la modale se referme après validation");
+  AppGallery.setExportFormat("");
+  await settle();
+
+  // 3) Z3 : une VIDÉO se télécharge DIRECTEMENT (aucune modale, aucune question
+  //    inutile — le backend ne convertit pas la vidéo).
+  await state.infoPane.show(mediaItems[2]);        // c.mp4 (vidéo, id 3)
+  await settle(16);
+  resetLog();
+  eq(paneDownloadBtn().textContent, "Télécharger",
+    "vidéo affichée : le bouton dit « Télécharger » (sans points de suspension)");
+  ok(paneDownloadBtn().title.indexOf("origine") !== -1,
+    "vidéo : le title dit que le fichier part dans son format d'origine");
+  paneDownloadBtn().click();
+  await settle(16);
+  ok(!modalRoot(), "[Z3] une vidéo n'ouvre PAS la modale de format");
+  eq(state.downloadLog.length, 1, "[Z3] la vidéo part directement");
+  eq(state.downloadLog[0].url, "/api/media/3/download", "[Z3] URL d'origine de la vidéo");
+
+  // 4) Un AUDIO : même règle que la vidéo (direct, aucune modale).
+  await state.infoPane.show(mediaItems[3]);        // d.mp3 (audio, id 4)
+  await settle(16);
+  resetLog();
+  eq(paneDownloadBtn().textContent, "Télécharger", "audio affiché : « Télécharger »");
+  paneDownloadBtn().click();
+  await settle(16);
+  ok(!modalRoot(), "[Z3] un audio n'ouvre PAS la modale de format");
+  eq(state.downloadLog.length, 1, "[Z3] l'audio part directement");
+  eq(state.downloadLog[0].url, "/api/media/4/download", "[Z3] URL d'origine de l'audio");
+
+  // 5) Z2 : le bouton ⤓ de la VUE ZOOM suit la même règle (modale pour une
+  //    image, direct pour une vidéo).
+  state.lightboxItem = mediaItems[0];               // image
+  AppGallery.applyDownloadFormatLabels();
+  await settle(4);
+  resetLog();
+  eq(zoomBtn().getAttribute("aria-label"), "Télécharger…",
+    "vue zoom (image) : aria-label « Télécharger… »");
+  zoomBtn().click();
+  await settle(16);
+  ok(!!modalRoot(), "[Z2] ⤓ de la vue zoom (image) OUVRE la modale de format");
+  eq(state.downloadLog.length, 0, "[Z2] aucun téléchargement direct");
+  modalBtn("Annuler").click();
+  await settle(16);
+  ok(!modalRoot(), "Annuler referme la modale sans rien télécharger");
+  eq(state.downloadLog.length, 0, "[négatif] Annuler ne télécharge rien");
+  ok(state.exportTargets === null, "la cible épinglée est relâchée à la fermeture");
+
+  state.lightboxItem = mediaItems[2];               // vidéo
+  AppGallery.applyDownloadFormatLabels();
+  await settle(4);
+  resetLog();
+  eq(zoomBtn().getAttribute("aria-label"), "Télécharger",
+    "vue zoom (vidéo) : aria-label « Télécharger »");
+  zoomBtn().click();
+  await settle(16);
+  ok(!modalRoot(), "[Z3] ⤓ de la vue zoom (vidéo) n'ouvre PAS la modale");
+  eq(state.downloadLog.length, 1, "[Z3] la vidéo part directement depuis la vue zoom");
+  state.lightboxItem = null;
+  AppGallery.applyDownloadFormatLabels();
+  await settle(4);
+
+  // 6) L'action rapide ⤓ d'une TUILE : même règle. La grille a été montée sur
+  //    les images (a.png/b.png) → modale.
+  await state.infoPane.show(mediaItems[0]);
+  await settle(16);
+  {
+    const t = tileDl();
+    ok(!!t, "prérequis : action ⤓ d'une tuile");
+    resetLog();
+    t.click();
+    await settle(16);
+    ok(!!modalRoot(), "⤓ d'une tuile d'image OUVRE la modale de format");
+    eq(state.downloadLog.length, 0, "⤓ d'une tuile : aucun téléchargement direct");
+    // La cible épinglée est le média de LA TUILE cliquée.
+    eq(AppGallery.exportTargetItems().length, 1, "cible unique (le média de la tuile)");
+    modalBtn("Annuler").click();
+    await settle(16);
+  }
+
+  // 7) Z6 : sans média affiché, l'action est DÉSACTIVÉE ET EXPLIQUÉE (jamais
+  //    de bouton mort). On interroge l'action telle que la brique la consomme.
+  {
+    const actions = (state.infoPane && state.infoPane._actions) || [];
+    const dl = actions.filter((a) => a && a.id === "download")[0] || null;
+    ok(!!dl, "action `download` déclarée dans le panneau d'infos");
+    const av0 = AppGallery.downloadActionAvailability(null);
+    eq(av0.enabled, false, "[Z6] aucun média → action désactivée");
+    ok(typeof av0.reason === "string" && av0.reason.length > 0,
+      "[Z6] un bouton désactivé n'est JAMAIS muet (raison non vide)");
+    eq(dl.isEnabled(null), false, "[Z6] isEnabled(null) = false");
+    eq(dl.isEnabled(undefined), false, "[Z6] isEnabled(undefined) = false");
+    ok(state.lastDownloadAvailability && state.lastDownloadAvailability.enabled === false,
+      "[Z6] la disponibilité évaluée est mémorisée (pour le title/aria-label)");
+    ok(!!(state.lastDownloadAvailability && state.lastDownloadAvailability.reason),
+      "[Z6] la raison du grisage est conservée");
+    eq(AppGallery.downloadActionAvailability(IMG).enabled, true,
+      "helper : média affiché → action disponible");
+    eq(dl.isEnabled(IMG), true, "isEnabled(image) = true");
+    await state.infoPane.show(mediaItems[0]);
+    await settle(16);
+    eq(paneDownloadBtn().disabled, false, "bouton réactivé après réaffichage du média");
+  }
+
+  // 8) La barre de SÉLECTION garde le comportement GROUPÉ : format préféré
+  //    collant, aucun modal par item.
+  AppGallery.setExportFormat("webp");
+  state.grid.selection.set([1, 2]);
+  await settle();
+  resetLog();
+  {
+    const bulk = window.document.getElementById("gallery-action-download");
+    ok(!!bulk, "prérequis : bouton de téléchargement groupé");
+    ok(bulk.textContent.indexOf("Télécharger en WEBP") !== -1,
+      "barre de sélection : le libellé dit le format préféré (WEBP)");
+    globalThis.galleryBulkDownload = AppGallery.bulkDownload;
+    ok(typeof globalThis.galleryBulkDownload === "function",
+      "(le handler de la barre est branché par index.html)");
+    AppGallery.bulkDownload();
+    await settle();
+    ok(!modalRoot(), "[négatif] le téléchargement groupé n'ouvre AUCUNE modale");
+    eq(state.downloadLog.length >= 1, true, "le groupé télécharge bien");
+    ok(state.downloadLog.every((d) => d.url.indexOf("format=webp") !== -1),
+      "chaque fichier du lot part au format préféré collant");
+  }
+  await sleep(520);
+  await settle();
+  AppGallery.setExportFormat("");
+  state.grid.selection.clear();
+  resetLog();
   await settle();
 }
 

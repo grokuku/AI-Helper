@@ -847,6 +847,42 @@
        libellés restent insécables et la rangée se replie proprement. */
     #gallery-actions .gallery-action-btn { white-space: nowrap; }
     #gallery-actions-label { line-height: 1.2; }
+
+    /* ===== Galerie : PIED DU PANNEAU D'INFOS (actions du média) ==========
+       La brique holaf-infopane pose `.holaf-infopane-actions` en `flex` :
+       ses 6 boutons `flex: 1` se partageaient 300 px, soit ~42 px chacun —
+       les libellés (« Réinitialiser les modifications », « Télécharger… ») se
+       coupaient EN PLEIN MOT (« Réinit / ialiser ») — le libellé court
+       « Éditer » de l'action outil (index 0) remplace l'ancien libellé long.
+       Ici : GRILLE 2 COLONNES (chaque bouton ~137 px sur deux lignes
+       lisibles) et coupure de mot DÉSACTIVÉE — on hérite sinon du
+       `word-break: break-word` de la racine de la brique. Aucune règle de
+       la brique n'est modifiée : on ne surcharge que sous #gallery-info.
+       Les boutons gardent leur ORDRE (les index 0..5 restent ceux que
+       `galleryApplyToolActionHint` marque par position). */
+    #gallery-info .holaf-infopane-actions--footer {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+      align-items: stretch;
+      margin-top: 15px;
+    }
+    #gallery-info .holaf-infopane-actions--footer .holaf-infopane-button {
+      /* La grille dimensionne (plus de `flex: 1` hérité de la brique). */
+      flex: initial;
+      min-width: 0;
+      width: 100%;
+      box-sizing: border-box;
+      padding: 6px 8px;
+      font-size: 12px;
+      line-height: 1.25;
+      /* JAMAIS de coupure au milieu d'un mot : retour à la ligne aux
+         espaces uniquement (override explicite du `break-word` hérité). */
+      word-break: normal;
+      overflow-wrap: normal;
+      hyphens: none;
+      white-space: normal;
+    }
     /* Sélecteur du preset « compatible vision » pour l'auto-tag IA : borné en
        largeur (noms longs tronqués) pour ne pas casser la rangée d'actions. */
     #gallery-auto-tag-preset { max-width: 160px; }
