@@ -90,9 +90,10 @@ def semantic_search():
         return jsonify([])
 
     results = []
+    query_norm = vector_norm(query_vec)  # norme de la requete : calculee une fois
     for row in rows:
         vec = json.loads(row['embedding'])
-        similarity = cosine_similarity(query_vec, vec)
+        similarity = cosine_similarity_normed(query_vec, query_norm, vec, vector_norm(vec))
         if similarity < min_confidence:
             continue
         results.append({

@@ -143,7 +143,7 @@ def list_or_create_keywords():
     # ── Branche sémantique : recherche par embedding ──
     if semantic_text:
         try:
-            from embeddings import cosine_similarity, generate_embedding
+            from embeddings import cosine_similarity_normed, generate_embedding, vector_norm
             qe = generate_embedding(semantic_text)
             if qe:
                 # Pré-filtrer par les mêmes conditions SQL (privacy, section, nsfw, etc.)
@@ -169,13 +169,14 @@ def list_or_create_keywords():
                 scored = []
                 q_lower = q.lower() if q else ''
                 neg_lower = q_neg.lower() if q_neg else ''
+                qe_norm = vector_norm(qe)  # norme de la requete : calculee une fois
                 for r in sem_rows:
                     try:
                         emb = json.loads(r['embedding'])
                     except Exception:
                         logging.exception("keywords: embedding parse failed in semantic search")
                         continue
-                    sim = cosine_similarity(qe, emb)
+                    sim = cosine_similarity_normed(qe, qe_norm, emb, vector_norm(emb))
                     if sim < min_confidence:
                         continue
                     # Appliquer filtres texte q (+) et q_neg (-) sur 4 champs
@@ -699,13 +700,14 @@ def check_keyword_duplicates():
     # Phase 2: slow operations — NO DB connection held
     semantic_matches = []
     try:
-        from embeddings import cosine_similarity, generate_embedding
+        from embeddings import cosine_similarity_normed, generate_embedding, vector_norm
         vec = generate_embedding(keyword)
         if vec:
+            vec_norm = vector_norm(vec)  # norme de la requete : calculee une fois
             for r in all_rows:
                 try:
                     ref_vec = json.loads(r['embedding'])
-                    sim = cosine_similarity(vec, ref_vec)
+                    sim = cosine_similarity_normed(vec, vec_norm, ref_vec, vector_norm(ref_vec))
                     if sim >= threshold:
                         semantic_matches.append({
                             'id': r['id'],
@@ -779,17 +781,27 @@ def scan_keyword_duplicates():
     # Phase 2: O(n²) computation — NO DB connection held
     semantic_groups = []
     try:
-        from embeddings import cosine_similarity
+        from embeddings import cosine_similarity_normed, vector_norm
+        # Parser chaque embedding UNE seule fois et precalculer sa norme :
+        # le parsing (json.loads d'un vecteur de ~15 Ko) et les normes etaient
+        # refaits a chaque paire (O(n²)) avant cette mise en cache.
+        # Les lignes dont l'embedding est illisible sont ecartees ici, comme
+        # elles l'etaient dans l'ancienne boucle (elles ne pouvaient jamais
+        # former ni rejoindre un groupe).
+        parsed = []
+        for r in rows:
+            try:
+                vec = json.loads(r['embedding'])
+                parsed.append((r, vec, vector_norm(vec)))
+            except Exception:
+                logging.exception("keywords: embedding parse failed in semantic groups")
+                continue
+
         # Construire des groupes par similarite
         visited = set()
         threshold = 0.85
-        for i, r1 in enumerate(rows):
+        for i, (r1, v1, n1) in enumerate(parsed):
             if r1['id'] in visited:
-                continue
-            try:
-                v1 = json.loads(r1['embedding'])
-            except Exception:
-                logging.exception("keywords: embedding parse failed in semantic groups")
                 continue
             group = [{
                 'id': r1['id'],
@@ -799,24 +811,19 @@ def scan_keyword_duplicates():
                 'similarity': 1.0,
             }]
             visited.add(r1['id'])
-            for j, r2 in enumerate(rows):
+            for j, (r2, v2, n2) in enumerate(parsed):
                 if j <= i or r2['id'] in visited:
                     continue
-                try:
-                    v2 = json.loads(r2['embedding'])
-                    sim = cosine_similarity(v1, v2)
-                    if sim >= threshold:
-                        group.append({
-                            'id': r2['id'],
-                            'keyword': r2['keyword'],
-                            'description': r2['description'],
-                            'privacy_status': r2['privacy_status'],
-                            'similarity': round(sim, 4),
-                        })
-                        visited.add(r2['id'])
-                except Exception:
-                    logging.exception("keywords: embedding parse failed in group inner loop")
-                    continue
+                sim = cosine_similarity_normed(v1, n1, v2, n2)
+                if sim >= threshold:
+                    group.append({
+                        'id': r2['id'],
+                        'keyword': r2['keyword'],
+                        'description': r2['description'],
+                        'privacy_status': r2['privacy_status'],
+                        'similarity': round(sim, 4),
+                    })
+                    visited.add(r2['id'])
             if len(group) > 1:
                 group.sort(key=lambda x: x['similarity'], reverse=True)
                 semantic_groups.append(group)

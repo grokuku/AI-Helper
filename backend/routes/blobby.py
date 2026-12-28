@@ -104,10 +104,12 @@ def blobby_memory_search():
         return jsonify({'results': [], 'mode': 'semantic'})
 
     scored = []
+    query_norm = vector_norm(query_vec)  # norme de la requete : calculee une fois
     for r in rows:
         try:
             mem_vec = json.loads(r['embedding']) if r['embedding'] else None
-            sim = cosine_similarity(query_vec, mem_vec) if mem_vec else 0
+            sim = (cosine_similarity_normed(query_vec, query_norm, mem_vec, vector_norm(mem_vec))
+                   if mem_vec else 0)
         except Exception:
             sim = 0
         # Score = similarité * (importance / 5)

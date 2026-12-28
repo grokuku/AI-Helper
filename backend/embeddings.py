@@ -16,6 +16,7 @@ GEMINI_MODEL     (defaut: gemini-embedding-001)
 """
 
 import json
+import operator
 import os
 import urllib.error
 import urllib.request
@@ -223,6 +224,46 @@ def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     norm_b = sum(b * b for b in vec_b) ** 0.5
     if norm_a == 0 or norm_b == 0:
         return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def vector_norm(vec: list[float]) -> float:
+    """Norme euclidienne d'un vecteur, precalculable hors d'une boucle.
+
+    L'expression est VOLONTAIREMENT celle de cosine_similarity
+    (``sum(a * a for a in vec) ** 0.5``) et non ``math.sqrt(...)`` : les deux
+    different sur le dernier bit pour ~0,09 % des flottants, ce qui casserait
+    la parite au bit pres avec cosine_similarity.
+    """
+    return sum(a * a for a in vec) ** 0.5
+
+
+def cosine_similarity_normed(vec_a: list[float], norm_a: float,
+                             vec_b: list[float], norm_b: float) -> float:
+    """Cosine similarity avec normes precalculees (variante pour boucles).
+
+    Donne EXACTEMENT le meme flottant que ``cosine_similarity(vec_a, vec_b)`` :
+    - le produit scalaire est somme dans le meme ordre (``sum(map(operator.mul,
+      ...))`` parcourt les deux vecteurs de l'index 0 vers la fin, comme
+      ``zip`` dans la comprehension generatrice) ;
+    - les normes sont calculees par :func:`vector_norm`, qui reprend
+      l'expression exacte de cosine_similarity.
+
+    Seul le cout change : parsing des embeddings et normes peuvent etre sortis
+    de la boucle (cas des comparaisons O(n²) type scan de doublons).
+
+    Args:
+        vec_a: Premier vecteur.
+        norm_a: Norme de ``vec_a`` (``vector_norm(vec_a)``).
+        vec_b: Second vecteur.
+        norm_b: Norme de ``vec_b`` (``vector_norm(vec_b)``).
+
+    Returns:
+        float: Similarite cosinus, 0.0 si l'une des normes est nulle.
+    """
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    dot = sum(map(operator.mul, vec_a, vec_b))
     return dot / (norm_a * norm_b)
 
 

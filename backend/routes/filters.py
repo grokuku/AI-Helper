@@ -284,7 +284,7 @@ def _rebuild_filter_cache(cur, filter_id, config, user_id=None):
 
     if semantic_text:
         try:
-            from embeddings import cosine_similarity, generate_embedding
+            from embeddings import cosine_similarity_normed, generate_embedding, vector_norm
             qe = generate_embedding(semantic_text)
             # Pré-filtrer section/nsfw/subsection dans la requête SQL (hidden_ids appliqué APRES la limite)
             sem_privacy_where, sem_privacy_params = _privacy_filter(user_id) if user_id else ("k.privacy_status = 'public'", [])
@@ -318,9 +318,10 @@ def _rebuild_filter_cache(cur, filter_id, config, user_id=None):
             scored = []
             q_lower = search_text.lower() if search_text else ''
             neg_lower = search_neg.lower() if search_neg else ''
+            qe_norm = vector_norm(qe)  # norme de la requete : calculee une fois
             for r in cur.fetchall():
                 emb = json.loads(r['embedding'])
-                sim = cosine_similarity(qe, emb)
+                sim = cosine_similarity_normed(qe, qe_norm, emb, vector_norm(emb))
                 if sim < min_confidence:
                     continue
                 # Appliquer texte (+) et exclusion (-) sur 4 champs (identique à loadKeywords)

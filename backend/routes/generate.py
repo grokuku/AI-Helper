@@ -78,7 +78,7 @@ def generate_prompt():
                 kind = 'semantic'
                 hint = elem.get('hint', '').strip()
                 try:
-                    from embeddings import cosine_similarity, generate_embedding
+                    from embeddings import cosine_similarity_normed, generate_embedding, vector_norm
                     qe = generate_embedding(elem['text'])
                     gen_privacy_where, gen_privacy_params = _privacy_filter(user_id)
                     cur.execute(
@@ -88,9 +88,10 @@ def generate_prompt():
                     rows = cur.fetchall()
                     if rows:
                         scored = []
+                        qe_norm = vector_norm(qe)  # norme de la requete : calculee une fois
                         for r in rows:
                             emb = json.loads(r['embedding'])
-                            sim = cosine_similarity(qe, emb)
+                            sim = cosine_similarity_normed(qe, qe_norm, emb, vector_norm(emb))
                             if sim >= 0.45:
                                 scored.append((r['id'], sim))
                         if scored:

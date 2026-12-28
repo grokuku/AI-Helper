@@ -993,10 +993,11 @@ def _resolve_ep_semantic_keyword(cur, user_id, elem):
         cur.execute(f"SELECT k.keyword, ke.embedding FROM keywords k JOIN keyword_embeddings ke ON ke.keyword_id = k.id WHERE {ep_privacy_where}", ep_privacy_params)
         rows = cur.fetchall()
         scored = []
+        qv_norm = vector_norm(qv)  # norme de la requete : calculee une fois
         for r in rows:
             vec = json.loads(r['embedding']) if r['embedding'] else None
             if vec:
-                s = cosine_similarity(qv, vec)
+                s = cosine_similarity_normed(qv, qv_norm, vec, vector_norm(vec))
                 if s >= 0.45:
                     scored.append((r['keyword'], s))
         scored.sort(key=lambda x: x[1], reverse=True)

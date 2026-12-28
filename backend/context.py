@@ -25,7 +25,14 @@ from auth import (
     verify_jwt,
 )
 from cryptography.fernet import Fernet
-from embeddings import cosine_similarity, generate_embedding, is_available, set_config
+from embeddings import (
+    cosine_similarity,
+    cosine_similarity_normed,
+    generate_embedding,
+    is_available,
+    set_config,
+    vector_norm,
+)
 from exporter import export_to_markdown
 from extensions import BASE_DIR, DB_PATH, MD_PATH, app, oauth
 from flask import (
@@ -71,7 +78,8 @@ __all__ = [
     'request', 'jsonify', 'send_file', 'send_from_directory', 'session',
     'redirect', 'render_template_string', 'g', 'Response',
     'parse_markdown', 'export_to_markdown',
-    'generate_embedding', 'cosine_similarity', 'is_available', 'set_config',
+    'generate_embedding', 'cosine_similarity', 'cosine_similarity_normed',
+    'vector_norm', 'is_available', 'set_config',
     'make_discord_session', 'check_whitelist_access', 'get_user_guilds', 'get_guild_member',
     'get_user_info', 'avatar_url', 'get_logged_user',
     'create_jwt', 'create_refresh_token', 'verify_jwt', 'jwt_required',
