@@ -534,6 +534,30 @@
                 </div>
               </div>
             </div>
+            <hr class="border-slate-200 dark:border-slate-700">
+            <!-- RELAIS COMFYUI : la page de dessin du téléphone (node « AIH Phone
+                 Canvas » du pack) passe par AI-Helper. TOUT se règle ici :
+                 l'URL du pack et le jeton MCP du pack (blobbyMcpToken). -->
+            <div>
+              <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-300 mb-2">Relais ComfyUI (page de dessin du téléphone)</h3>
+              <p class="text-xs text-slate-400 mb-2">Le QR code de la node « AIH Phone Canvas » pointe ici (<code>/api/comfy/draw/&lt;jeton&gt;</code>) : le téléphone n'a besoin d'aucun compte, le jeton à usage unique est la clé. Ces deux réglages servent aux appels AI-Helper → pack (page de dessin et réception du PNG).</p>
+              <div class="space-y-2">
+                <div class="flex gap-2 items-center">
+                  <label class="text-xs text-slate-500 w-28 shrink-0">URL du pack</label>
+                  <input type="text" id="admin-comfy-base-url" placeholder="http://comfy:8188" class="flex-1 px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
+                </div>
+                <div class="flex gap-2 items-center">
+                  <label class="text-xs text-slate-500 w-28 shrink-0">Jeton MCP</label>
+                  <input type="password" id="admin-comfy-token" placeholder="••••••" class="flex-1 px-3 py-1.5 text-sm border border-slate-300 rounded-md dark:bg-slate-700 dark:border-slate-600 dark:text-slate-200">
+                </div>
+                <p class="text-xs text-slate-400">Le jeton est celui du pack (blobbyMcpToken). Il est stocké chiffré et n'est jamais réaffiché : laisser le champ vide conserve le jeton enregistré.</p>
+                <div class="flex gap-2 flex-wrap items-center">
+                  <button onclick="saveComfyConfig()" class="px-3 py-1.5 text-sm font-medium bg-indigo-600 text-white rounded-md hover:bg-indigo-500 transition">Sauvegarder</button>
+                  <span id="admin-comfy-status" class="text-xs px-2 py-1 rounded bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-400">...</span>
+                  <span id="admin-comfy-state" class="text-xs text-slate-400"></span>
+                </div>
+              </div>
+            </div>
           </div>
 
           <!-- Tab: Embedding -->

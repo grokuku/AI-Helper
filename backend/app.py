@@ -63,6 +63,8 @@ from routes.admin import *
 from routes.albums import *
 from routes.auth import *
 from routes.blobby import *
+# Relais AI-Helper → pack ComfyUI-AI-Helper (page de dessin smartphone).
+from routes.comfy import *
 from routes.elements_presets import *
 from routes.enhance import *
 from routes.export import *
@@ -228,7 +230,7 @@ def _log_request_start():
     g.pop('_activity_touched', None)
     g.pop('_activity_request', None)
     g.request_start_time = time.time()
-    logger.debug("→ %s %s", request.method, request.path)
+    logger.debug("→ %s %s", request.method, loggable_path(request.path))
 
 
 @app.after_request
@@ -244,7 +246,8 @@ def _log_request_end(response):
     duration_ms = 0
     if hasattr(g, 'request_start_time'):
         duration_ms = round((time.time() - g.request_start_time) * 1000, 2)
-    logger.info("← %s %s — %d (%.2f ms)", request.method, request.path, response.status_code, duration_ms)
+    logger.info("← %s %s — %d (%.2f ms)", request.method,
+                loggable_path(request.path), response.status_code, duration_ms)
     return response
 
 

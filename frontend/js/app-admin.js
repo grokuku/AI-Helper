@@ -230,6 +230,7 @@
       if (tab === 'embedding') loadOllamaConfig();
       if (tab === 'global') loadSftpConfig();
       if (tab === 'global') loadMinipaintConfig();
+      if (tab === 'global') loadComfyConfig();
       if (tab === 'backup') loadBackupConfig();
     }
 
@@ -1119,6 +1120,68 @@
           // L'URL normalisée (un « / » final peut avoir été ajouté) et la langue
           // RETENUES par le serveur remplacent la saisie.
           loadMinipaintConfig();
+        } else if (st) {
+          st.textContent = '❌ ' + ((data && data.error) || 'Refusé');
+          st.className = 'text-xs px-2 py-1 rounded bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-400';
+        }
+      } catch (err) {
+        showModal('Erreur', err.message, 'error');
+      }
+    }
+
+    // === Relais ComfyUI (page de dessin du téléphone) ===
+
+    // Deux réglages, et rien d'autre : l'URL du pack / de ComfyUI et le jeton
+    // MCP du pack (blobbyMcpToken), envoyé en Authorization: Bearer lors des
+    // appels serveur→pack. Le jeton ne revient JAMAIS en clair : le GET n'expose
+    // qu'un aperçu masqué (••••1234) et un drapeau de présence — laisser le
+    // champ vide conserve donc le jeton déjà enregistré.
+    async function loadComfyConfig() {
+      try {
+        var res = await fetch(API + '/admin/settings/comfy');
+        if (!res.ok) return;
+        var data = await res.json();
+        var url = document.getElementById('admin-comfy-base-url');
+        var token = document.getElementById('admin-comfy-token');
+        if (url) url.value = data.base_url || '';
+        if (token) {
+          token.value = '';
+          token.placeholder = data.token_set ? (data.token || '••••••') : '••••••';
+        }
+        var state = document.getElementById('admin-comfy-state');
+        if (state) {
+          // L'état RÉEL du serveur, dit en clair : sans URL, le relais répond 503.
+          var parts = [];
+          parts.push(data.base_url_effective
+            ? 'Relais actif → ' + data.base_url_effective
+            : 'Relais inactif (URL du pack manquante) : la page de dessin répondra 503');
+          if (data.token_from_env) parts.push('jeton fourni par COMFY_MCP_TOKEN');
+          if (data.base_url_from_env) parts.push('URL fournie par COMFY_BASE_URL');
+          state.textContent = parts.join(' — ');
+        }
+      } catch (err) {
+        console.error('loadComfyConfig:', err);
+      }
+    }
+
+    async function saveComfyConfig() {
+      var st = document.getElementById('admin-comfy-status');
+      var baseUrl = document.getElementById('admin-comfy-base-url').value.trim();
+      var token = document.getElementById('admin-comfy-token').value.trim();
+      try {
+        var res = await fetch(API + '/admin/settings/comfy', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ base_url: baseUrl, token: token })
+        });
+        var data = await res.json();
+        if (res.ok) {
+          if (st) {
+            st.textContent = 'Sauvegardé !';
+            st.className = 'text-xs px-2 py-1 rounded bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-400';
+            setTimeout(function() { st.textContent = '...'; st.className = 'text-xs px-2 py-1 rounded bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-400'; }, 2000);
+          }
+          loadComfyConfig();
         } else if (st) {
           st.textContent = '❌ ' + ((data && data.error) || 'Refusé');
           st.className = 'text-xs px-2 py-1 rounded bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-400';
