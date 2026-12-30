@@ -103,6 +103,7 @@ def _isolated(monkeypatch, app):
     monkeypatch.delenv("COMFY_BASE_URL", raising=False)
     monkeypatch.delenv("COMFY_MCP_TOKEN", raising=False)
     monkeypatch.delenv("AIH_ALLOW_PRIVATE_COMFY_HOSTS", raising=False)
+    monkeypatch.delenv("COMFY_DRAW_LINK_TTL_MAX_S", raising=False)
     _clear_all()
     vider_cache_monitor()
     yield
@@ -488,8 +489,10 @@ def test_draw_links_enregistre_et_borne_expires(client, make_token):
     assert resp.status_code == 200, resp.get_data(as_text=True)
     body = resp.get_json()
     assert body["status"] == "ok"
-    assert body["expires_at"] <= int(now) + 3601  # plafonné (TTL_MAX 3600)
-    assert body["expires_at"] > int(now)
+    # Plafonné à DRAW_LINK_TTL_MAX_S (24 h) : la session de dessin du pack peut
+    # vivre aussi longtemps que la node ComfyUI reste ouverte, mais pas au-delà.
+    assert body["expires_at"] <= int(now) + 86401
+    assert body["expires_at"] > int(now) + 3600, "un expires de 2 h doit passer"
 
     # Un expires déjà passé n'est jamais conservé tel quel : ramené à maintenant,
     # donc immédiatement expiré et purgé à l'appel suivant.
@@ -510,6 +513,78 @@ def test_draw_links_enregistre_et_borne_expires(client, make_token):
     # TOKEN_B (expiré sur-le-champ) a été purgé par l'appel suivant.
     assert [r["token"] for r in rows] == [TOKEN, TOKEN_C]
     assert all(r["user_id"] == "u-ok" for r in rows)
+
+
+def test_draw_links_expires_tres_lointain_borne_a_la_nouvelle_max(client, make_token):
+    """Un expires très lointain est accepté ET ramené au plafond (24 h).
+
+    La session de dessin n'a plus de limite de temps côté pack (elle vit tant
+    que la node ComfyUI reste ouverte) : l'ancien plafond d'une heure jetait
+    silencieusement une session d'une soirée. Le plafond reste nécessaire pour
+    qu'un pack bavard ne pose pas un jeton éternel.
+    """
+    import time as _time
+
+    from routes.comfy import DRAW_LINK_TTL_MAX_S
+
+    headers = _bearer(make_token, "u-long")
+    _seed_user_relay("u-long")
+    now = _time.time()
+
+    resp = client.post("/api/comfy/draw-links",
+                       json={"token": TOKEN, "expires": now + 10 * 365 * 86400},
+                       headers=headers)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    expires_at = resp.get_json()["expires_at"]
+    assert expires_at <= int(now) + int(DRAW_LINK_TTL_MAX_S) + 1
+    assert expires_at >= int(now) + int(DRAW_LINK_TTL_MAX_S) - 5
+    assert DRAW_LINK_TTL_MAX_S == 86400, "plafond par défaut : 24 h"
+
+    # Le jeton reste résolvable (lookup + purge paresseuse ne le coupent pas).
+    from routes.comfy import draw_link_user_id
+    assert draw_link_user_id(TOKEN) == "u-long"
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT expires_at FROM comfy_draw_links WHERE token = ?", (TOKEN,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None, "la purge paresseuse ne doit pas emporter un lien long"
+
+
+def test_draw_links_plafond_pilote_par_env(client, make_token, monkeypatch):
+    """``COMFY_DRAW_LINK_TTL_MAX_S`` pilote le plafond (défaut 86400 s)."""
+    import time as _time
+
+    headers = _bearer(make_token, "u-env")
+    _seed_user_relay("u-env")
+    now = _time.time()
+
+    monkeypatch.setenv("COMFY_DRAW_LINK_TTL_MAX_S", "120")
+    resp = client.post("/api/comfy/draw-links",
+                       json={"token": TOKEN, "expires": now + 7200},
+                       headers=headers)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert resp.get_json()["expires_at"] <= int(now) + 121
+
+    # Sans « expires » : le défaut est maintenant + plafond courant.
+    resp = client.post("/api/comfy/draw-links",
+                       json={"token": TOKEN_B}, headers=headers)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert resp.get_json()["expires_at"] <= int(now) + 121
+
+    # Valeur d'environnement absurde → retour au défaut (86400), jamais 0/infini.
+    from routes.comfy import DRAW_LINK_TTL_MAX_S, draw_link_ttl_max_s
+
+    monkeypatch.setenv("COMFY_DRAW_LINK_TTL_MAX_S", "n'importe quoi")
+    assert draw_link_ttl_max_s() == float(DRAW_LINK_TTL_MAX_S)
+    monkeypatch.setenv("COMFY_DRAW_LINK_TTL_MAX_S", "-10")
+    assert draw_link_ttl_max_s() == float(DRAW_LINK_TTL_MAX_S)
+    monkeypatch.setenv("COMFY_DRAW_LINK_TTL_MAX_S", "0")
+    assert draw_link_ttl_max_s() == float(DRAW_LINK_TTL_MAX_S)
+    monkeypatch.setenv("COMFY_DRAW_LINK_TTL_MAX_S", "inf")
+    assert draw_link_ttl_max_s() == float(DRAW_LINK_TTL_MAX_S)
 
 
 def test_draw_links_upsert_ne_change_pas_de_proprietaire(client, make_token):

@@ -335,9 +335,6 @@
         revoked: 'Révoquée',
         empty: 'Aucune clé API.',
         loading: 'Chargement...',
-        createdAt: 'Créée le {date}',
-        lastUsed: 'Dernière utilisation : {date}',
-        neverUsed: 'Jamais utilisée',
         revealWarning: '⚠️ Copie-la maintenant : elle ne sera plus affichée.',
         copied: 'Copié !',
         copyImpossible: 'Copie impossible.',
@@ -377,9 +374,6 @@
         revoked: 'Revoked',
         empty: 'No API key.',
         loading: 'Loading...',
-        createdAt: 'Created on {date}',
-        lastUsed: 'Last used: {date}',
-        neverUsed: 'Never used',
         revealWarning: '⚠️ Copy it now: it will never be shown again.',
         copied: 'Copied!',
         copyImpossible: 'Copy failed.',
@@ -814,29 +808,17 @@
       }
       info.appendChild(nameLine);
 
+      // HISTORIQUE RETIRÉ (demandé inutile) : la ligne ne montre plus ni la date
+      // de création ni la dernière utilisation (IP / User-Agent). Le serveur
+      // continue de les tracer (api_tokens.last_used_*, écriture throttlée) et
+      // de les renvoyer par GET /api/auth/tokens : seul l'affichage a disparu.
       var meta = document.createElement('div');
       meta.className = 'mt-0.5 text-slate-400 dark:text-slate-500';
       var prefix = document.createElement('span');
       prefix.className = 'api-token-prefix font-mono';
       prefix.textContent = tok.prefix ? (tok.prefix + '…') : '—';
       meta.appendChild(prefix);
-      var created = document.createElement('span');
-      created.className = 'api-token-created ml-2';
-      created.textContent = tApi('createdAt', { date: _formatTokenDate(tok.created_at) });
-      meta.appendChild(created);
       info.appendChild(meta);
-
-      var usage = document.createElement('div');
-      usage.className = 'api-token-usage mt-0.5 text-slate-400 dark:text-slate-500';
-      if (tok.last_used_at) {
-        var line = tApi('lastUsed', { date: _formatTokenDate(tok.last_used_at) });
-        if (tok.last_used_ip) line += ' · ' + String(tok.last_used_ip);
-        if (tok.last_used_user_agent) line += ' · ' + String(tok.last_used_user_agent).slice(0, 60);
-        usage.textContent = line;
-      } else {
-        usage.textContent = tApi('neverUsed');
-      }
-      info.appendChild(usage);
 
       row.appendChild(info);
 

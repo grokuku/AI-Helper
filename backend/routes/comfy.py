@@ -29,7 +29,8 @@ Bearer de l'app (``_login_required``), avec la config de ``g.user_id`` :
     POST /api/comfy/config/test            → sonde ``GET {base}/aih/monitor``
 
 **Aucune authentification utilisateur sur les routes de dessin** : le JETON À
-USAGE UNIQUE (TTL 15 min côté pack, borné à ``DRAW_LINK_TTL_MAX_S`` ici) EST la
+USAGE UNIQUE (le pack pose son échéance ; elle est bornée ici à
+``draw_link_ttl_max_s()``, 24 h par défaut) EST la
 capacité — c'est le contrat du pack (``tests/test_no_password.py``) et le
 téléphone arrive par un QR code, hors de tout compte AI-Helper. Le jeton est
 RÉSOLU en ``user_id`` via ``comfy_draw_links`` (alimentée par le pack) ; un
@@ -52,6 +53,7 @@ avant écriture).
 """
 
 import logging
+import math
 import os
 import re
 import threading
@@ -125,9 +127,15 @@ MONITOR_CACHE_S = 2.0
 MAX_UPLOAD_BYTES = 72 * 1024 * 1024
 
 #: Durée de vie MAXIMALE d'un jeton de dessin enregistré par le pack (secondes).
-#: Le pack en pose 15 min par défaut ; on borne pour qu'un pack bavard ne pose
-#: jamais un jeton éternel.
-DRAW_LINK_TTL_MAX_S = 3600
+#: La session de dessin du pack vit aussi longtemps que la node ComfyUI reste
+#: ouverte (seul un délai de 2 min borne l'ÉTABLISSEMENT de la connexion côté
+#: pack) : l'échéance du lien doit donc pouvoir être longue. On garde un plafond
+#: pour qu'un pack bavard ne pose jamais un jeton éternel.
+DRAW_LINK_TTL_MAX_S = 24 * 3600
+
+#: Variable d'environnement qui pilote ce plafond (secondes, défaut
+#: :data:`DRAW_LINK_TTL_MAX_S`).
+ENV_DRAW_LINK_TTL_MAX_S = 'COMFY_DRAW_LINK_TTL_MAX_S'
 
 #: Taille maximale d'un libellé de config utilisateur (affichage seulement).
 MAX_LABEL_LEN = 64
@@ -377,6 +385,30 @@ def runtime_host_error(base_url, source):
 
 
 # ── Jetons de dessin (table ``comfy_draw_links``) ──────────────────────
+
+def draw_link_ttl_max_s():
+    """Plafond d'échéance d'un jeton de dessin (secondes).
+
+    Lu à chaque appel dans ``COMFY_DRAW_LINK_TTL_MAX_S`` (défaut
+    :data:`DRAW_LINK_TTL_MAX_S`, 24 h). Une valeur absente, illisible, non
+    finie ou négative retombe sur le défaut : on ne désactive jamais le bornage
+    par une variable d'environnement mal saisie.
+
+    Returns:
+        float: plafond en secondes (> 0).
+    """
+    default = float(DRAW_LINK_TTL_MAX_S)
+    raw = str(os.environ.get(ENV_DRAW_LINK_TTL_MAX_S) or '').strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
 
 def _iso_utc(epoch):
     """Horodatage epoch → chaîne ISO 8601 UTC (comparaison lexicographique)."""
@@ -838,8 +870,8 @@ def comfy_draw_link_create():
 
     Bornes : ``token`` validé par :data:`TOKEN_RE` AVANT tout travail (400) ;
     ``expires`` (epoch en secondes) borné à ``[maintenant, maintenant +
-    DRAW_LINK_TTL_MAX_S]`` ; l'utilisateur doit avoir une configuration ComfyUI
-    exploitable (412 ``user_not_configured`` sinon).
+    draw_link_ttl_max_s()]`` (24 h par défaut) ; l'utilisateur doit avoir une
+    configuration ComfyUI exploitable (412 ``user_not_configured`` sinon).
 
     UPSERT : un jeton déjà connu voit sa DATE d'expiration mise à jour, jamais
     son propriétaire (pas de détournement de jeton).
@@ -866,9 +898,10 @@ def comfy_draw_link_create():
     token = token.strip()
 
     now = time.time()
+    ttl_max = draw_link_ttl_max_s()
     raw_expires = data.get('expires')
     if raw_expires is None or raw_expires == '':
-        expires = now + DRAW_LINK_TTL_MAX_S
+        expires = now + ttl_max
     else:
         if isinstance(raw_expires, bool):
             return jsonify({'error': "« expires » doit être un nombre (epoch)."}), 400
@@ -877,7 +910,7 @@ def comfy_draw_link_create():
         except (TypeError, ValueError):
             return jsonify({'error': "« expires » doit être un nombre (epoch)."}), 400
     # Bornage : jamais dans le passé, jamais au-delà du plafond.
-    expires = min(max(expires, now), now + float(DRAW_LINK_TTL_MAX_S))
+    expires = min(max(expires, now), now + ttl_max)
 
     base, _mcp_token, source = resolve_comfy_config(g.user_id)
     if source == 'none' or not base:

@@ -2,7 +2,11 @@
 // FRONT AI-HELPER — clés API MULTIPLES ET NOMMÉES (panneau Compte).
 //
 // Remplace l'ancien modèle « une clé + Régénérer destructif » par une LISTE :
-//   - tableau : nom · préfixe · créée le · dernière utilisation (+ IP/UA) ;
+//   - lignes : nom · préfixe (+ badge « révoquée ») — AUCUN historique affiché
+//     (ni date de création, ni dernière utilisation / IP / User-Agent : retiré
+//     à la demande de l'utilisateur, le serveur continue de les tracer) ;
+//   - la liste DÉFILE au-delà d'une hauteur max (cf. #api-tokens-list dans
+//     index.html : max-height + overflow-y + scrollbar de la charte) ;
 //   - « Nouvelle clé » (nom obligatoire) → la clé est affichée UNE SEULE FOIS,
 //     avec le bouton Copier (logique anti-masque DÉJÀ CORRIGÉE, conservée) ;
 //   - « Renommer » / « Révoquer » par ligne (confirmation avant révocation) ;
@@ -33,6 +37,7 @@ const JSDOM = await loadJsdomOrSkip("test_admin_api_tokens");
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = readFileSync(resolve(HERE, "app-admin.js"), "utf8");
+const INDEX_HTML = readFileSync(resolve(HERE, "..", "index.html"), "utf8");
 
 const HTML = `<!doctype html><html lang="fr"><body>
     <span id="settings-username"></span>
@@ -147,7 +152,7 @@ window.localStorage.setItem("aih_locale", "en");
 assert.strictEqual(window.tApi("title"), "API keys", "EN via aih_locale");
 window.localStorage.setItem("aih_locale", "fr");
 
-// ── 1. Liste : affichage nom · préfixe · création · dernière utilisation ──
+// ── 1. Liste : nom · préfixe, SANS historique (création / utilisation) ────
 tokens = [
     {
         id: 1, name: "ComfyUI salon", prefix: "aih_1a2b3c4d",
@@ -170,13 +175,28 @@ assert.strictEqual(rows.length, 2, "une ligne par clé");
 const row1 = rows[0];
 assert.ok(row1.querySelector(".api-token-name").textContent.includes("ComfyUI salon"), "le nom est affiché");
 assert.ok(row1.querySelector(".api-token-prefix").textContent.includes("aih_1a2b3c4d…"), "le préfixe est affiché (jamais la clé)");
-assert.ok(row1.querySelector(".api-token-created").textContent.length > 0, "la date de création est affichée");
-assert.ok(row1.querySelector(".api-token-usage").textContent.includes("203.0.113.7"), "IP de dernière utilisation affichée");
+// HISTORIQUE RETIRÉ : le serveur envoie encore created_at / last_used_at /
+// last_used_ip / last_used_user_agent (le faux serveur ci-dessus les met dans
+// les lignes) — l'interface ne doit PLUS rien en afficher.
+assert.strictEqual(row1.querySelector(".api-token-created"), null, "plus de date de création affichée");
+assert.strictEqual(row1.querySelector(".api-token-usage"), null, "plus de bloc « dernière utilisation » affiché");
+const listText = $("api-tokens-list").textContent;
+for (const gone of ["203.0.113.7", "ComfyUI/2.0", "Créée le", "Dernière utilisation", "Jamais utilis"] ) {
+    assert.ok(!listText.includes(gone), `l'historique « ${gone} » n'est plus affiché`);
+}
 const row2 = rows[1];
 assert.ok(row2.querySelector(".api-token-state"), "état « révoquée » affiché");
 assert.strictEqual(row2.querySelectorAll(".api-token-revoke").length, 0, "pas de bouton Révoquer sur une clé déjà révoquée");
 // La liste ne contient que le préfixe, jamais la clé complète.
 assert.ok(!$("api-tokens-list").textContent.includes("aih_created_secret"), "jamais de clé dans la liste");
+
+// ── 1bis. SCROLL : le conteneur de liste défile au lieu de déborder ───────
+const listTag = (INDEX_HTML.match(/<div[^>]*id="api-tokens-list"[^>]*>/) || [""])[0];
+assert.ok(listTag.length > 0, "index.html porte #api-tokens-list");
+assert.ok(/overflow-y-auto/.test(listTag), "#api-tokens-list porte overflow-y-auto");
+assert.ok(/max-h-\[/.test(listTag), "#api-tokens-list porte une hauteur max (max-h-…)");
+assert.ok(/scrollbar-thin/.test(listTag), "scrollbar de la charte (app.css) sur la liste");
+assert.ok(!/api-tokens-list[^"]*\bw-\d/.test(listTag), "pas de largeur étroite imposée à la liste");
 
 // ── 2. Création : nom obligatoire, clé affichée UNE SEULE FOIS + copie ────
 requests = [];
