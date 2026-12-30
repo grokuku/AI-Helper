@@ -746,3 +746,168 @@ def test_tunnel_purge_apres_inactivite(client, make_token, monkeypatch):
     monkeypatch.setattr(tunnel_comfy, "INACTIVE_TTL_S", 0.0)
     assert tunnel_comfy.tunnel_active("u-purge") is False
     assert tunnel_comfy.tunnel_status("u-purge")["active"] is False
+
+
+# ── 8. Contrat de l'APP NATIVE par le TUNNEL ───────────────────────────
+#
+# Le pack a supprimé sa page web : l'app appelle /draw/<jeton>/image (ouverture
+# + image), /draw/<jeton>/connect (idempotent) et /draw-session/<jeton> (sonde).
+# La whitelist du tunnel côté pack admet ces chemins : les tests ci-dessous
+# prouvent que la FRAME porte le bon chemin et que la réponse (binaire, 204,
+# JSON) revient par le tunnel, sans aucun appel HTTP direct.
+
+PNG_SESSION = b"\x89PNG\r\n\x1a\n" + b"image-de-session"
+SESSION_JSON = ('{"token":"' + TOKEN + '","state":"connected","name":"img.png",'
+                '"width":64,"height":48,"uploads":0}')
+
+
+def test_image_par_tunnel_200_png(client, make_token, spy):
+    """GET …/image par le tunnel : PNG binaire + ``Content-Type`` conservé."""
+    headers = _bearer(make_token, "u-image-tunnel")
+    _seed_draw_link(TOKEN, "u-image-tunnel")
+    _register_tunnel(client, headers)
+
+    pack = _Pack(client, headers, handler=lambda f: _frame_result(
+        f, status=200, body=PNG_SESSION, headers={"Content-Type": "image/png"}))
+    pack.start()
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
+    pack.join(3)
+
+    assert resp.status_code == 200
+    assert resp.data == PNG_SESSION
+    assert resp.headers["Content-Type"] == "image/png"
+    assert resp.headers["Cache-Control"] == "no-store"
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert pack.frame["method"] == "GET"
+    assert pack.frame["path"] == "/aih/draw/" + TOKEN + "/image"
+    assert pack.frame["body_b64"] is None
+    assert spy == [], "aucun appel HTTP direct ne doit partir"
+
+
+def test_image_par_tunnel_204_sans_image(client, make_token, spy):
+    """204 du pack (aucune image) : relayé tel quel, corps vide."""
+    headers = _bearer(make_token, "u-image-204")
+    _seed_draw_link(TOKEN, "u-image-204")
+    _register_tunnel(client, headers)
+
+    pack = _Pack(client, headers, handler=lambda f: _frame_result(
+        f, status=204, body=b"", headers={}))
+    pack.start()
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
+    pack.join(3)
+
+    assert resp.status_code == 204
+    assert resp.data == b""
+    assert resp.headers["Cache-Control"] == "no-store"
+    assert spy == []
+
+
+@pytest.mark.parametrize("status,etat", [(404, "missing"), (410, "expired")])
+def test_image_par_tunnel_404_et_410(client, make_token, spy, status, etat):
+    """404 / 410 du pack : le JSON (avec son ``state``) revient par le tunnel."""
+    headers = _bearer(make_token, "u-image-404")
+    _seed_draw_link(TOKEN, "u-image-404")
+    _register_tunnel(client, headers)
+
+    corps = '{"error":"session de dessin introuvable","state":"' + etat + '"}'
+    pack = _Pack(client, headers, handler=lambda f: _frame_result(
+        f, status=status, body=corps, headers={"Content-Type": "application/json"}))
+    pack.start()
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
+    pack.join(3)
+
+    assert resp.status_code == status
+    assert resp.get_json() == {"error": "session de dessin introuvable", "state": etat}
+    assert spy == []
+
+
+def test_connect_par_tunnel_idempotent(client, make_token, spy):
+    """POST …/connect par le tunnel : JSON relayé, deux appels = deux frames POST."""
+    headers = _bearer(make_token, "u-connect-tunnel")
+    _seed_draw_link(TOKEN, "u-connect-tunnel")
+    _register_tunnel(client, headers)
+
+    def handler(frame):
+        return _frame_result(frame, status=200, body=SESSION_JSON,
+                             headers={"Content-Type": "application/json"})
+
+    vus = []
+    for _ in range(2):
+        pack = _Pack(client, headers, handler=handler)
+        pack.start()
+        resp = client.post("/api/comfy/draw/" + TOKEN + "/connect")
+        pack.join(3)
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert resp.get_json()["state"] == "connected"
+        vus.append(pack.frame)
+
+    assert len(vus) == 2
+    for frame in vus:
+        assert frame["method"] == "POST"
+        assert frame["path"] == "/aih/draw/" + TOKEN + "/connect"
+        assert frame["body_b64"] is None
+    assert spy == []
+
+
+def test_draw_session_par_tunnel(client, make_token, spy):
+    """GET /api/comfy/draw-session/<jeton> : sonde relayée par le tunnel (Bearer)."""
+    headers = _bearer(make_token, "u-session-tunnel")
+    _seed_draw_link(TOKEN, "u-session-tunnel")
+    _register_tunnel(client, headers)
+
+    pack = _Pack(client, headers, handler=lambda f: _frame_result(
+        f, status=200, body=SESSION_JSON, headers={"Content-Type": "application/json"}))
+    pack.start()
+    resp = client.get("/api/comfy/draw-session/" + TOKEN, headers=headers)
+    pack.join(3)
+
+    assert resp.status_code == 200
+    assert resp.get_json()["state"] == "connected"
+    assert pack.frame["method"] == "GET"
+    assert pack.frame["path"] == "/aih/draw-session/" + TOKEN
+    assert spy == []
+
+
+def test_draw_session_par_tunnel_sans_bearer_401(client, make_token):
+    """Sans Bearer : 401 et AUCUNE frame livrée au pack."""
+    headers = _bearer(make_token, "u-session-401")
+    _seed_draw_link(TOKEN, "u-session-401")
+    _register_tunnel(client, headers)
+
+    pack = _Pack(client, headers, handler=lambda f: _frame_result(f, body=SESSION_JSON))
+    pack.start()
+    resp = client.get("/api/comfy/draw-session/" + TOKEN)
+    pack.join(1)
+
+    assert resp.status_code == 401
+    assert pack.frame is None
+
+
+def test_secrets_absents_des_logs_du_parcours_natif(client, make_token, caplog):
+    """Aucun jeton (MCP ni dessin) dans les logs d'un aller-retour par le tunnel."""
+    headers = _bearer(make_token, "u-logs-natif")
+    _seed_draw_link(TOKEN, "u-logs-natif")
+    _register_tunnel(client, headers)
+    caplog.set_level(logging.DEBUG, logger="ai_helper")
+
+    pack = _Pack(client, headers, handler=lambda f: _frame_result(
+        f, status=200, body=PNG_SESSION, headers={"Content-Type": "image/png"}))
+    pack.start()
+    assert client.get("/api/comfy/draw/" + TOKEN + "/image").status_code == 200
+    pack.join(3)
+
+    pack = _Pack(client, headers, handler=lambda f: _frame_result(
+        f, status=200, body=SESSION_JSON, headers={"Content-Type": "application/json"}))
+    pack.start()
+    assert client.post("/api/comfy/draw/" + TOKEN + "/connect").status_code == 200
+    pack.join(3)
+
+    pack = _Pack(client, headers, handler=lambda f: _frame_result(
+        f, status=200, body=SESSION_JSON, headers={"Content-Type": "application/json"}))
+    pack.start()
+    assert client.get("/api/comfy/draw-session/" + TOKEN, headers=headers).status_code == 200
+    pack.join(3)
+
+    logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert TOKEN not in logs, "le jeton de dessin ne doit pas être journalisé"
+    assert USER_TOKEN not in logs, "le jeton MCP ne doit pas être journalisé"

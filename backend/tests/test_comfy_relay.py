@@ -108,6 +108,7 @@ def _clear_settings():
         conn.execute(
             "DELETE FROM app_settings WHERE key IN ('comfy_base_url', 'comfy_mcp_token')"
         )
+        conn.execute("DELETE FROM comfy_draw_links")
         conn.commit()
     finally:
         conn.close()
@@ -626,3 +627,230 @@ def test_reglages_get_sans_jeton(client, make_token):
     assert data["base_url_effective"] == ""
     assert data["token"] == ""
     assert data["token_set"] is False
+
+
+# ── 7. Contrat de l'APP NATIVE : image / connect / draw-session ───────
+#
+# Le pack a supprimé sa page web : l'app de dessin appelle désormais
+#   GET  …/aih/draw/<jeton>/image    (CONNECTE la session + rend l'image)
+#   POST …/aih/draw/<jeton>/connect  (marque « connected », idempotent)
+#   GET  …/aih/draw-session/<jeton>  (état de session, lecture seule)
+# Ces tests couvrent la voie HTTP DIRECTE (le tunnel est couvert par
+# tests/test_comfy_tunnel.py).
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"image-de-session"
+SESSION_JSON = ('{"token":"' + TOKEN + '","state":"connected","name":"img.png",'
+                '"width":64,"height":48,"uploads":0}')
+
+
+@pytest.fixture()
+def pack(monkeypatch):
+    """Pack simulé : réponses routées par chemin (suffixe après ``BASE``)."""
+    reponses = {"get": {}, "post": {}}
+    calls = []
+
+    def _fake_get(url, **kwargs):
+        calls.append({"method": "GET", "url": url, **kwargs})
+        return reponses["get"][str(url).split(BASE, 1)[-1]]()
+
+    def _fake_post(url, **kwargs):
+        calls.append({"method": "POST", "url": url, **kwargs})
+        return reponses["post"][str(url).split(BASE, 1)[-1]]()
+
+    monkeypatch.setattr("requests.get", _fake_get)
+    monkeypatch.setattr("requests.post", _fake_post)
+    return reponses, calls
+
+
+def _seed_draw_link(token, user_id, expires_in=600):
+    import time as _time
+
+    from routes.comfy import _iso_utc
+
+    conn = get_db()
+    try:
+        conn.execute(
+            "INSERT INTO comfy_draw_links (token, user_id, expires_at, pack_id) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(token) DO UPDATE SET user_id = excluded.user_id, "
+            "expires_at = excluded.expires_at",
+            (token, user_id, _iso_utc(_time.time() + expires_in), ""),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_image_200_png_et_content_type(client, pack):
+    """GET …/image : le PNG du pack revient tel quel, ``Content-Type`` conservé."""
+    _configure()
+    reponses, calls = pack
+    reponses["get"]["/aih/draw/" + TOKEN + "/image"] = lambda: _FakeResponse(
+        200, PNG_BYTES, {"Content-Type": "image/png", "Cache-Control": "no-store"})
+
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
+
+    assert resp.status_code == 200
+    assert resp.data == PNG_BYTES
+    assert resp.headers["Content-Type"] == "image/png"
+    assert resp.headers["Cache-Control"] == "no-store"
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    call = calls[0]
+    assert call["method"] == "GET"
+    assert call["url"] == BASE + "/aih/draw/" + TOKEN + "/image"
+    assert call["headers"]["Authorization"] == "Bearer " + MCP_TOKEN
+    assert call["allow_redirects"] is False
+
+
+def test_image_204_sans_corps(client, pack):
+    """204 = aucune image (canvas vierge) : statut et corps vide passés tels quels."""
+    _configure()
+    reponses, _calls = pack
+    reponses["get"]["/aih/draw/" + TOKEN + "/image"] = lambda: _FakeResponse(
+        204, b"", {"Cache-Control": "no-store"})
+
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
+
+    assert resp.status_code == 204
+    assert resp.data == b""
+    assert resp.headers["Cache-Control"] == "no-store"
+
+
+@pytest.mark.parametrize("status,etat", [(404, "missing"), (410, "expired")])
+def test_image_404_et_410_relayes(client, pack, status, etat):
+    """Jeton inconnu / session expirée : le JSON du pack (avec ``state``) passe."""
+    _configure()
+    reponses, _calls = pack
+    corps = '{"error":"session de dessin introuvable","state":"' + etat + '"}'
+    reponses["get"]["/aih/draw/" + TOKEN + "/image"] = lambda: _FakeResponse(
+        status, corps, {"Content-Type": "application/json"})
+
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
+
+    assert resp.status_code == status
+    assert resp.get_json() == {"error": "session de dessin introuvable", "state": etat}
+    assert resp.headers["Cache-Control"] == "no-store"
+
+
+def test_image_jeton_malforme_400_sans_appel(client, pack):
+    _configure()
+    _reponses, calls = pack
+    resp = client.get("/api/comfy/draw/trop-court/image")
+    assert resp.status_code == 400
+    assert resp.headers["X-AIH-Reason"] == "token_invalid"
+    assert calls == []
+
+
+def test_connect_relaie_le_json_et_est_idempotent(client, pack):
+    """POST …/connect : JSON du pack relayé, et deux appels = même réponse."""
+    _configure()
+    reponses, calls = pack
+    reponses["post"]["/aih/draw/" + TOKEN + "/connect"] = lambda: _FakeResponse(
+        200, SESSION_JSON, {"Content-Type": "application/json"})
+
+    premier = client.post("/api/comfy/draw/" + TOKEN + "/connect")
+    second = client.post("/api/comfy/draw/" + TOKEN + "/connect")
+
+    for resp in (premier, second):
+        assert resp.status_code == 200
+        assert resp.get_json()["state"] == "connected"
+        assert resp.get_json()["width"] == 64
+        assert resp.headers["Cache-Control"] == "no-store"
+    assert premier.get_json() == second.get_json()
+    assert len(calls) == 2
+    assert calls[0]["method"] == "POST"
+    assert calls[0]["url"] == BASE + "/aih/draw/" + TOKEN + "/connect"
+    # Aucun corps envoyé : le jeton porte tout le contrat.
+    assert calls[0].get("data") is None
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_connect_404_et_410_relayes(client, pack, status):
+    _configure()
+    reponses, _calls = pack
+    reponses["post"]["/aih/draw/" + TOKEN + "/connect"] = lambda: _FakeResponse(
+        status, '{"error":"expirée","state":"expired"}',
+        {"Content-Type": "application/json"})
+
+    resp = client.post("/api/comfy/draw/" + TOKEN + "/connect")
+
+    assert resp.status_code == status
+    assert resp.get_json()["state"] == "expired"
+
+
+def test_draw_session_200_json(client, make_token, pack):
+    """GET /api/comfy/draw-session/<jeton> : état de session relayé (Bearer requis)."""
+    _configure()
+    reponses, calls = pack
+    _ensure_user("u-session", "user")
+    _seed_draw_link(TOKEN, "u-session")
+    reponses["get"]["/aih/draw-session/" + TOKEN] = lambda: _FakeResponse(
+        200, SESSION_JSON, {"Content-Type": "application/json"})
+    headers = {"Authorization": "Bearer " + make_token("u-session", role="user")}
+
+    resp = client.get("/api/comfy/draw-session/" + TOKEN, headers=headers)
+
+    assert resp.status_code == 200
+    assert resp.get_json()["state"] == "connected"
+    assert calls[0]["url"] == BASE + "/aih/draw-session/" + TOKEN
+    assert calls[0]["headers"]["Authorization"] == "Bearer " + MCP_TOKEN
+
+
+def test_draw_session_sans_bearer_401(client, pack):
+    """La sonde décrit la SESSION d'un utilisateur : Bearer obligatoire."""
+    _configure()
+    _reponses, calls = pack
+    _seed_draw_link(TOKEN, "u-session")
+    assert client.get("/api/comfy/draw-session/" + TOKEN).status_code == 401
+    assert calls == [], "aucun appel sortant sans authentification"
+
+
+def test_draw_session_jeton_d_un_autre_404(client, make_token, pack):
+    """Le jeton d'un AUTRE utilisateur : 404 générique, jamais relayé."""
+    _configure()
+    _reponses, calls = pack
+    _ensure_user("u-proprio", "user")
+    _ensure_user("u-intrus", "user")
+    _seed_draw_link(TOKEN, "u-proprio")
+    headers = {"Authorization": "Bearer " + make_token("u-intrus", role="user")}
+
+    resp = client.get("/api/comfy/draw-session/" + TOKEN, headers=headers)
+
+    assert resp.status_code == 404
+    assert resp.headers["X-AIH-Reason"] == "token_unknown"
+    assert calls == []
+
+
+def test_aucun_secret_dans_les_nouvelles_routes(client, make_token, pack, caplog):
+    """Ni le jeton MCP ni le jeton de dessin ne sortent en réponse ou en log."""
+    _configure()
+    reponses, _calls = pack
+    _ensure_user("u-session", "user")
+    _seed_draw_link(TOKEN, "u-session")
+    headers = {"Authorization": "Bearer " + make_token("u-session", role="user")}
+    caplog.set_level(logging.DEBUG, logger="ai_helper")
+
+    reponses["get"]["/aih/draw/" + TOKEN + "/image"] = lambda: _FakeResponse(
+        200, PNG_BYTES, {"Content-Type": "image/png"})
+    reponses["get"]["/aih/draw-session/" + TOKEN] = lambda: _FakeResponse(
+        200, '{"state":"connected","echo":"' + MCP_TOKEN + '"}',
+        {"Content-Type": "application/json"})
+    reponses["post"]["/aih/draw/" + TOKEN + "/connect"] = lambda: _FakeResponse(
+        200, '{"state":"connected","echo":"' + MCP_TOKEN + '"}',
+        {"Content-Type": "application/json"})
+
+    reponses_image = client.get("/api/comfy/draw/" + TOKEN + "/image")
+    reponses_connect = client.post("/api/comfy/draw/" + TOKEN + "/connect")
+    reponses_session = client.get("/api/comfy/draw-session/" + TOKEN, headers=headers)
+
+    assert reponses_image.status_code == 200
+    assert MCP_TOKEN not in reponses_image.data.decode("utf-8", "replace")
+    for resp in (reponses_connect, reponses_session):
+        assert resp.status_code == 200
+        assert MCP_TOKEN not in resp.get_data(as_text=True)
+    for resp in (reponses_image, reponses_connect, reponses_session):
+        assert MCP_TOKEN not in str(resp.headers)
+        assert TOKEN not in str(resp.headers)
+    logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert MCP_TOKEN not in logs, "le jeton MCP ne doit jamais être journalisé"
+    assert TOKEN not in logs, "le jeton de dessin ne doit pas être journalisé"
