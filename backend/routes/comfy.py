@@ -436,6 +436,36 @@ def runtime_host_error(base_url, source):
     return validate_comfy_url(base_url, comfy_allow_private_hosts_setting()) or ''
 
 
+def _http_target_with_fallback(owner):
+    """Config HTTP exploitable pour ``owner`` : URL utilisateur, sinon repli global.
+
+    Une URL PAR UTILISATEUR refusée par la politique anti-SSRF (``http://``,
+    hôte privé sans opt-in) n'est PAS une impasse : avec le tunnel inverse, le
+    dessin n'a plus besoin de cette URL, elle ne sert que de repli HTTP. On
+    tente donc le repli global (``comfy_base_url`` puis ``COMFY_BASE_URL``)
+    quand ``comfy_global_fallback`` est actif. Le motif de refus n'est rendu
+    (``host_error``) que si AUCUN repli n'est utilisable — l'appelant renvoie
+    alors un 403 actionnable.
+
+    Args:
+        owner (str | None): propriétaire de la config (``None`` ⇒ serveur seul).
+
+    Returns:
+        tuple[str, str, str, str]: ``(base_url, mcp_token, source, host_error)``.
+    """
+    base, mcp_token, source = resolve_comfy_config(owner)
+    host_err = runtime_host_error(base, source)
+    if not host_err:
+        return base, mcp_token, source, ''
+    logger.warning("[comfy] URL du pack par utilisateur refusée : %s", host_err)
+    if comfy_global_fallback_enabled():
+        gbase, gtoken, gsource = _global_config()
+        if gbase:
+            logger.warning("[comfy] repli sur la config globale (%s)", gsource)
+            return gbase, gtoken, gsource, ''
+    return base, mcp_token, source, host_err
+
+
 # ── Jetons de dessin (table ``comfy_draw_links``) ──────────────────────
 
 def draw_link_ttl_max_s():
@@ -516,36 +546,45 @@ def resolve_relay_target(token=None, user_id=None):
     répond pas dans le délai. Un tunnel actif suffit donc — aucune URL ComfyUI
     n'est nécessaire côté AI-Helper.
 
+    Une URL PAR UTILISATEUR refusée par la politique anti-SSRF (``http://``,
+    hôte privé) ne bloque plus le relais : le repli global est tenté (cf.
+    :func:`_http_target_with_fallback`) ; ``host_error`` n'est renseigné que si
+    rien n'est exploitable.
+
     Returns:
-        dict: ``{'user_id', 'base', 'mcp_token', 'source', 'tunnel'}``.
-            ``tunnel`` est vrai si un pack est connecté pour cet utilisateur ;
-            ``base`` est vide quand aucune config HTTP n'est exploitable.
+        dict: ``{'user_id', 'base', 'mcp_token', 'source', 'tunnel',
+            'host_error'}``. ``tunnel`` est vrai si un pack est connecté pour
+            cet utilisateur ; ``base`` est vide quand aucune config HTTP n'est
+            exploitable ; ``host_error`` porte le motif de refus de l'URL
+            utilisateur quand aucun repli n'existe (``""`` sinon).
     """
     if token is not None:
         owner = draw_link_user_id(token)
         if owner:
-            base, mcp_token, source = resolve_comfy_config(owner)
+            base, mcp_token, source, host_err = _http_target_with_fallback(owner)
             return {
                 'user_id': owner,
                 'base': base,
                 'mcp_token': mcp_token,
                 'source': source,
                 'tunnel': tunnel_comfy.tunnel_active(owner),
+                'host_error': host_err,
             }
         if not comfy_global_fallback_enabled():
             return {'user_id': None, 'base': '', 'mcp_token': '', 'source': 'none',
-                    'tunnel': False}
+                    'tunnel': False, 'host_error': ''}
         base, mcp_token, source = resolve_comfy_config(None)
         return {'user_id': None, 'base': base, 'mcp_token': mcp_token,
-                'source': source, 'tunnel': False}
+                'source': source, 'tunnel': False, 'host_error': ''}
 
-    base, mcp_token, source = resolve_comfy_config(user_id)
+    base, mcp_token, source, host_err = _http_target_with_fallback(user_id)
     return {
         'user_id': user_id,
         'base': base,
         'mcp_token': mcp_token,
         'source': source,
         'tunnel': tunnel_comfy.tunnel_active(user_id),
+        'host_error': host_err,
     }
 
 
@@ -592,6 +631,18 @@ REASON_TUNNEL_TIMEOUT = 'tunnel_timeout'
 REASON_TUNNEL_BUSY = 'tunnel_busy'
 REASON_TUNNEL_DENIED = 'tunnel_denied'
 REASON_TUNNEL_BODY_TOO_LARGE = 'tunnel_body_too_large'
+
+#: Message ACTIONNABLE renvoyé (et affiché TEL QUEL par l'app compagnon) quand
+#: l'URL du pack enregistrée pour le compte est refusée par la politique
+#: anti-SSRF et qu'aucun repli (tunnel ou config globale) n'est disponible.
+#: Il dit quoi faire plutôt que de décrire la politique du serveur.
+HOST_FORBIDDEN_MESSAGE = (
+    "L'adresse du pack ComfyUI enregistrée dans AI-Helper est refusée "
+    "(http ou adresse privée interdits). Deux solutions : indiquez l'adresse "
+    "du pack dans les paramètres de l'app (mode direct, rien à configurer ici) "
+    "ou demandez à l'admin d'autoriser les hôtes privés "
+    "(réglage comfy_allow_private_hosts)."
+)
 
 
 def _hard_headers(reason=None):
@@ -804,7 +855,7 @@ def _draw_pack_call(target, method, pack_path, timeout, label, query=None,
         except _TunnelRefused as exc:
             logger.warning("[comfy] %s : %s", label, exc.reason)
             return None, _json_error(exc.message, exc.status, exc.reason)
-        if payload is None and not base:
+        if payload is None and (not base or target['host_error']):
             return None, _json_error(
                 "Le serveur ComfyUI n'a pas répondu à temps.", 504,
                 REASON_TUNNEL_TIMEOUT)
@@ -814,8 +865,7 @@ def _draw_pack_call(target, method, pack_path, timeout, label, query=None,
         if host_err:
             logger.warning("[comfy] %s : %s", label, host_err)
             return None, _json_error(
-                "L'URL du pack ComfyUI enregistrée pour ce compte est refusée par la "
-                "politique de sécurité du serveur.", 403, REASON_HOST_FORBIDDEN)
+                HOST_FORBIDDEN_MESSAGE, 403, REASON_HOST_FORBIDDEN)
         auth = _auth_headers(mcp_token)
         try:
             if method == 'GET':
@@ -925,7 +975,7 @@ def comfy_draw_page(token):
         except _TunnelRefused as exc:
             logger.warning("[comfy] page de dessin : %s", exc.reason)
             return _html_error(exc.message, exc.status, exc.reason)
-        if payload is None and not base:
+        if payload is None and (not base or target['host_error']):
             # Tunnel muet ET aucun repli HTTP possible : on le dit clairement.
             return _html_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
                                REASON_TUNNEL_TIMEOUT)
@@ -935,8 +985,7 @@ def comfy_draw_page(token):
         if host_err:
             logger.warning("[comfy] page de dessin : %s", host_err)
             return _html_error(
-                "L'URL du pack ComfyUI enregistrée pour ce compte est refusée par la "
-                "politique de sécurité du serveur.", 403, REASON_HOST_FORBIDDEN)
+                HOST_FORBIDDEN_MESSAGE, 403, REASON_HOST_FORBIDDEN)
         try:
             upstream = requests.get(
                 base + '/aih/draw/' + token,
@@ -1034,7 +1083,7 @@ def comfy_draw_post(token):
         except _TunnelRefused as exc:
             logger.warning("[comfy] envoi du dessin : %s", exc.reason)
             return _json_error(exc.message, exc.status, exc.reason)
-        if payload is None and not base:
+        if payload is None and (not base or target['host_error']):
             return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
                                REASON_TUNNEL_TIMEOUT)
 
@@ -1043,8 +1092,7 @@ def comfy_draw_post(token):
         if host_err:
             logger.warning("[comfy] envoi du dessin : %s", host_err)
             return _json_error(
-                "L'URL du pack ComfyUI enregistrée pour ce compte est refusée par la "
-                "politique de sécurité du serveur.", 403, REASON_HOST_FORBIDDEN)
+                HOST_FORBIDDEN_MESSAGE, 403, REASON_HOST_FORBIDDEN)
         headers = {'Content-Type': content_type}
         headers.update(_auth_headers(mcp_token))
         try:
@@ -1346,7 +1394,7 @@ def _node_image_size_response(base, mcp_token, tunnel_user_id=None, source='glob
         except _TunnelRefused as exc:
             logger.warning("[comfy] résolution cible : %s", exc.reason)
             return _json_error(exc.message, exc.status, exc.reason)
-        if payload is None and not base:
+        if payload is None and (not base or target['host_error']):
             return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
                                REASON_TUNNEL_TIMEOUT)
 
@@ -1355,8 +1403,7 @@ def _node_image_size_response(base, mcp_token, tunnel_user_id=None, source='glob
         if host_err:
             logger.warning("[comfy] résolution cible : %s", host_err)
             return _json_error(
-                "L'URL du pack ComfyUI enregistrée pour ce compte est refusée par la "
-                "politique de sécurité du serveur.", 403, REASON_HOST_FORBIDDEN)
+                HOST_FORBIDDEN_MESSAGE, 403, REASON_HOST_FORBIDDEN)
         try:
             upstream = requests.get(
                 base + '/aih/node-image/size',
@@ -1956,7 +2003,7 @@ def comfy_monitor():
         except _TunnelRefused as exc:
             logger.warning("[comfy] monitoring : %s", exc.reason)
             return _json_error(exc.message, exc.status, exc.reason)
-        if payload is None and not base:
+        if payload is None and (not base or target['host_error']):
             return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
                                REASON_TUNNEL_TIMEOUT)
 
@@ -1965,8 +2012,7 @@ def comfy_monitor():
         if host_err:
             logger.warning("[comfy] monitoring : %s", host_err)
             return _json_error(
-                "L'URL du pack ComfyUI enregistrée pour ce compte est refusée par la "
-                "politique de sécurité du serveur.", 403, REASON_HOST_FORBIDDEN)
+                HOST_FORBIDDEN_MESSAGE, 403, REASON_HOST_FORBIDDEN)
         try:
             upstream = requests.get(
                 base + MONITOR_PATH,
@@ -2031,7 +2077,7 @@ def comfy_monitor_preview():
         except _TunnelRefused as exc:
             logger.warning("[comfy] prévisualisation : %s", exc.reason)
             return _json_error(exc.message, exc.status, exc.reason)
-        if payload is None and not base:
+        if payload is None and (not base or target['host_error']):
             return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
                                REASON_TUNNEL_TIMEOUT)
 
@@ -2040,8 +2086,7 @@ def comfy_monitor_preview():
         if host_err:
             logger.warning("[comfy] prévisualisation : %s", host_err)
             return _json_error(
-                "L'URL du pack ComfyUI enregistrée pour ce compte est refusée par la "
-                "politique de sécurité du serveur.", 403, REASON_HOST_FORBIDDEN)
+                HOST_FORBIDDEN_MESSAGE, 403, REASON_HOST_FORBIDDEN)
         try:
             upstream = requests.get(
                 base + MONITOR_PREVIEW_PATH,

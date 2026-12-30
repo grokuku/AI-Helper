@@ -35,8 +35,10 @@ Contrôles négatifs par mutation — chacun DOIT faire rougir ce fichier :
   R-auth    garde retirée sur /api/comfy/config|draw-links       → test_*_401.
 """
 
+import base64
 import logging
 import socket
+import threading
 
 import pytest
 from db import get_db
@@ -436,6 +438,183 @@ def test_url_enregistree_devenue_refusee_donne_host_forbidden(client, spy):
     assert resp.status_code == 403
     assert resp.headers["X-AIH-Reason"] == "host_forbidden"
     assert spy == [], "aucun appel sortant ne doit partir vers un hôte refusé"
+
+
+# ── 3bis. URL utilisateur refusée : repli (tunnel/global) puis message actionnable ──
+
+#: URL saisie dans l'onglet « ComfyUI » d'AI-Helper par un non-admin : http + IP
+#: privée, sans opt-in ⇒ refusée à l'exécution (``host_forbidden``).
+PRIVATE_USER_BASE = "http://10.10.0.5:9001"
+
+
+def _seed_refused_user_relay(user_id, token=USER_TOKEN):
+    """Config utilisateur que la politique anti-SSRF refuse (http + IP privée)."""
+    _seed_user_relay(user_id, base_url=PRIVATE_USER_BASE, token=token)
+
+
+def _register_tunnel(client, headers, pack_id="pack-1"):
+    """Enregistre le tunnel SANS job : un poll ``wait=0`` répond 204."""
+    resp = client.get(f"/api/comfy/tunnel/poll?wait=0&pack_id={pack_id}",
+                      headers=headers)
+    assert resp.status_code == 204
+    return resp
+
+
+def _frame_result(frame, status=200, body=b"", headers=None):
+    """Frame RÉSULTAT conforme au contrat, pour une frame requête donnée."""
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    return {
+        "id": frame["id"],
+        "status": status,
+        "headers": headers or {"Content-Type": "text/html; charset=utf-8"},
+        "body_b64": base64.b64encode(body).decode("ascii") if body else None,
+        "error": None,
+    }
+
+
+class _Pack(threading.Thread):
+    """Simule le pack : UN long-poll, puis exécute la requête reçue."""
+
+    def __init__(self, client, headers, handler, pack_id="pack-1", wait=5):
+        super().__init__(daemon=True)
+        self.client = client
+        self.headers = headers
+        self.handler = handler
+        self.pack_id = pack_id
+        self.wait = wait
+        self.frame = None
+        self.error = None
+
+    def run(self):
+        try:
+            resp = self.client.get(
+                f"/api/comfy/tunnel/poll?wait={self.wait}&pack_id={self.pack_id}",
+                headers=self.headers)
+            if resp.status_code != 200:
+                return
+            self.frame = resp.get_json()
+            result = self.handler(self.frame)
+            if result is not None:
+                self.client.post("/api/comfy/tunnel/result", json=result,
+                                 headers=self.headers)
+        except Exception as exc:  # pragma: no cover - remonté par le test
+            self.error = exc
+
+
+def test_url_utilisateur_refusee_tunnel_actif_ne_renvoie_pas_403(client, make_token,
+                                                                spy):
+    """Tunnel actif : l'URL utilisateur refusée n'empêche plus le dessin relayé.
+
+    C'est le cas du constat : le pack de l'utilisateur est connecté au tunnel
+    inverse, son ancienne URL ``http://10.10.0.5:9001`` est refusée par la
+    politique, et le relais doit servir la page par le tunnel (200, pas 403).
+    """
+    headers = _bearer(make_token, "u-priv-tunnel")
+    _seed_refused_user_relay("u-priv-tunnel")
+    _seed_draw_link(TOKEN, "u-priv-tunnel")
+    _register_tunnel(client, headers, pack_id="poste-priv")
+
+    pack = _Pack(client, headers, handler=lambda f: _frame_result(
+        f, body="<!doctype html><h1>page par tunnel</h1>"))
+    pack.start()
+    resp = client.get("/api/comfy/draw/" + TOKEN)
+    pack.join(3)
+
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert "page par tunnel" in resp.get_data(as_text=True)
+    assert spy == [], "aucun appel HTTP direct vers l'URL refusée"
+
+
+def test_url_utilisateur_refusee_sans_repli_403_et_message_actionnable(client, make_token,
+                                                                      spy):
+    """Ni tunnel ni repli : 403 ``host_forbidden`` + message qui dit QUOI FAIRE."""
+    headers = _bearer(make_token, "u-priv-seul")
+    _seed_refused_user_relay("u-priv-seul")
+    _seed_draw_link(TOKEN, "u-priv-seul")
+
+    page = client.get("/api/comfy/draw/" + TOKEN)
+    assert page.status_code == 403
+    assert page.headers["X-AIH-Reason"] == "host_forbidden"
+    texte = page.get_data(as_text=True)
+    assert "mode direct" in texte and "comfy_allow_private_hosts" in texte
+
+    upload = _multipart(client, TOKEN)
+    assert upload.status_code == 403
+    assert upload.headers["X-AIH-Reason"] == "host_forbidden"
+    message = upload.get_json()["error"]
+    assert "paramètres de l'app" in message, "le message doit proposer le mode direct"
+    assert "comfy_allow_private_hosts" in message, "...ou l'opt-in admin"
+    assert spy == [], "aucun appel sortant ne doit partir vers un hôte refusé"
+
+
+def test_url_utilisateur_refusee_repli_global_utilise(client, make_token, spy):
+    """Un repli global valable (comfy_base_url) est utilisé au lieu d'un 403."""
+    _configure_global()
+    _ensure_user("u-priv-repli")
+    _seed_refused_user_relay("u-priv-repli")
+    _seed_draw_link(TOKEN_B, "u-priv-repli")
+
+    resp = client.get("/api/comfy/draw/" + TOKEN_B)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert spy and spy[0]["url"] == GLOBAL_BASE + "/aih/draw/" + TOKEN_B
+
+
+def test_url_utilisateur_refusee_repli_coupe_403(client, make_token, spy):
+    """``comfy_global_fallback=0`` : pas de repli, donc 403 actionnable."""
+    _configure_global()
+    _write_setting("comfy_global_fallback", "0")
+    _ensure_user("u-priv-coupe")
+    _seed_refused_user_relay("u-priv-coupe")
+    _seed_draw_link(TOKEN_C, "u-priv-coupe")
+
+    resp = client.get("/api/comfy/draw/" + TOKEN_C)
+    assert resp.status_code == 403
+    assert resp.headers["X-AIH-Reason"] == "host_forbidden"
+    assert spy == []
+
+
+def test_monitoring_url_utilisateur_refusee_tunnel_actif(client, make_token, spy):
+    """Monitoring : tunnel actif ⇒ pas de 403 host_forbidden sur l'URL refusée."""
+    headers = _bearer(make_token, "u-priv-mon-tunnel")
+    _seed_refused_user_relay("u-priv-mon-tunnel")
+    _register_tunnel(client, headers, pack_id="poste-mon")
+
+    pack = _Pack(client, headers, handler=lambda f: _frame_result(
+        f, body='{"queue":{"running_count":0}}',
+        headers={"Content-Type": "application/json"}))
+    pack.start()
+    resp = client.get("/api/comfy/monitor", headers=headers)
+    pack.join(3)
+
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert resp.get_json()["queue"] == {"running_count": 0}
+    assert spy == []
+
+
+def test_monitoring_url_utilisateur_refusee_repli_global(client, make_token, spy):
+    """Monitoring : le repli global évite le 403 et l'appel sort vers GLOBAL_BASE."""
+    _configure_global()
+    headers = _bearer(make_token, "u-priv-mon-repli")
+    _seed_refused_user_relay("u-priv-mon-repli")
+
+    resp = client.get("/api/comfy/monitor", headers=headers)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert spy and spy[0]["url"] == GLOBAL_BASE + "/aih/monitor"
+
+
+def test_monitoring_url_utilisateur_refusee_sans_repli_403_actionnable(client, make_token,
+                                                                       spy):
+    """Monitoring : sans tunnel ni repli, 403 ``host_forbidden`` + message utile."""
+    headers = _bearer(make_token, "u-priv-mon-seul")
+    _seed_refused_user_relay("u-priv-mon-seul")
+
+    resp = client.get("/api/comfy/monitor", headers=headers)
+    assert resp.status_code == 403
+    assert resp.headers["X-AIH-Reason"] == "host_forbidden"
+    message = resp.get_json()["error"]
+    assert "paramètres de l'app" in message and "comfy_allow_private_hosts" in message
+    assert spy == []
 
 
 # ── 4. Jetons de dessin : POST /api/comfy/draw-links ──────────────────
