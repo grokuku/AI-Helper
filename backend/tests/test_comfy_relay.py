@@ -300,7 +300,45 @@ def test_non_configure_get_503_sans_appel(client, spy):
     assert resp.status_code == 503
     assert "pas configuré" in resp.get_data(as_text=True)
     assert resp.headers["Cache-Control"] == "no-store"
+    # Le MOTIF machine part dans X-AIH-Reason : le compagnon affiche « relais
+    # non configuré » au lieu d'un code HTTP brut.
+    assert resp.headers["X-AIH-Reason"] == "relay_not_configured"
     assert spy == []
+
+
+def test_erreurs_du_relais_portent_un_motif_machine(client, spy, monkeypatch):
+    """Chaque famille d'échec du GET porte son ``X-AIH-Reason``."""
+    # Jeton malformé → 400 token_invalid (aucun appel sortant).
+    bad = client.get("/api/comfy/draw/trop-court")
+    assert bad.status_code == 400
+    assert bad.headers["X-AIH-Reason"] == "token_invalid"
+
+    _configure()
+
+    def _boom(url, **kwargs):
+        raise requests.ConnectionError("refused")
+
+    monkeypatch.setattr("requests.get", _boom)
+    down = client.get("/api/comfy/draw/" + TOKEN)
+    assert down.status_code == 502
+    assert down.headers["X-AIH-Reason"] == "pack_unreachable"
+
+    def _timeout(url, **kwargs):
+        raise requests.Timeout("slow")
+
+    monkeypatch.setattr("requests.get", _timeout)
+    slow = client.get("/api/comfy/draw/" + TOKEN)
+    assert slow.status_code == 504
+    assert slow.headers["X-AIH-Reason"] == "pack_timeout"
+
+    # Redirection du pack (vhost protégé) → 502 pack_redirect.
+    monkeypatch.setattr(
+        "requests.get",
+        lambda url, **kwargs: _FakeResponse(302, "", {"Location": "https://sso/login"}),
+    )
+    redirect = client.get("/api/comfy/draw/" + TOKEN)
+    assert redirect.status_code == 502
+    assert redirect.headers["X-AIH-Reason"] == "pack_redirect"
 
 
 def test_non_configure_post_503_sans_appel(client, spy):

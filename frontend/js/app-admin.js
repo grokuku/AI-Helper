@@ -1129,11 +1129,12 @@
       }
     }
 
-    // === Relais ComfyUI (page de dessin du téléphone) ===
+    // === Relais ComfyUI : configuration PAR DÉFAUT DU SERVEUR (admin) ===
 
-    // Deux réglages, et rien d'autre : l'URL du pack / de ComfyUI et le jeton
-    // MCP du pack (blobbyMcpToken), envoyé en Authorization: Bearer lors des
-    // appels serveur→pack. Le jeton ne revient JAMAIS en clair : le GET n'expose
+    // Chaque utilisateur branche SON pack (onglet ComfyUI des paramètres) ;
+    // ici c'est la config du SERVEUR : elle sert de repli à ceux qui n'ont rien
+    // configuré (case « Servir de repli ») et porte le relais de la page de
+    // dessin du téléphone. Le jeton ne revient JAMAIS en clair : le GET n'expose
     // qu'un aperçu masqué (••••1234) et un drapeau de présence — laisser le
     // champ vide conserve donc le jeton déjà enregistré.
     async function loadComfyConfig() {
@@ -1143,21 +1144,29 @@
         var data = await res.json();
         var url = document.getElementById('admin-comfy-base-url');
         var token = document.getElementById('admin-comfy-token');
+        var fallback = document.getElementById('admin-comfy-fallback');
+        var allowPrivate = document.getElementById('admin-comfy-allow-private');
         if (url) url.value = data.base_url || '';
         if (token) {
           token.value = '';
           token.placeholder = data.token_set ? (data.token || '••••••') : '••••••';
         }
+        if (fallback) fallback.checked = data.fallback_enabled !== false;
+        if (allowPrivate) allowPrivate.value = data.comfy_allow_private_hosts || '';
         var state = document.getElementById('admin-comfy-state');
         if (state) {
           // L'état RÉEL du serveur, dit en clair : sans URL, le relais répond 503.
           var parts = [];
           parts.push(data.base_url_effective
-            ? 'Relais actif → ' + data.base_url_effective
+            ? 'Relais actif → ' + escapeHtml(data.base_url_effective)
             : 'Relais inactif (URL du pack manquante) : la page de dessin répondra 503');
+          parts.push(data.fallback_enabled === false
+            ? 'repli désactivé'
+            : 'sert de repli aux utilisateurs sans configuration');
+          parts.push((data.users_configured || 0) + ' compte(s) avec leur propre pack');
           if (data.token_from_env) parts.push('jeton fourni par COMFY_MCP_TOKEN');
           if (data.base_url_from_env) parts.push('URL fournie par COMFY_BASE_URL');
-          state.textContent = parts.join(' — ');
+          state.innerHTML = parts.join(' — ');
         }
       } catch (err) {
         console.error('loadComfyConfig:', err);
@@ -1168,11 +1177,18 @@
       var st = document.getElementById('admin-comfy-status');
       var baseUrl = document.getElementById('admin-comfy-base-url').value.trim();
       var token = document.getElementById('admin-comfy-token').value.trim();
+      var fallback = document.getElementById('admin-comfy-fallback');
+      var allowPrivate = document.getElementById('admin-comfy-allow-private');
       try {
         var res = await fetch(API + '/admin/settings/comfy', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ base_url: baseUrl, token: token })
+          body: JSON.stringify({
+            base_url: baseUrl,
+            token: token,
+            fallback_enabled: fallback ? !!fallback.checked : true,
+            comfy_allow_private_hosts: allowPrivate ? allowPrivate.value.trim() : ''
+          })
         });
         var data = await res.json();
         if (res.ok) {
@@ -1185,6 +1201,149 @@
         } else if (st) {
           st.textContent = '❌ ' + ((data && data.error) || 'Refusé');
           st.className = 'text-xs px-2 py-1 rounded bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-400';
+        }
+      } catch (err) {
+        showModal('Erreur', err.message, 'error');
+      }
+    }
+
+    // Copie EXPLICITE (admin) de la config du serveur dans SON compte : le
+    // jeton MCP ne transite jamais par le navigateur (recopié chiffré côté
+    // serveur).
+    async function adoptServerComfyConfig() {
+      var st = document.getElementById('admin-comfy-status');
+      try {
+        var res = await fetch(API + '/comfy/config', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ copy_server_config: true })
+        });
+        var data = await safeJson(res);
+        if (res.ok) {
+          showModal('ComfyUI', 'Configuration du serveur reprise dans votre compte (onglet ComfyUI des paramètres).', 'success');
+          loadUserComfyConfig();
+          loadComfyConfig();
+        } else if (st) {
+          st.textContent = '❌ ' + ((data && data.error) || 'Refusé');
+          st.className = 'text-xs px-2 py-1 rounded bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-400';
+        }
+      } catch (err) {
+        showModal('Erreur', err.message, 'error');
+      }
+    }
+
+    // === Mon pack ComfyUI (config PAR UTILISATEUR) ===
+
+    // L'URL et le jeton MCP du pack de l'utilisateur courant. Le jeton n'est
+    // jamais réaffiché : laisser le champ vide (ou envoyer un masque) conserve
+    // le jeton enregistré. `state` dit en clair quelle config est SERVIE :
+    //   user   → mon pack ; global/env → défaut du serveur ; none → rien.
+    var USER_COMFY_SOURCE_LABELS = {
+      user: '✅ Configuré : votre pack est utilisé',
+      global: '🌐 Défaut du serveur (aucune config personnelle active)',
+      env: '🌐 Défaut du serveur (variable COMFY_BASE_URL)',
+      none: '⛔ Non configuré (aucun pack)'
+    };
+
+    function _userComfyStatus(text, ok) {
+      var st = document.getElementById('user-comfy-status');
+      if (!st) return;
+      st.textContent = text;
+      st.className = ok === null
+        ? 'text-xs px-2 py-1 rounded bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-400'
+        : (ok
+          ? 'text-xs px-2 py-1 rounded bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-400'
+          : 'text-xs px-2 py-1 rounded bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-400');
+    }
+
+    async function loadUserComfyConfig() {
+      try {
+        var res = await fetch(API + '/comfy/config');
+        if (!res.ok) return;
+        var data = await res.json();
+        var url = document.getElementById('user-comfy-base-url');
+        var token = document.getElementById('user-comfy-token');
+        var label = document.getElementById('user-comfy-label');
+        var enabled = document.getElementById('user-comfy-enabled');
+        if (url) url.value = data.base_url || '';
+        if (token) {
+          token.value = '';
+          token.placeholder = data.token_set ? (data.token || '••••••') : '••••••';
+        }
+        if (label) label.value = data.label || '';
+        if (enabled) enabled.checked = data.configured === true;
+        var state = document.getElementById('user-comfy-state');
+        if (state) {
+          var text = USER_COMFY_SOURCE_LABELS[data.source] || data.source || '';
+          if (data.effective && data.effective.base_url) {
+            text += ' → ' + data.effective.base_url;
+          }
+          state.textContent = text;
+        }
+      } catch (err) {
+        console.error('loadUserComfyConfig:', err);
+      }
+    }
+
+    async function saveUserComfyConfig() {
+      var baseUrl = document.getElementById('user-comfy-base-url').value.trim();
+      var token = document.getElementById('user-comfy-token').value.trim();
+      var label = document.getElementById('user-comfy-label').value.trim();
+      var enabled = document.getElementById('user-comfy-enabled');
+      try {
+        var res = await fetch(API + '/comfy/config', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            base_url: baseUrl,
+            token: token,
+            label: label,
+            enabled: enabled ? !!enabled.checked : true
+          })
+        });
+        var data = await safeJson(res);
+        if (res.ok) {
+          _userComfyStatus('Sauvegardé !', true);
+          setTimeout(function() { _userComfyStatus('...', null); }, 2000);
+          loadUserComfyConfig();
+        } else {
+          _userComfyStatus('❌ ' + ((data && data.error) || 'Refusé'), false);
+        }
+      } catch (err) {
+        showModal('Erreur', err.message, 'error');
+      }
+    }
+
+    async function testUserComfyConfig() {
+      var baseUrl = document.getElementById('user-comfy-base-url').value.trim();
+      var token = document.getElementById('user-comfy-token').value.trim();
+      _userComfyStatus('Test...', null);
+      try {
+        var res = await fetch(API + '/comfy/config/test', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ base_url: baseUrl, token: token })
+        });
+        var data = await safeJson(res);
+        if (res.ok && data && data.ok) {
+          _userComfyStatus('✅ Pack joignable', true);
+        } else {
+          _userComfyStatus('❌ ' + ((data && data.error) || 'Injoignable'), false);
+        }
+      } catch (err) {
+        _userComfyStatus('❌ ' + err.message, false);
+      }
+    }
+
+    async function deleteUserComfyConfig() {
+      try {
+        var res = await fetch(API + '/comfy/config', { method: 'DELETE' });
+        var data = await safeJson(res);
+        if (res.ok) {
+          _userComfyStatus('Configuration supprimée (retour au défaut du serveur)', true);
+          loadUserComfyConfig();
+        } else {
+          _userComfyStatus('❌ ' + ((data && data.error) || 'Refusé'), false);
         }
       } catch (err) {
         showModal('Erreur', err.message, 'error');

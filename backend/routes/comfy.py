@@ -1,39 +1,54 @@
-"""Relais AI-Helper → pack ComfyUI-AI-Helper pour la page de dessin smartphone.
+"""Relais AI-Helper → pack ComfyUI-AI-Helper (CONFIG PAR UTILISATEUR).
+
+Chaque utilisateur branche SON pack ComfyUI (URL + jeton MCP), stocké dans la
+table ``comfy_relays`` (1 ligne par personne, jeton CHIFFRÉ Fernet).
+L'ancienne config globale admin reste la « configuration par défaut du
+serveur » : elle sert de REPLI (``app_settings.comfy_global_fallback=1`` par
+défaut) pour les utilisateurs qui n'ont rien configuré.
 
 La node « AIH Phone Canvas » du pack appaire un téléphone par QR code : le
 téléphone ouvre une PAGE de dessin (``aih/phone_draw_page.py``) puis renvoie un
 PNG (``POST /aih/draw/<jeton>``). Servie par le pack, cette page vit sur
 l'origine de ComfyUI — derrière Authentik, donc injoignable d'un téléphone en
 4G. Ce module expose le même service derrière AI-Helper (joignable de partout)
-en le RELAYANT au pack :
+en le RELAYANT au pack de l'utilisateur propriétaire du jeton :
 
-    GET  /api/comfy/draw/<jeton>[?l=fr|en]  → {COMFY_BASE_URL}/aih/draw/<jeton>
-    POST /api/comfy/draw/<jeton>            → {COMFY_BASE_URL}/aih/draw/<jeton>
-    GET  /api/comfy/node-image/size?...     → {COMFY_BASE_URL}/aih/node-image/size
+    POST   /api/comfy/draw-links          → le PACK enregistre {token, expires}
+    DELETE /api/comfy/draw-links/<jeton>  → le PACK jette le jeton (re-clic)
+    GET    /api/comfy/draw/<jeton>[?l=fr|en]  → {base}/aih/draw/<jeton>
+    POST   /api/comfy/draw/<jeton>            → {base}/aih/draw/<jeton>
+    GET    /api/comfy/draw/<jeton>/node-image/size?...  → {base}/aih/node-image/size
+    GET    /api/comfy/node-image/size?...     → idem, config GLOBALE (compat)
 
-Le MONITORING de l'app compagnon (AI-Helper-Companion) est relayé par les deux
-mêmes motifs, mais DERRIÈRE le Bearer de l'app (``_login_required``) :
+Le MONITORING de l'app compagnon (AI-Helper-Companion) est relayé derrière le
+Bearer de l'app (``_login_required``), avec la config de ``g.user_id`` :
 
-    GET  /api/comfy/monitor          → {COMFY_BASE_URL}/aih/monitor   (JSON verbatim, cache 2 s)
-    GET  /api/comfy/monitor/preview  → {COMFY_BASE_URL}/aih/monitor/preview (octets, 404 relayé)
+    GET  /api/comfy/monitor          → {base}/aih/monitor   (JSON verbatim, cache 2 s)
+    GET  /api/comfy/monitor/preview  → {base}/aih/monitor/preview (octets, 404 relayé)
+    GET/POST/DELETE /api/comfy/config      → la config ComfyUI de l'utilisateur
+    POST /api/comfy/config/test            → sonde ``GET {base}/aih/monitor``
 
+**Aucune authentification utilisateur sur les routes de dessin** : le JETON À
+USAGE UNIQUE (TTL 15 min côté pack, borné à ``DRAW_LINK_TTL_MAX_S`` ici) EST la
+capacité — c'est le contrat du pack (``tests/test_no_password.py``) et le
+téléphone arrive par un QR code, hors de tout compte AI-Helper. Le jeton est
+RÉSOLU en ``user_id`` via ``comfy_draw_links`` (alimentée par le pack) ; un
+jeton inconnu ou expiré reçoit une réponse GÉNÉRIQUE (aucun oracle sur
+l'existence d'un utilisateur) et, si ``comfy_global_fallback=1``, retombe sur la
+config globale du serveur (comportement historique).
 
-**Aucune authentification utilisateur sur ces trois routes** : le JETON À USAGE
-UNIQUE (TTL 15 min, consommé au premier envoi) EST la capacité — c'est le contrat
-du pack (``tests/test_no_password.py``) et le téléphone arrive par un QR code,
-hors de tout compte AI-Helper.
-
-Trois garde-fous, dans cet ordre :
+Garde-fous :
 
   1. le ``<jeton>`` est VALIDÉ (22 caractères base64url, la longueur exacte de
      ``secrets.token_urlsafe(16)``) AVANT tout appel sortant — 400 sinon ;
-  2. l'URL cible est construite depuis ``COMFY_BASE_URL`` (réglage admin, jamais
-     une valeur venue du client) : aucun SSRF possible ;
+  2. l'URL cible vient de ``comfy_relays`` (validée anti-SSRF à la saisie par
+     un non-admin, revalidée à l'exécution → ``X-AIH-Reason: host_forbidden``)
+     ou du réglage admin (confiance) : jamais une valeur venue du client ;
   3. délais bornés, réponses bornées, aucune redirection suivie.
 
-Les secrets (``COMFY_MCP_TOKEN`` — le ``blobbyMcpToken`` du pack) ne sortent
-JAMAIS : ni dans une réponse HTTP (le GET admin n'expose qu'un aperçu masqué),
-ni dans un log (toute occurrence est masquée avant écriture).
+Les secrets (jetons MCP) ne sortent JAMAIS : ni dans une réponse HTTP (les GET
+n'exposent qu'un aperçu masqué), ni dans un log (toute occurrence est masquée
+avant écriture).
 """
 
 import logging
@@ -45,6 +60,11 @@ from html import escape
 import requests
 from context import *
 from libry_client import is_masked_value, mask_api_key
+from security.comfy_url import (
+    SETTING_ALLOW_PRIVATE,
+    comfy_url_error_message,
+    validate_comfy_url,
+)
 
 logger = logging.getLogger('ai_helper')
 
@@ -54,6 +74,8 @@ logger = logging.getLogger('ai_helper')
 SETTING_BASE_URL = 'comfy_base_url'
 #: Jeton MCP du pack (``blobbyMcpToken``), stocké CHIFFRÉ (Fernet).
 SETTING_TOKEN = 'comfy_mcp_token'
+#: « Servir de repli pour les utilisateurs sans configuration » (1 par défaut).
+SETTING_FALLBACK = 'comfy_global_fallback'
 
 #: Replis d'environnement (déploiement conteneurisé), utilisés si le réglage
 #: correspondant est vide.
@@ -102,6 +124,14 @@ MONITOR_CACHE_S = 2.0
 #: pour que son refus (413) soit relayé tel quel plutôt que coupé ici.
 MAX_UPLOAD_BYTES = 72 * 1024 * 1024
 
+#: Durée de vie MAXIMALE d'un jeton de dessin enregistré par le pack (secondes).
+#: Le pack en pose 15 min par défaut ; on borne pour qu'un pack bavard ne pose
+#: jamais un jeton éternel.
+DRAW_LINK_TTL_MAX_S = 3600
+
+#: Taille maximale d'un libellé de config utilisateur (affichage seulement).
+MAX_LABEL_LEN = 64
+
 #: Délais (connexion, lecture) bornés.
 CONNECT_TIMEOUT_S = 5.0
 READ_TIMEOUT_S = 20.0
@@ -139,7 +169,9 @@ def redact(text, *secrets_):
 
 
 #: Chemin du relais dont le jeton (capacité à usage unique) est masqué au log.
-_RELAY_PATH_RE = re.compile(r'^(/api/comfy/draw/)[^/]+$')
+#: Le motif couvre les SOUS-CHEMINS (``/api/comfy/draw/<jeton>/node-image/size``)
+#: et la gestion des jetons (``/api/comfy/draw-links/<jeton>``).
+_RELAY_PATH_RE = re.compile(r'^(/api/comfy/(?:draw|draw-links)/)[^/]+')
 
 
 def loggable_path(path):
@@ -151,10 +183,7 @@ def loggable_path(path):
     ouvert/rendu un dessin, jamais AVEC QUEL jeton.
     """
     raw = str(path or '')
-    match = _RELAY_PATH_RE.match(raw)
-    if not match:
-        return raw
-    return match.group(1) + '••••'
+    return _RELAY_PATH_RE.sub(r'\1••••', raw, count=1)
 
 
 # ── Configuration ─────────────────────────────────────────────────────
@@ -190,68 +219,279 @@ def _normalize_base_url(raw):
     return value
 
 
+def _truthy(value):
+    """Vrai pour ``True``, ``1``, ``'1'``, ``'true'``, ``'on'``… (bool tolérant)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or '').strip().lower() in ('1', 'true', 'yes', 'on', 'oui')
+
+
+def comfy_global_fallback_enabled():
+    """Vrai si la config GLOBALE sert de repli (défaut : oui).
+
+    Réglage ``app_settings.comfy_global_fallback`` : absent ou vide ⇒ ``1``
+    (comportement historique conservé). ``0``/``false`` ⇒ aucun repli : un
+    utilisateur sans configuration n'a tout simplement pas de relais.
+    """
+    raw = _read_setting(SETTING_FALLBACK).strip()
+    if not raw:
+        return True
+    return raw not in ('0', 'false', 'no', 'off')
+
+
+def comfy_allow_private_hosts_setting():
+    """Valeur brute du réglage admin ``comfy_allow_private_hosts`` (liste d'opt-in)."""
+    return _read_setting(SETTING_ALLOW_PRIVATE).strip()
+
+
+def _decrypt_token(stored):
+    """Déchiffre un jeton MCP stocké (Fernet) ; ``""`` s'il est illisible.
+
+    Une valeur en clair héritée reste lisible. Le jeton n'est JAMAIS journalisé.
+    """
+    stored = str(stored or '').strip()
+    if not stored:
+        return ''
+    try:
+        return decrypt_api_key(stored) if stored.startswith('gAAAA') else stored
+    except Exception:
+        logger.warning("[comfy] jeton MCP illisible (chiffrement) — jeton ignoré")
+        return ''
+
+
+def _global_config():
+    """Config GLOBALE du serveur : ``(base_url, mcp_token, source)``.
+
+    ``source`` vaut ``'global'`` (réglage admin), ``'env'`` (variable
+    d'environnement ``COMFY_BASE_URL``) ou ``'none'``.
+    """
+    raw = _read_setting(SETTING_BASE_URL)
+    stored = _normalize_base_url(raw)
+    if stored:
+        return stored, comfy_mcp_token(), 'global'
+    env = _normalize_base_url(os.environ.get(ENV_BASE_URL))
+    if env:
+        return env, comfy_mcp_token(), 'env'
+    if raw.strip():
+        logger.warning(
+            "[comfy] réglage « URL du pack » ignoré : http:// ou https:// attendu"
+        )
+    return '', '', 'none'
+
+
 def comfy_base_url():
-    """URL du pack/ComfyUI effective (réglage admin, sinon ``COMFY_BASE_URL``).
+    """URL du pack/ComfyUI de la config GLOBALE (réglage admin, sinon ``COMFY_BASE_URL``).
 
     Returns:
         str: URL sans slash final, ou ``""`` si rien n'est configuré (les routes
             relais répondent alors 503 avec un message clair).
     """
-    raw = _read_setting(SETTING_BASE_URL)
-    stored = _normalize_base_url(raw)
-    if stored:
-        return stored
-    env = _normalize_base_url(os.environ.get(ENV_BASE_URL))
-    if env:
-        return env
-    if raw.strip():
-        logger.warning(
-            "[comfy] réglage « URL du pack » ignoré : http:// ou https:// attendu"
-        )
-    return ''
+    return _global_config()[0]
 
 
 def comfy_mcp_token():
-    """Jeton MCP du pack en clair (``""`` s'il n'est pas configuré).
+    """Jeton MCP du pack GLOBAL en clair (``""`` s'il n'est pas configuré).
 
     La valeur stockée est chiffrée (Fernet) ; une valeur en clair héritée reste
     lisible. Le jeton n'est JAMAIS journalisé ni renvoyé par une route.
     """
-    stored = _read_setting(SETTING_TOKEN).strip()
-    token = ''
-    if stored:
-        try:
-            token = decrypt_api_key(stored) if stored.startswith('gAAAA') else stored
-        except Exception:
-            logger.warning("[comfy] jeton MCP illisible (chiffrement) — jeton ignoré")
-            token = ''
+    token = _decrypt_token(_read_setting(SETTING_TOKEN))
     if not token:
         token = str(os.environ.get(ENV_TOKEN) or '').strip()
     return token
 
 
+# ── Config PAR UTILISATEUR (table ``comfy_relays``) ────────────────────
+
+def comfy_user_row(user_id):
+    """Ligne ``comfy_relays`` de l'utilisateur, ou ``None``.
+
+    Returns:
+        dict | None: ``{user_id, base_url, mcp_token_encrypted, label, enabled}``.
+    """
+    if not user_id:
+        return None
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT user_id, base_url, mcp_token_encrypted, label, enabled "
+            "FROM comfy_relays WHERE user_id = ?",
+            (str(user_id),),
+        ).fetchone()
+    except Exception:
+        return None
+    finally:
+        conn.close()
+    if not row:
+        return None
+    return {
+        'user_id': row['user_id'],
+        'base_url': str(row['base_url'] or ''),
+        'mcp_token_encrypted': str(row['mcp_token_encrypted'] or ''),
+        'label': str(row['label'] or ''),
+        'enabled': int(row['enabled'] or 0),
+    }
+
+
+def resolve_comfy_config(user_id=None):
+    """Config ComfyUI EFFECTIVE d'un utilisateur : ``(base_url, mcp_token, source)``.
+
+    Ordre de résolution :
+
+      1. la ligne ``comfy_relays`` de l'utilisateur si ``enabled=1`` et
+         ``base_url`` non vide ⇒ ``source='user'`` ;
+      2. sinon, si ``comfy_global_fallback=1`` (défaut) : le réglage admin
+         ``comfy_base_url`` (``'global'``) puis ``COMFY_BASE_URL`` (``'env'``) ;
+      3. sinon ``('', '', 'none')``.
+
+    Args:
+        user_id (str | None): utilisateur (``None`` ⇒ config du serveur seule).
+
+    Returns:
+        tuple[str, str, str]: ``(base_url, mcp_token, source)`` où ``source``
+            ∈ ``{'user','global','env','none'}``. ``base_url`` est normalisée
+            (sans slash final) ou vide.
+    """
+    row = comfy_user_row(user_id)
+    if row and row['enabled'] == 1:
+        base = _normalize_base_url(row['base_url'])
+        if base:
+            return base, _decrypt_token(row['mcp_token_encrypted']), 'user'
+    if not comfy_global_fallback_enabled():
+        return '', '', 'none'
+    return _global_config()
+
+
+def runtime_host_error(base_url, source):
+    """Motif de refus d'une URL ENREGISTRÉE devenue inacceptable (``""`` si OK).
+
+    La config globale (admin/env) est digne de confiance : politique inchangée.
+    Une URL saisie par un utilisateur est REVALIDÉE à chaque exécution (le DNS
+    a pu changer, l'opt-in admin a pu être retiré).
+    """
+    if source != 'user' or not base_url:
+        return ''
+    return validate_comfy_url(base_url, comfy_allow_private_hosts_setting()) or ''
+
+
+# ── Jetons de dessin (table ``comfy_draw_links``) ──────────────────────
+
+def _iso_utc(epoch):
+    """Horodatage epoch → chaîne ISO 8601 UTC (comparaison lexicographique)."""
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(float(epoch)))
+
+
+def _purge_expired_links(conn, now=None):
+    """Supprime les jetons de dessin expirés (purge paresseuse), sur ``conn``."""
+    conn.execute(
+        'DELETE FROM comfy_draw_links WHERE expires_at <= ?',
+        (_iso_utc(time.time() if now is None else now),),
+    )
+
+
+def draw_link_user_id(token):
+    """Propriétaire d'un jeton de dessin (purge paresseuse des expirés), ou ``None``.
+
+    Args:
+        token (str): jeton de 22 caractères base64url.
+
+    Returns:
+        str | None: le ``user_id`` propriétaire, ou ``None`` si le jeton est
+            inconnu, expiré ou malformé.
+    """
+    if not _token_is_valid(token):
+        return None
+    conn = get_db()
+    try:
+        _purge_expired_links(conn)
+        row = conn.execute(
+            'SELECT user_id FROM comfy_draw_links WHERE token = ?', (token,)
+        ).fetchone()
+        conn.commit()
+    except Exception:
+        return None
+    finally:
+        conn.close()
+    return str(row['user_id']) if row else None
+
+
+def _resolve_relay_for_token(token):
+    """Config à utiliser pour relayer un jeton de dessin.
+
+    Returns:
+        tuple[str, str, str]: ``(base_url, mcp_token, source)``. ``base_url``
+            est vide quand aucune config n'est exploitable (pack non configuré
+            ou jeton inconnu sans repli global) — l'appelant décide alors entre
+            503 (rien n'est configuré nulle part) et 404 générique.
+    """
+    user_id = draw_link_user_id(token)
+    if user_id:
+        base, mcp_token, source = resolve_comfy_config(user_id)
+        if source != 'none':
+            return base, mcp_token, source
+        # Jeton valide mais utilisateur sans config (et repli global coupé) :
+        # même réponse générique qu'un jeton inconnu (aucun oracle).
+        return '', '', 'none'
+    if comfy_global_fallback_enabled():
+        return resolve_comfy_config(None)
+    return '', '', 'none'
+
+
 # ── Utilitaires de réponse ────────────────────────────────────────────
 
-def _hard_headers():
-    """En-têtes durcis de TOUTE réponse du relais (jamais mise en cache)."""
-    return {
+#: En-tête qui porte le MOTIF machine d'une erreur du relais ("pourquoi").
+#: Le compagnon le lit dans ``WebResourceResponse.getResponseHeaders()`` pour
+#: afficher la cause réelle (relais non configuré, pack injoignable…) au lieu
+#: d'un code HTTP brut. Aucun secret n'y passe : uniquement les codes ci-des-
+#: sous.
+REASON_HEADER = 'X-AIH-Reason'
+
+#: Motifs d'erreur du relais (valeurs stables, l'app compagnon les connaît).
+REASON_TOKEN_INVALID = 'token_invalid'
+REASON_TOKEN_UNKNOWN = 'token_unknown'
+REASON_RELAY_NOT_CONFIGURED = 'relay_not_configured'
+REASON_USER_NOT_CONFIGURED = 'user_not_configured'
+REASON_HOST_FORBIDDEN = 'host_forbidden'
+REASON_PACK_UNREACHABLE = 'pack_unreachable'
+REASON_PACK_TIMEOUT = 'pack_timeout'
+REASON_PACK_REDIRECT = 'pack_redirect'
+REASON_PACK_STATUS = 'pack_status'
+REASON_PACK_TOO_LARGE = 'pack_too_large'
+REASON_BAD_REQUEST = 'bad_request'
+REASON_PAYLOAD_TOO_LARGE = 'payload_too_large'
+
+
+def _hard_headers(reason=None):
+    """En-têtes durcis de TOUTE réponse du relais (jamais mise en cache).
+
+    Args:
+        reason: motif machine optionnel (``REASON_*``) ajouté dans
+            ``X-AIH-Reason`` pour qu'un client (le compagnon) sache POURQUOI
+            la requête a échoué sans avoir à lire le corps HTML/JSON.
+    """
+    headers = {
         'Cache-Control': 'no-store',
         'X-Robots-Tag': 'noindex',
         'Referrer-Policy': 'no-referrer',
         'X-Content-Type-Options': 'nosniff',
     }
+    if reason:
+        headers[REASON_HEADER] = str(reason)
+    return headers
 
 
-def _json_error(message, status):
+def _json_error(message, status, reason=None):
     """Erreur JSON du relais (jamais de corps mis en cache)."""
     response = jsonify({'error': message})
     response.status_code = status
-    for name, value in _hard_headers().items():
+    for name, value in _hard_headers(reason).items():
         response.headers[name] = value
     return response
 
 
-def _html_error(message, status):
+def _html_error(message, status, reason=None):
     """Page d'erreur minimale du relais — le téléphone reçoit du HTML."""
     body = (
         '<!doctype html><html lang="fr"><head><meta charset="utf-8">'
@@ -260,7 +500,7 @@ def _html_error(message, status):
         f'<h1>Dessin indisponible</h1><p>{escape(str(message))}</p></body></html>'
     )
     response = Response(body, status=status, content_type='text/html; charset=utf-8')
-    for name, value in _hard_headers().items():
+    for name, value in _hard_headers(reason).items():
         response.headers[name] = value
     return response
 
@@ -268,6 +508,22 @@ def _html_error(message, status):
 def _token_is_valid(token):
     """Vrai si ``token`` a EXACTEMENT le format d'un jeton du pack."""
     return isinstance(token, str) and bool(TOKEN_RE.match(token))
+
+
+#: Message GÉNÉRIQUE d'un jeton de dessin inconnu ou expiré. IDENTIQUE pour un
+#: jeton inexistant, un jeton expiré et un jeton valide dont l'utilisateur n'a
+#: plus de configuration : aucun oracle sur l'existence d'un utilisateur.
+UNKNOWN_TOKEN_MESSAGE = "Lien de dessin introuvable ou expiré."
+
+
+def _unknown_token_page():
+    """404 GÉNÉRIQUE d'un jeton de dessin inconnu/expiré (page HTML)."""
+    return _html_error(UNKNOWN_TOKEN_MESSAGE, 404, REASON_TOKEN_UNKNOWN)
+
+
+def _unknown_token_json():
+    """404 GÉNÉRIQUE d'un jeton de dessin inconnu/expiré (corps JSON)."""
+    return _json_error(UNKNOWN_TOKEN_MESSAGE, 404, REASON_TOKEN_UNKNOWN)
 
 
 def _auth_headers(mcp_token):
@@ -292,28 +548,42 @@ def _relay_headers(upstream_headers):
 
 @app.route('/api/comfy/draw/<token>', methods=['GET'])
 def comfy_draw_page(token):
-    """Page de dessin du téléphone, relayée depuis le pack.
+    """Page de dessin du téléphone, relayée depuis le pack du PROPRIÉTAIRE du jeton.
 
-    Le ``<jeton>`` est validé AVANT tout appel sortant, l'URL cible est
-    construite depuis ``COMFY_BASE_URL`` (jamais depuis le client). Les
-    en-têtes durcis du pack (CSP, ``no-store``, ``noindex``…) sont relayés.
+    Le ``<jeton>`` est validé AVANT tout appel sortant, puis résolu en
+    ``user_id`` via ``comfy_draw_links`` (purge paresseuse des expirés) : l'URL
+    cible et le jeton MCP sont ceux de CET utilisateur (jamais une valeur venue
+    du client). Les en-têtes durcis du pack (CSP, ``no-store``, ``noindex``…)
+    sont relayés.
 
     Returns:
         flask.Response: la page HTML du pack (ou sa page 404/410), ou une page
-            d'erreur du relais (400 jeton invalide, 502/504 pack muet,
-            503 pack non configuré).
+            d'erreur du relais (400 jeton invalide, 403 ``host_forbidden``,
+            404 générique ``token_unknown``, 502/504 pack muet, 503 pack non
+            configuré). Le MOTIF de l'erreur du relais part aussi dans l'en-tête
+            ``X-AIH-Reason`` (``REASON_*``) : le compagnon l'affiche tel quel au
+            lieu d'un code HTTP brut.
     """
     if not _token_is_valid(token):
-        return _html_error("Lien de dessin invalide.", 400)
+        return _html_error("Lien de dessin invalide.", 400, REASON_TOKEN_INVALID)
 
-    base = comfy_base_url()
+    base, mcp_token, source = _resolve_relay_for_token(token)
     if not base:
+        if comfy_global_fallback_enabled():
+            return _html_error(
+                "Le relais de dessin n'est pas configuré sur ce serveur "
+                "(réglage « URL du pack ComfyUI » / comfy_base_url).",
+                503, REASON_RELAY_NOT_CONFIGURED)
+        # Jeton inconnu/expiré ET aucun repli global : réponse GÉNÉRIQUE.
+        return _unknown_token_page()
+    host_err = runtime_host_error(base, source)
+    if host_err:
+        logger.warning("[comfy] page de dessin : %s", host_err)
         return _html_error(
-            "Le relais de dessin n'est pas configuré sur ce serveur "
-            "(réglage « URL du pack ComfyUI »).", 503)
+            "L'URL du pack ComfyUI enregistrée pour ce compte est refusée par la "
+            "politique de sécurité du serveur.", 403, REASON_HOST_FORBIDDEN)
 
     lang = 'en' if str(request.args.get('l') or '').strip().lower().startswith('en') else 'fr'
-    mcp_token = comfy_mcp_token()
     try:
         upstream = requests.get(
             base + '/aih/draw/' + token,
@@ -324,10 +594,12 @@ def comfy_draw_page(token):
         )
     except requests.Timeout:
         logger.warning("[comfy] page de dessin : délai dépassé côté pack")
-        return _html_error("Le serveur ComfyUI n'a pas répondu à temps.", 504)
+        return _html_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
+                           REASON_PACK_TIMEOUT)
     except requests.RequestException as exc:
         logger.warning("[comfy] page de dessin : %s", redact(str(exc), mcp_token, token))
-        return _html_error("Le serveur ComfyUI est injoignable.", 502)
+        return _html_error("Le serveur ComfyUI est injoignable.", 502,
+                           REASON_PACK_UNREACHABLE)
 
     status = int(upstream.status_code)
     if 300 <= status < 400:
@@ -336,13 +608,15 @@ def comfy_draw_page(token):
         logger.warning("[comfy] page de dessin : redirection HTTP %d du pack", status)
         return _html_error(
             "Le serveur ComfyUI a répondu par une redirection "
-            "(hôte protégé par un portail de connexion ?).", 502)
+            "(hôte protégé par un portail de connexion ?).", 502, REASON_PACK_REDIRECT)
     if status not in RELAYED_GET_STATUSES:
         logger.warning("[comfy] page de dessin : statut inattendu %d du pack", status)
         return _html_error(
-            f"Réponse inattendue du serveur ComfyUI (HTTP {status}).", 502)
+            f"Réponse inattendue du serveur ComfyUI (HTTP {status}).", 502,
+            REASON_PACK_STATUS)
     if len(upstream.content) > MAX_HTML_BYTES:
-        return _html_error("La page renvoyée par ComfyUI est trop volumineuse.", 502)
+        return _html_error("La page renvoyée par ComfyUI est trop volumineuse.", 502,
+                           REASON_PACK_TOO_LARGE)
 
     response = Response(upstream.content, status=status,
                         content_type='text/html; charset=utf-8')
@@ -370,29 +644,37 @@ def comfy_draw_post(token):
             503 pack non configuré).
     """
     if not _token_is_valid(token):
-        return _json_error("Lien de dessin invalide.", 400)
+        return _json_error("Lien de dessin invalide.", 400, REASON_TOKEN_INVALID)
 
-    base = comfy_base_url()
+    base, mcp_token, source = _resolve_relay_for_token(token)
     if not base:
+        if comfy_global_fallback_enabled():
+            return _json_error(
+                "Le relais de dessin n'est pas configuré sur ce serveur "
+                "(réglage « URL du pack ComfyUI » / comfy_base_url).",
+                503, REASON_RELAY_NOT_CONFIGURED)
+        return _unknown_token_json()
+    host_err = runtime_host_error(base, source)
+    if host_err:
+        logger.warning("[comfy] envoi du dessin : %s", host_err)
         return _json_error(
-            "Le relais de dessin n'est pas configuré sur ce serveur "
-            "(réglage « URL du pack ComfyUI »).", 503)
+            "L'URL du pack ComfyUI enregistrée pour ce compte est refusée par la "
+            "politique de sécurité du serveur.", 403, REASON_HOST_FORBIDDEN)
 
     content_type = str(request.headers.get('Content-Type') or '')
     if not content_type.lower().startswith('multipart/form-data'):
-        return _json_error("multipart/form-data attendu.", 400)
+        return _json_error("multipart/form-data attendu.", 400, REASON_BAD_REQUEST)
 
     declared = request.content_length
     if declared is not None and declared > MAX_UPLOAD_BYTES:
-        return _json_error("Image trop volumineuse.", 413)
+        return _json_error("Image trop volumineuse.", 413, REASON_PAYLOAD_TOO_LARGE)
     try:
         body = _read_request_body(MAX_UPLOAD_BYTES)
     except _TooLarge:
-        return _json_error("Image trop volumineuse.", 413)
+        return _json_error("Image trop volumineuse.", 413, REASON_PAYLOAD_TOO_LARGE)
     if not body:
-        return _json_error("Corps de requête vide.", 400)
+        return _json_error("Corps de requête vide.", 400, REASON_BAD_REQUEST)
 
-    mcp_token = comfy_mcp_token()
     headers = {'Content-Type': content_type}
     headers.update(_auth_headers(mcp_token))
     try:
@@ -405,10 +687,12 @@ def comfy_draw_post(token):
         )
     except requests.Timeout:
         logger.warning("[comfy] envoi du dessin : délai dépassé côté pack")
-        return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504)
+        return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
+                           REASON_PACK_TIMEOUT)
     except requests.RequestException as exc:
         logger.warning("[comfy] envoi du dessin : %s", redact(str(exc), mcp_token, token))
-        return _json_error("Le serveur ComfyUI est injoignable.", 502)
+        return _json_error("Le serveur ComfyUI est injoignable.", 502,
+                           REASON_PACK_UNREACHABLE)
 
     status = int(upstream.status_code)
     if status not in RELAYED_POST_STATUSES:
@@ -416,9 +700,11 @@ def comfy_draw_post(token):
         # tel quel (le texte d'une erreur interne du pack ne sort pas d'ici).
         logger.warning("[comfy] envoi du dessin : statut non relayé %d du pack", status)
         return _json_error(
-            "Le serveur ComfyUI a refusé l'envoi (réponse inattendue).", 502)
+            "Le serveur ComfyUI a refusé l'envoi (réponse inattendue).", 502,
+            REASON_PACK_STATUS)
     if len(upstream.content) > MAX_JSON_BYTES:
-        return _json_error("Réponse du serveur ComfyUI trop volumineuse.", 502)
+        return _json_error("Réponse du serveur ComfyUI trop volumineuse.", 502,
+                           REASON_PACK_TOO_LARGE)
 
     # Le corps est relu puis re-sérialisé : c'est l'occasion de garantir
     # qu'aucun secret (jeton MCP) ne ressort, même si le pack le répétait.
@@ -439,7 +725,12 @@ def comfy_draw_post(token):
 
 @app.route('/api/comfy/node-image/size', methods=['GET'])
 def comfy_node_image_size():
-    """Résolution cible demandée par la page de dessin, relayée au pack.
+    """Résolution cible demandée par la page de dessin, relayée au pack GLOBAL.
+
+    Route HISTORIQUE (compatibilité) : elle utilise la configuration globale du
+    serveur. La page de dessin relayée par jeton utilise désormais la sous-route
+    ``/api/comfy/draw/<jeton>/node-image/size`` (pack de l'utilisateur
+    propriétaire du jeton).
 
     La page de dessin interroge ``/aih/node-image/size`` à chaque changement de
     réglage (SOURCE UNIQUE de la formule : le pack). Relayée ici, la même page
@@ -450,14 +741,51 @@ def comfy_node_image_size():
     Returns:
         flask.Response: le JSON du pack (``{width, height}``), ou ``{error}``.
     """
-    base = comfy_base_url()
+    base, mcp_token, _source = _global_config()
     if not base:
         return _json_error(
             "Le relais de dessin n'est pas configuré sur ce serveur "
-            "(réglage « URL du pack ComfyUI »).", 503)
+            "(réglage « URL du pack ComfyUI » / comfy_base_url).",
+            503, REASON_RELAY_NOT_CONFIGURED)
+    return _node_image_size_response(base, mcp_token)
 
+
+@app.route('/api/comfy/draw/<token>/node-image/size', methods=['GET'])
+def comfy_draw_node_image_size(token):
+    """Idem, mais pour le pack de l'utilisateur PROPRIÉTAIRE du jeton.
+
+    La page de dessin (``GET /api/comfy/draw/<jeton>``) est servie par le pack
+    de cet utilisateur : sa sous-route ``node-image/size`` doit donc interroger
+    LE MÊME pack, avec SON jeton MCP. Jeton inconnu/expiré : réponse générique
+    (``X-AIH-Reason: token_unknown``) ou repli sur la config globale si
+    ``comfy_global_fallback=1``.
+
+    Returns:
+        flask.Response: le JSON du pack (``{width, height}``), ou ``{error}``.
+    """
+    if not _token_is_valid(token):
+        return _json_error("Lien de dessin invalide.", 400, REASON_TOKEN_INVALID)
+
+    base, mcp_token, source = _resolve_relay_for_token(token)
+    if not base:
+        if comfy_global_fallback_enabled():
+            return _json_error(
+                "Le relais de dessin n'est pas configuré sur ce serveur "
+                "(réglage « URL du pack ComfyUI » / comfy_base_url).",
+                503, REASON_RELAY_NOT_CONFIGURED)
+        return _unknown_token_json()
+    host_err = runtime_host_error(base, source)
+    if host_err:
+        logger.warning("[comfy] résolution cible : %s", host_err)
+        return _json_error(
+            "L'URL du pack ComfyUI enregistrée pour ce compte est refusée par la "
+            "politique de sécurité du serveur.", 403, REASON_HOST_FORBIDDEN)
+    return _node_image_size_response(base, mcp_token)
+
+
+def _node_image_size_response(base, mcp_token):
+    """Relaie ``GET {base}/aih/node-image/size`` (liste blanche de paramètres)."""
     params = {name: str(request.args.get(name) or '') for name in SIZE_PARAMS}
-    mcp_token = comfy_mcp_token()
     try:
         upstream = requests.get(
             base + '/aih/node-image/size',
@@ -467,29 +795,365 @@ def comfy_node_image_size():
             allow_redirects=False,
         )
     except requests.Timeout:
-        return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504)
+        return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
+                           REASON_PACK_TIMEOUT)
     except requests.RequestException as exc:
         logger.warning("[comfy] résolution cible : %s", redact(str(exc), mcp_token))
-        return _json_error("Le serveur ComfyUI est injoignable.", 502)
+        return _json_error("Le serveur ComfyUI est injoignable.", 502,
+                           REASON_PACK_UNREACHABLE)
 
     status = int(upstream.status_code)
     if status not in (200, 400):
         logger.warning("[comfy] résolution cible : statut inattendu %d du pack", status)
-        return _json_error("Réponse inattendue du serveur ComfyUI.", 502)
+        return _json_error("Réponse inattendue du serveur ComfyUI.", 502, REASON_PACK_STATUS)
     if len(upstream.content) > MAX_JSON_BYTES:
-        return _json_error("Réponse du serveur ComfyUI trop volumineuse.", 502)
+        return _json_error("Réponse du serveur ComfyUI trop volumineuse.", 502,
+                           REASON_PACK_TOO_LARGE)
     try:
         payload = json.loads(redact(upstream.text, mcp_token))
     except ValueError:
         payload = None
     if not isinstance(payload, dict):
-        return _json_error("Réponse illisible du serveur ComfyUI.", 502)
+        return _json_error("Réponse illisible du serveur ComfyUI.", 502, REASON_PACK_STATUS)
 
     response = jsonify(payload)
     response.status_code = status
     for name, value in _hard_headers().items():
         response.headers[name] = value
     return response
+
+
+# ── Jetons de dessin (le PACK déclare / jette ses jetons) ─────────────
+
+@app.route('/api/comfy/draw-links', methods=['POST'])
+def comfy_draw_link_create():
+    """Enregistre un jeton de dessin pour l'utilisateur authentifié (le PACK).
+
+    Contrat partagé avec le pack ComfyUI (``aih/phone_draw_page`` /
+    ``aih/routes.py``) : ``Authorization: Bearer <clé API de l'utilisateur>``
+    (le Bearer de l'app fonctionne aussi), corps ``{"token": …, "expires": …}``,
+    réponse ``{"status": "ok", "expires_at": <epoch>}``. Le pack appelle cette
+    route APRÈS avoir créé sa session côté ComfyUI ; AI-Helper n'apprend ainsi
+    QUE « ce jeton appartient à cet utilisateur » (le jeton reste opaque).
+
+    Bornes : ``token`` validé par :data:`TOKEN_RE` AVANT tout travail (400) ;
+    ``expires`` (epoch en secondes) borné à ``[maintenant, maintenant +
+    DRAW_LINK_TTL_MAX_S]`` ; l'utilisateur doit avoir une configuration ComfyUI
+    exploitable (412 ``user_not_configured`` sinon).
+
+    UPSERT : un jeton déjà connu voit sa DATE d'expiration mise à jour, jamais
+    son propriétaire (pas de détournement de jeton).
+
+    Le corps et le jeton ne sont JAMAIS journalisés.
+
+    Returns:
+        flask.Response: ``{"status": "ok", "expires_at": <epoch>}`` (200),
+            ou ``{error}`` (400/401/412).
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'JSON invalide'}), 400
+
+    token = data.get('token')
+    if not isinstance(token, str) or not _token_is_valid(token.strip()):
+        return jsonify({
+            'error': "« token » invalide : 22 caractères base64url attendus."
+        }), 400
+    token = token.strip()
+
+    now = time.time()
+    raw_expires = data.get('expires')
+    if raw_expires is None or raw_expires == '':
+        expires = now + DRAW_LINK_TTL_MAX_S
+    else:
+        if isinstance(raw_expires, bool):
+            return jsonify({'error': "« expires » doit être un nombre (epoch)."}), 400
+        try:
+            expires = float(raw_expires)
+        except (TypeError, ValueError):
+            return jsonify({'error': "« expires » doit être un nombre (epoch)."}), 400
+    # Bornage : jamais dans le passé, jamais au-delà du plafond.
+    expires = min(max(expires, now), now + float(DRAW_LINK_TTL_MAX_S))
+
+    base, _mcp_token, source = resolve_comfy_config(g.user_id)
+    if source == 'none' or not base:
+        return jsonify({
+            'error': "Aucune configuration ComfyUI pour ce compte : renseignez "
+                     "votre pack dans Paramètres ▸ ComfyUI.",
+            'reason': REASON_USER_NOT_CONFIGURED,
+        }), 412
+
+    conn = get_db()
+    try:
+        _purge_expired_links(conn, now)
+        conn.execute(
+            "INSERT INTO comfy_draw_links (token, user_id, expires_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(token) DO UPDATE SET expires_at = excluded.expires_at",
+            (token, str(g.user_id), _iso_utc(expires)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'status': 'ok', 'expires_at': int(expires)})
+
+
+@app.route('/api/comfy/draw-links/<token>', methods=['DELETE'])
+def comfy_draw_link_delete(token):
+    """Jette un jeton de dessin (re-clic sur la node) — propriétaire seulement.
+
+    Returns:
+        flask.Response: ``{"status": "ok", "deleted": <bool>}`` (200), ou
+            ``{error}`` (400/401).
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    if not _token_is_valid(token):
+        return jsonify({'error': "« token » invalide."}), 400
+
+    conn = get_db()
+    try:
+        cur = conn.execute(
+            'DELETE FROM comfy_draw_links WHERE token = ? AND user_id = ?',
+            (token, str(g.user_id)),
+        )
+        conn.commit()
+        deleted = cur.rowcount > 0
+    finally:
+        conn.close()
+    return jsonify({'status': 'ok', 'deleted': bool(deleted)})
+
+
+# ── Configuration ComfyUI de l'utilisateur courant ────────────────────
+
+def _user_config_payload(user_id):
+    """Vue publique (masquée) de la config ComfyUI d'un utilisateur."""
+    row = comfy_user_row(user_id)
+    stored_base = row['base_url'] if row else ''
+    stored_label = row['label'] if row else ''
+    enabled = bool(row['enabled']) if row else False
+    stored_token = _decrypt_token(row['mcp_token_encrypted']) if row else ''
+    base, effective_token, source = resolve_comfy_config(user_id)
+    return {
+        'base_url': stored_base,
+        'label': stored_label,
+        'enabled': enabled,
+        'configured': bool(stored_base and enabled),
+        # Le jeton ne sort JAMAIS en clair : aperçu masqué + présence.
+        'token': mask_api_key(stored_token),
+        'token_set': bool(stored_token),
+        'source': source,
+        'effective': {
+            'base_url': base,
+            'source': source,
+            'token_set': bool(effective_token),
+        },
+    }
+
+
+def _user_config_store(user_id, base_value, token_encrypted, label_value, enabled_value):
+    """Écrit la ligne ``comfy_relays`` de l'utilisateur (upsert)."""
+    conn = get_db()
+    try:
+        conn.execute(
+            "INSERT INTO comfy_relays "
+            "(user_id, base_url, mcp_token_encrypted, label, enabled, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "base_url = excluded.base_url, "
+            "mcp_token_encrypted = excluded.mcp_token_encrypted, "
+            "label = excluded.label, "
+            "enabled = excluded.enabled, "
+            "updated_at = CURRENT_TIMESTAMP",
+            (str(user_id), base_value, token_encrypted, label_value, int(enabled_value)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@app.route('/api/comfy/config', methods=['GET', 'POST', 'DELETE'])
+def comfy_user_config():
+    """Lire / écrire / supprimer LA config ComfyUI de l'utilisateur courant.
+
+    ``g.user_id`` (jamais un ``user_id`` venu du corps de la requête) désigne la
+    ligne ``comfy_relays``. Contrat de masque identique à l'écran admin : un
+    ``token`` vide ou masqué CONSERVE le jeton enregistré.
+
+    GET    → ``{base_url, label, enabled, token (masqué), token_set, source,
+              effective: {base_url, source, token_set}}``
+    POST   → enregistre (validation anti-SSRF pour un non-admin) et renvoie
+              ``{status: 'ok', …même vue que le GET}``.
+    DELETE → supprime la ligne (retour au repli global).
+
+    Returns:
+        flask.Response: JSON (401 sans authentification).
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    user_id = g.user_id
+
+    if request.method == 'DELETE':
+        conn = get_db()
+        try:
+            conn.execute('DELETE FROM comfy_relays WHERE user_id = ?', (str(user_id),))
+            conn.commit()
+        finally:
+            conn.close()
+        vider_cache_monitor()
+        return jsonify({'status': 'ok'})
+
+    if request.method == 'POST':
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'error': 'JSON invalide'}), 400
+
+        # « Reprendre la configuration du serveur dans mon compte » : copie
+        # EXPLICITE, réservée à un admin — le jeton MCP du serveur ne transite
+        # jamais par le navigateur (il est recopié chiffré, côté serveur).
+        if _truthy(data.get('copy_server_config')):
+            if not is_admin(user_id):
+                return jsonify(
+                    {'error': "Copie de la configuration du serveur réservée aux administrateurs."}
+                ), 403
+            server_base = (_normalize_base_url(_read_setting(SETTING_BASE_URL))
+                           or _normalize_base_url(os.environ.get(ENV_BASE_URL)))
+            if not server_base:
+                return jsonify(
+                    {'error': "Aucune configuration serveur à reprendre (URL du pack vide)."}
+                ), 400
+            server_token = _read_setting(SETTING_TOKEN).strip()
+            if server_token and not server_token.startswith('gAAAA'):
+                server_token = encrypt_api_key(server_token)
+            label = data.get('label')
+            label = label.strip()[:MAX_LABEL_LEN] if isinstance(label, str) else ''
+            _user_config_store(user_id, server_base, server_token,
+                               label or 'Configuration du serveur', 1)
+            vider_cache_monitor()
+            payload = _user_config_payload(user_id)
+            payload['status'] = 'ok'
+            return jsonify(payload)
+
+        row = comfy_user_row(user_id) or {
+            'base_url': '', 'mcp_token_encrypted': '', 'label': '', 'enabled': 1,
+        }
+        base_value = row['base_url']
+        token_encrypted = row['mcp_token_encrypted']
+        label_value = row['label']
+        enabled_value = row['enabled']
+
+        if 'base_url' in data:
+            raw = data.get('base_url')
+            if not isinstance(raw, str):
+                return jsonify({'error': "« base_url » doit être une chaîne."}), 400
+            value = raw.strip().rstrip('/')
+            if value:
+                if not re.match(r'^https?://', value, re.IGNORECASE):
+                    return jsonify(
+                        {'error': "« base_url » doit commencer par http:// ou https://."}
+                    ), 400
+                if not is_admin(user_id):
+                    err = validate_comfy_url(value, comfy_allow_private_hosts_setting())
+                    if err:
+                        return jsonify({'error': comfy_url_error_message(err)}), 400
+            base_value = value
+
+        if 'token' in data:
+            raw = data.get('token')
+            if not isinstance(raw, str):
+                return jsonify({'error': "« token » doit être une chaîne."}), 400
+            value = raw.strip()
+            if value and not is_masked_value(value):
+                token_encrypted = encrypt_api_key(value)
+
+        if 'label' in data:
+            raw = data.get('label')
+            if not isinstance(raw, str):
+                return jsonify({'error': "« label » doit être une chaîne."}), 400
+            label_value = raw.strip()[:MAX_LABEL_LEN]
+
+        if 'enabled' in data:
+            enabled_value = 1 if _truthy(data.get('enabled')) else 0
+
+        _user_config_store(user_id, base_value, token_encrypted, label_value,
+                           enabled_value)
+        vider_cache_monitor()
+        payload = _user_config_payload(user_id)
+        payload['status'] = 'ok'
+        return jsonify(payload)
+
+    return jsonify(_user_config_payload(user_id))
+
+
+@app.route('/api/comfy/config/test', methods=['POST'])
+def comfy_user_config_test():
+    """Sonde la configuration ComfyUI de l'utilisateur courant.
+
+    Appelle ``GET {base}/aih/monitor`` côté serveur (jamais depuis le
+    navigateur) avec le jeton MCP de l'utilisateur. Le corps accepte ``base_url``
+    et ``token`` pour tester AVANT d'enregistrer (mêmes règles anti-SSRF que
+    l'enregistrement ; jeton vide ou masqué ⇒ jeton enregistré).
+
+    Returns:
+        flask.Response: ``{ok: true, status: 200}`` ou
+            ``{ok: false, error, status?}``.
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+    user_id = g.user_id
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+
+    base, mcp_token, _source = resolve_comfy_config(user_id)
+
+    raw_base = data.get('base_url')
+    if isinstance(raw_base, str) and raw_base.strip():
+        value = raw_base.strip().rstrip('/')
+        if not re.match(r'^https?://', value, re.IGNORECASE):
+            return jsonify({'ok': False,
+                            'error': "« base_url » doit commencer par http:// ou https://."}), 400
+        if not is_admin(user_id):
+            err = validate_comfy_url(value, comfy_allow_private_hosts_setting())
+            if err:
+                return jsonify({'ok': False, 'error': comfy_url_error_message(err)}), 400
+        base = value
+
+    raw_token = data.get('token')
+    if isinstance(raw_token, str) and raw_token.strip() and not is_masked_value(raw_token):
+        mcp_token = raw_token.strip()
+
+    if not base:
+        return jsonify({'ok': False,
+                        'error': "Aucune URL de pack ComfyUI configurée."})
+
+    try:
+        upstream = requests.get(
+            base + MONITOR_PATH,
+            headers=_auth_headers(mcp_token),
+            timeout=(CONNECT_TIMEOUT_S, READ_TIMEOUT_S),
+            allow_redirects=False,
+        )
+    except requests.Timeout:
+        return jsonify({'ok': False, 'status': 504,
+                        'error': "Le serveur ComfyUI n'a pas répondu à temps."})
+    except requests.RequestException as exc:
+        logger.warning("[comfy] test de configuration : %s", redact(str(exc), mcp_token))
+        return jsonify({'ok': False,
+                        'error': "Le serveur ComfyUI est injoignable."})
+
+    status = int(upstream.status_code)
+    if status == 200:
+        return jsonify({'ok': True, 'status': 200, 'base_url': base})
+    return jsonify({'ok': False, 'status': status,
+                    'error': f"Le pack ComfyUI a répondu HTTP {status}."})
 
 
 # ── Monitoring (app compagnon) : instantané + prévisualisation ────────
@@ -588,13 +1252,18 @@ def comfy_monitor():
     if guard:
         return guard
 
-    base = comfy_base_url()
+    base, mcp_token, source = resolve_comfy_config(getattr(g, 'user_id', None))
     if not base:
         return _json_error(
             "Le relais de monitoring n'est pas configuré sur ce serveur "
-            "(réglage « URL du pack ComfyUI »).", 503)
+            "(Paramètres ▸ ComfyUI, ou réglage « URL du pack ComfyUI »).", 503)
+    host_err = runtime_host_error(base, source)
+    if host_err:
+        logger.warning("[comfy] monitoring : %s", host_err)
+        return _json_error(
+            "L'URL du pack ComfyUI enregistrée pour ce compte est refusée par la "
+            "politique de sécurité du serveur.", 403, REASON_HOST_FORBIDDEN)
 
-    mcp_token = comfy_mcp_token()
     cle = _monitor_cle(base, mcp_token)
     en_cache = _monitor_cache_lire(cle)
     if en_cache is not None:
@@ -647,13 +1316,18 @@ def comfy_monitor_preview():
     if guard:
         return guard
 
-    base = comfy_base_url()
+    base, mcp_token, source = resolve_comfy_config(getattr(g, 'user_id', None))
     if not base:
         return _json_error(
             "Le relais de monitoring n'est pas configuré sur ce serveur "
-            "(réglage « URL du pack ComfyUI »).", 503)
+            "(Paramètres ▸ ComfyUI, ou réglage « URL du pack ComfyUI »).", 503)
+    host_err = runtime_host_error(base, source)
+    if host_err:
+        logger.warning("[comfy] prévisualisation : %s", host_err)
+        return _json_error(
+            "L'URL du pack ComfyUI enregistrée pour ce compte est refusée par la "
+            "politique de sécurité du serveur.", 403, REASON_HOST_FORBIDDEN)
 
-    mcp_token = comfy_mcp_token()
     try:
         upstream = requests.get(
             base + MONITOR_PREVIEW_PATH,
@@ -721,15 +1395,43 @@ def _read_request_body(limit):
 
 # ── Réglages (admin seulement) ────────────────────────────────────────
 
+def _count_users_configured():
+    """Nombre de comptes ayant une configuration ComfyUI UTILISABLE.
+
+    Une ligne ``comfy_relays`` avec ``base_url`` vide ou ``enabled=0`` ne rend
+    aucun service : elle n'est pas comptée.
+    """
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM comfy_relays "
+            "WHERE base_url <> '' AND enabled = 1"
+        ).fetchone()
+    except Exception:
+        return 0
+    finally:
+        conn.close()
+    return int(row[0] or 0) if row else 0
+
+
 @app.route('/api/admin/settings/comfy', methods=['GET', 'POST'])
 def admin_comfy_settings():
     """Lire / définir les réglages du relais ComfyUI (admin seulement).
 
-    Deux réglages, et rien d'autre :
+    C'est la « configuration par défaut du serveur » : elle ne s'applique qu'aux
+    utilisateurs qui n'ont pas leur propre pack (cf. ``comfy_relays``), et
+    seulement si ``comfy_global_fallback=1``.
+
+    Réglages :
 
       - ``base_url`` : URL du pack / de ComfyUI (``http://…`` ou ``https://…``) ;
       - ``token``    : le ``blobbyMcpToken`` du pack, envoyé en
-        ``Authorization: Bearer`` lors des appels serveur→pack.
+        ``Authorization: Bearer`` lors des appels serveur→pack ;
+      - ``fallback_enabled`` : « servir de repli pour les utilisateurs sans
+        configuration » (``comfy_global_fallback``, défaut 1) ;
+      - ``comfy_allow_private_hosts`` : hôtes/IP/CIDR privés autorisés pour les
+        ``base_url`` saisies par un NON-ADMIN (liste séparée par des virgules,
+        ``1``/``*`` = tout hôte privé).
 
     Le jeton est stocké CHIFFRÉ (Fernet, comme le mot de passe SFTP) et n'est
     JAMAIS renvoyé : le GET expose un aperçu masqué (``••••1234``) et un drapeau
@@ -738,7 +1440,8 @@ def admin_comfy_settings():
     enregistrement.
 
     Returns:
-        flask.Response: JSON (GET : réglages publics ; POST : ``{status}``).
+        flask.Response: JSON (GET : réglages publics + ``fallback_enabled`` +
+            ``users_configured`` ; POST : ``{status}``).
     """
     guard = _admin_required()
     if guard:
@@ -767,9 +1470,24 @@ def admin_comfy_settings():
                 value = raw.strip()
                 if value and not is_masked_value(value):
                     _write_setting(conn, SETTING_TOKEN, encrypt_api_key(value))
+            if 'fallback_enabled' in data:
+                # « Servir de repli pour les utilisateurs sans configuration ».
+                _write_setting(
+                    conn, SETTING_FALLBACK,
+                    '1' if _truthy(data.get('fallback_enabled')) else '0',
+                )
+            if 'comfy_allow_private_hosts' in data:
+                raw = data.get('comfy_allow_private_hosts')
+                if not isinstance(raw, str):
+                    return jsonify({
+                        'error': "« comfy_allow_private_hosts » doit être une chaîne "
+                                 "(hôtes/IP/CIDR séparés par des virgules)."
+                    }), 400
+                _write_setting(conn, SETTING_ALLOW_PRIVATE, raw.strip())
             conn.commit()
         finally:
             conn.close()
+        vider_cache_monitor()
         return jsonify({'status': 'ok'})
 
     stored_base = _read_setting(SETTING_BASE_URL).strip()
@@ -783,4 +1501,9 @@ def admin_comfy_settings():
         'token': mask_api_key(token),
         'token_set': bool(token),
         'token_from_env': not stored_token and bool(os.environ.get(ENV_TOKEN)),
+        # « Configuration par défaut du serveur » : repli + opt-in hôtes privés
+        # + nombre d'utilisateurs ayant leur propre pack.
+        'fallback_enabled': comfy_global_fallback_enabled(),
+        'comfy_allow_private_hosts': comfy_allow_private_hosts_setting(),
+        'users_configured': _count_users_configured(),
     })

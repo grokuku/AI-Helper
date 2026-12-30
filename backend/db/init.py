@@ -672,6 +672,7 @@ def _run_migrations(conn):
     _migrate_saved_filters(conn)
     _migrate_whitelist(conn)
     _migrate_api_tokens(conn)
+    _migrate_comfy_relays(conn)
 
 
 # ── Post-migration table & index creation ─────────────────────────────
@@ -973,6 +974,95 @@ def _create_post_migration_tables(conn):
         )
     """)
 
+    # ── Relais ComfyUI PAR UTILISATEUR (1 ligne par personne) ──
+    # Chaque utilisateur branche SON pack ComfyUI : `base_url` = URL du pack,
+    # `mcp_token_encrypted` = son blobbyMcpToken CHIFFRÉ (Fernet), jamais en
+    # clair, jamais renvoyé par une route. `enabled=0` ⇒ la ligne existe mais
+    # n'est pas utilisée (repli sur la config du serveur).
+    # PAS de FK sur `user_id` : même motif que ``llm_providers`` — les harnais
+    # de test font ``INSERT OR REPLACE INTO users`` (DELETE + INSERT), ce qui
+    # viderait ou refuserait la référence.
+    _create_comfy_tables(conn)
+
+
+def _create_comfy_tables(conn):
+    """Crée ``comfy_relays`` et ``comfy_draw_links`` (idempotent).
+
+    Args:
+        conn (sqlite3.Connection): La connexion SQLite active.
+    """
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS comfy_relays (
+            user_id TEXT PRIMARY KEY,
+            base_url TEXT NOT NULL DEFAULT '',
+            mcp_token_encrypted TEXT NOT NULL DEFAULT '',
+            label TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    # ── Jetons de dessin (lien téléphone → pack de SON utilisateur) ──
+    # ``token`` = jeton à usage unique de la node « AIH Phone Canvas » (22
+    # caractères base64url) ; ``expires_at`` = epoch ISO 8601 UTC (chaîne
+    # comparable lexicographiquement). Aucune FK sur ``user_id`` (même motif
+    # que ``comfy_relays``).
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS comfy_draw_links (
+            token TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+
+def _migrate_comfy_relays(conn):
+    """Migrations de ``comfy_relays`` / ``comfy_draw_links`` (idempotente).
+
+    Crée les tables si elles n'existent pas encore (elles le sont aussi par
+    ``_create_post_migration_tables`` — les deux chemins sont idempotents),
+    puis ajoute les colonnes manquantes (``PRAGMA table_info``).
+
+    AUCUNE copie automatique de l'ancienne config globale
+    (``app_settings.comfy_base_url``) vers un utilisateur : la config admin
+    reste la « config par défaut du serveur » (repli), elle n'est pas
+    attribuée à quelqu'un.
+
+    Args:
+        conn (sqlite3.Connection): La connexion SQLite active.
+    """
+    _create_comfy_tables(conn)
+
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(comfy_relays)").fetchall()]
+    for col, decl in (
+        ("base_url", "TEXT NOT NULL DEFAULT ''"),
+        ("mcp_token_encrypted", "TEXT NOT NULL DEFAULT ''"),
+        ("label", "TEXT NOT NULL DEFAULT ''"),
+        ("enabled", "INTEGER NOT NULL DEFAULT 1"),
+    ):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE comfy_relays ADD COLUMN {col} {decl}")
+    # ``created_at`` / ``updated_at`` : SQLite refuse CURRENT_TIMESTAMP comme
+    # DEFAULT dans ALTER TABLE ⇒ colonne nue + backfill.
+    for col in ("created_at", "updated_at"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE comfy_relays ADD COLUMN {col} TIMESTAMP")
+            conn.execute(f"UPDATE comfy_relays SET {col} = datetime('now') WHERE {col} IS NULL")
+
+    cols_links = [r[1] for r in conn.execute("PRAGMA table_info(comfy_draw_links)").fetchall()]
+    for col, decl in (
+        ("user_id", "TEXT NOT NULL DEFAULT ''"),
+        ("expires_at", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col not in cols_links:
+            conn.execute(f"ALTER TABLE comfy_draw_links ADD COLUMN {col} {decl}")
+    if "created_at" not in cols_links:
+        conn.execute("ALTER TABLE comfy_draw_links ADD COLUMN created_at TIMESTAMP")
+        conn.execute(
+            "UPDATE comfy_draw_links SET created_at = datetime('now') WHERE created_at IS NULL"
+        )
+
 
 def _migrate_shared_workflows(conn):
     """Migration : colonne ``thumbnail`` pour ``shared_workflows``.
@@ -1178,6 +1268,11 @@ def _create_indexes(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_albums_status ON albums(status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_album_media_album ON album_media(album_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_album_media_media ON album_media(media_id)")
+    # Jetons de dessin : (expires_at) alimente la purge des expirés
+    # (``DELETE FROM comfy_draw_links WHERE expires_at <= ?``).
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_comfy_draw_links_expires ON comfy_draw_links(expires_at)"
+    )
 
 
 # ── Default templates ────────────────────────────────────────────────
