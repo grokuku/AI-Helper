@@ -1433,9 +1433,11 @@
 
     // === Mon pack ComfyUI (config PAR UTILISATEUR) ===
 
-    // L'URL et le jeton MCP du pack de l'utilisateur courant. Le jeton n'est
-    // jamais réaffiché : laisser le champ vide (ou envoyer un masque) conserve
-    // le jeton enregistré. `state` dit en clair quelle config est SERVIE :
+    // L'URL et le jeton MCP du pack de l'utilisateur courant : ce n'est plus
+    // que le REPLI HTTP du dessin (le tunnel inverse est le chemin NOMINAL,
+    // cf. section « TUNNEL INVERSE » ci-dessous). Le jeton n'est jamais
+    // réaffiché : laisser le champ vide (ou envoyer un masque) conserve le
+    // jeton enregistré. `state` dit en clair quelle config HTTP est SERVIE :
     //   user   → mon pack ; global/env → défaut du serveur ; none → rien.
     var USER_COMFY_SOURCE_LABELS = {
       user: '✅ Configuré : votre pack est utilisé',
@@ -1453,6 +1455,104 @@
         : (ok
           ? 'text-xs px-2 py-1 rounded bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-400'
           : 'text-xs px-2 py-1 rounded bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-400');
+    }
+
+    // === TUNNEL INVERSE : état du pack dans l'onglet ComfyUI ===
+    //
+    // `GET /api/comfy/config` expose `tunnel: {active, last_seen, pack_id}`
+    // (vue PUBLIQUE : aucun secret ; `last_seen` est un epoch en SECONDES).
+    // Le tunnel est le chemin NOMINAL du dessin : l'URL du pack n'est plus
+    // qu'un REPLI HTTP. Le badge est rafraîchi à l'ouverture de l'onglet puis
+    // toutes les 5 s TANT QUE l'onglet est visible (pause modale fermée) ; un
+    // rafraîchissement ne touche JAMAIS aux champs de saisie en cours.
+
+    var USER_COMFY_TUNNEL_POLL_MS = 5000;
+    var _userComfyTunnelTimer = null;
+
+    var USER_COMFY_TUNNEL_LABELS = {
+      active: 'Pack connecté par tunnel',
+      inactive: 'Pack non connecté'
+    };
+
+    // « 3 s » / « 2 min » / « 4 h » / « 3 j » écoulé depuis `lastSeen` (epoch s).
+    function userComfyTunnelAge(lastSeen, nowSec) {
+      if (typeof lastSeen !== 'number' || !isFinite(lastSeen) || lastSeen <= 0) return '';
+      var now = (typeof nowSec === 'number' && isFinite(nowSec)) ? nowSec : Date.now() / 1000;
+      var secs = Math.max(0, Math.round(now - lastSeen));
+      if (secs < 60) return secs + ' s';
+      if (secs < 3600) return Math.floor(secs / 60) + ' min';
+      if (secs < 86400) return Math.floor(secs / 3600) + ' h';
+      return Math.floor(secs / 86400) + ' j';
+    }
+
+    // Résumé PUR (aucun DOM) de l'état du tunnel : directement testable.
+    function userComfyTunnelSummary(tunnel, nowSec) {
+      var t = (tunnel && typeof tunnel === 'object') ? tunnel : {};
+      var active = t.active === true;
+      var age = userComfyTunnelAge(t.last_seen, nowSec);
+      return {
+        active: active,
+        label: active ? USER_COMFY_TUNNEL_LABELS.active : USER_COMFY_TUNNEL_LABELS.inactive,
+        activity: age ? ((active ? 'vu il y a ' : 'dernière activité il y a ') + age) : '',
+        pack_id: typeof t.pack_id === 'string' ? t.pack_id : ''
+      };
+    }
+
+    // Rend l'état du tunnel. TOUT passe par `textContent` : aucune valeur
+    // serveur (pack_id inclus) n'est concaténée dans du HTML.
+    function applyUserComfyTunnel(tunnel) {
+      var s = userComfyTunnelSummary(tunnel);
+      var badge = document.getElementById('user-comfy-tunnel-badge');
+      if (badge) {
+        badge.textContent = s.label;
+        badge.className = s.active
+          ? 'text-xs px-2 py-1 rounded bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-400'
+          : 'text-xs px-2 py-1 rounded bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-400';
+      }
+      var activity = document.getElementById('user-comfy-tunnel-activity');
+      if (activity) activity.textContent = s.activity;
+      var pack = document.getElementById('user-comfy-tunnel-pack');
+      if (pack) pack.textContent = s.pack_id ? ('Pack : ' + s.pack_id) : '';
+      return s;
+    }
+
+    // Rafraîchit UNIQUEMENT l'état du tunnel : les champs de saisie ne sont
+    // jamais réécrits par le rafraîchissement périodique.
+    async function refreshUserComfyTunnel() {
+      try {
+        var res = await fetch(API + '/comfy/config');
+        if (!res.ok) return null;
+        var data = await safeJson(res);
+        return applyUserComfyTunnel(data && data.tunnel);
+      } catch (err) {
+        console.error('refreshUserComfyTunnel:', err);
+        return null;
+      }
+    }
+
+    function _userComfyTunnelVisible() {
+      var modal = document.getElementById('modal-user-settings');
+      var tab = document.getElementById('tab-comfy');
+      if (!modal || !tab) return false;
+      return !modal.classList.contains('hidden') && !tab.classList.contains('hidden');
+    }
+
+    function stopUserComfyTunnelPoll() {
+      if (_userComfyTunnelTimer !== null) {
+        clearInterval(_userComfyTunnelTimer);
+        _userComfyTunnelTimer = null;
+      }
+    }
+
+    // À appeler à l'OUVERTURE de l'onglet ComfyUI : un premier tick immédiat,
+    // puis un tick toutes les 5 s (sauté si la modale est fermée).
+    function startUserComfyTunnelPoll() {
+      stopUserComfyTunnelPoll();
+      refreshUserComfyTunnel();
+      _userComfyTunnelTimer = setInterval(function () {
+        if (!_userComfyTunnelVisible()) return;
+        refreshUserComfyTunnel();
+      }, USER_COMFY_TUNNEL_POLL_MS);
     }
 
     async function loadUserComfyConfig() {
@@ -1479,6 +1579,8 @@
           }
           state.textContent = text;
         }
+        // État du TUNNEL (chemin nominal du dessin) : vue publique du serveur.
+        applyUserComfyTunnel(data.tunnel);
       } catch (err) {
         console.error('loadUserComfyConfig:', err);
       }

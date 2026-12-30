@@ -180,6 +180,8 @@
     function closeMergedSettings() {
       document.getElementById('modal-user-settings').classList.add('hidden');
       document.getElementById('modal-user-settings').classList.remove('flex');
+      // La modale est fermée : on arrête le rafraîchissement de l'état du tunnel.
+      if (typeof stopUserComfyTunnelPoll === 'function') stopUserComfyTunnelPoll();
     }
 
     async function loadApiKeySettings() {
@@ -208,7 +210,14 @@
       });
       document.getElementById('tab-' + tab).classList.remove('hidden');
       if (tab === 'blobby') _blobbyPopulateSettings();
-      if (tab === 'comfy' && typeof loadUserComfyConfig === 'function') loadUserComfyConfig();
+      if (tab === 'comfy' && typeof loadUserComfyConfig === 'function') {
+        loadUserComfyConfig();
+        // Badge du TUNNEL : premier tick immédiat puis toutes les 5 s.
+        if (typeof startUserComfyTunnelPoll === 'function') startUserComfyTunnelPoll();
+      } else if (typeof stopUserComfyTunnelPoll === 'function') {
+        // Autre onglet : plus de rafraîchissement de l'état du tunnel.
+        stopUserComfyTunnelPoll();
+      }
       btn.classList.remove('text-slate-500', 'dark:text-slate-400', 'border-transparent');
       btn.classList.add('text-indigo-600', 'dark:text-indigo-400', 'border-indigo-500', 'dark:border-indigo-400');
     }

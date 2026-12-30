@@ -1005,13 +1005,15 @@ def _create_comfy_tables(conn):
     # ── Jetons de dessin (lien téléphone → pack de SON utilisateur) ──
     # ``token`` = jeton à usage unique de la node « AIH Phone Canvas » (22
     # caractères base64url) ; ``expires_at`` = epoch ISO 8601 UTC (chaîne
-    # comparable lexicographiquement). Aucune FK sur ``user_id`` (même motif
-    # que ``comfy_relays``).
+    # comparable lexicographiquement) ; ``pack_id`` = identifiant libre du pack
+    # qui a enregistré le jeton (tunnel inverse, jamais un secret). Aucune FK
+    # sur ``user_id`` (même motif que ``comfy_relays``).
     conn.execute("""
         CREATE TABLE IF NOT EXISTS comfy_draw_links (
             token TEXT PRIMARY KEY,
             user_id TEXT NOT NULL,
             expires_at TEXT NOT NULL,
+            pack_id TEXT NOT NULL DEFAULT '',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
@@ -1054,6 +1056,9 @@ def _migrate_comfy_relays(conn):
     for col, decl in (
         ("user_id", "TEXT NOT NULL DEFAULT ''"),
         ("expires_at", "TEXT NOT NULL DEFAULT ''"),
+        # ``pack_id`` : identifiant libre du pack qui a enregistré le jeton
+        # (info UI/debug du tunnel inverse ; jamais un secret, pas de FK).
+        ("pack_id", "TEXT NOT NULL DEFAULT ''"),
     ):
         if col not in cols_links:
             conn.execute(f"ALTER TABLE comfy_draw_links ADD COLUMN {col} {decl}")

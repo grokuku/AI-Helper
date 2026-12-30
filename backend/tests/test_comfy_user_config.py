@@ -14,8 +14,10 @@ Ce que ces tests PROUVENT (et non pas affirment) :
      ``X-AIH-Reason: host_forbidden`` ;
   4. JETONS : ``POST /api/comfy/draw-links`` valide le jeton (400 sans ligne),
      borne ``expires``, refuse un compte non configuré (412
-     ``user_not_configured``), UPSERT sans changement de propriétaire, purge des
-     expirés ; ``DELETE`` ne supprime que ses propres jetons ;
+     ``user_not_configured``) SAUF s'il déclare ``"tunnel": true`` (tunnel
+     inverse, cf. ``test_comfy_tunnel.py``), UPSERT sans changement de
+     propriétaire, purge des expirés ; ``DELETE`` ne supprime que ses propres
+     jetons ;
   5. ROUTAGE PUBLIC : ``GET/POST /api/comfy/draw/<jeton>`` appellent le pack du
      PROPRIÉTAIRE du jeton (URL + jeton MCP de CET utilisateur) ; jeton inconnu
      ⇒ réponse générique + ``token_unknown`` sans repli, ou config globale avec
@@ -99,6 +101,7 @@ def _isolated(monkeypatch, app):
     (tables + migrations) est initialisée AVANT le nettoyage.
     """
     from routes.comfy import vider_cache_monitor
+    from tunnel_comfy import reset as reset_tunnels
 
     monkeypatch.delenv("COMFY_BASE_URL", raising=False)
     monkeypatch.delenv("COMFY_MCP_TOKEN", raising=False)
@@ -106,9 +109,11 @@ def _isolated(monkeypatch, app):
     monkeypatch.delenv("COMFY_DRAW_LINK_TTL_MAX_S", raising=False)
     _clear_all()
     vider_cache_monitor()
+    reset_tunnels()
     yield
     _clear_all()
     vider_cache_monitor()
+    reset_tunnels()
 
 
 def _clear_all():
@@ -221,7 +226,7 @@ def test_tables_comfy_existent():
     for col in ("user_id", "base_url", "mcp_token_encrypted", "label", "enabled",
                 "created_at", "updated_at"):
         assert col in relays, f"colonne comfy_relays manquante : {col}"
-    for col in ("token", "user_id", "expires_at", "created_at"):
+    for col in ("token", "user_id", "expires_at", "created_at", "pack_id"):
         assert col in links, f"colonne comfy_draw_links manquante : {col}"
 
 
@@ -466,6 +471,18 @@ def test_draw_links_412_si_compte_non_configure(client, make_token):
     body = resp.get_json()
     assert body["reason"] == "user_not_configured"
     assert body["error"]
+    # Le motif est AUSSI dans l'en-tête : le pack (qui lit le corps) et les
+    # autres clients savent POURQUOI le lien de dessin n'est pas enregistré.
+    assert resp.headers["X-AIH-Reason"] == "user_not_configured"
+
+
+def test_draw_links_400_porte_le_motif_dans_le_corps_et_l_en_tete(client, make_token):
+    headers = _bearer(make_token, "u-link-motif")
+    resp = client.post("/api/comfy/draw-links",
+                       json={"token": "court", "expires": 0}, headers=headers)
+    assert resp.status_code == 400
+    assert resp.get_json()["reason"] == "bad_request"
+    assert resp.headers["X-AIH-Reason"] == "bad_request"
 
 
 def test_draw_links_412_si_repli_coupe_et_pas_de_config(client, make_token):
@@ -835,6 +852,8 @@ def test_config_post_masque_et_ne_renvoie_jamais_le_jeton(client, make_token):
     assert data["enabled"] is True
     assert data["source"] == "user"
     assert data["effective"]["base_url"] == USER_BASE
+    # Le tunnel inverse est exposé (vue PUBLIQUE : aucun secret), inactif ici.
+    assert data["tunnel"] == {"active": False, "last_seen": None, "pack_id": ""}
 
     # Le jeton est CHIFFRÉ en base.
     conn = get_db()
