@@ -11,6 +11,13 @@ en le RELAYANT au pack :
     POST /api/comfy/draw/<jeton>            → {COMFY_BASE_URL}/aih/draw/<jeton>
     GET  /api/comfy/node-image/size?...     → {COMFY_BASE_URL}/aih/node-image/size
 
+Le MONITORING de l'app compagnon (AI-Helper-Companion) est relayé par les deux
+mêmes motifs, mais DERRIÈRE le Bearer de l'app (``_login_required``) :
+
+    GET  /api/comfy/monitor          → {COMFY_BASE_URL}/aih/monitor   (JSON verbatim, cache 2 s)
+    GET  /api/comfy/monitor/preview  → {COMFY_BASE_URL}/aih/monitor/preview (octets, 404 relayé)
+
+
 **Aucune authentification utilisateur sur ces trois routes** : le JETON À USAGE
 UNIQUE (TTL 15 min, consommé au premier envoi) EST la capacité — c'est le contrat
 du pack (``tests/test_no_password.py``) et le téléphone arrive par un QR code,
@@ -32,6 +39,7 @@ ni dans un log (toute occurrence est masquée avant écriture).
 import logging
 import os
 import re
+import threading
 from html import escape
 
 import requests
@@ -76,6 +84,20 @@ SIZE_PARAMS = (
 #: Tailles maximales relues (défensif : les réelles sont de l'ordre du Kio).
 MAX_HTML_BYTES = 1_048_576
 MAX_JSON_BYTES = 262_144
+#: Plafond d'une image de prévisualisation relayée (le pack borne à 2 Mio).
+MAX_PREVIEW_BYTES = 4 * 1024 * 1024
+
+#: Chemins du pack consommés par le monitoring (jamais construits depuis le client).
+MONITOR_PATH = '/aih/monitor'
+MONITOR_PREVIEW_PATH = '/aih/monitor/preview'
+
+#: Types d'image acceptés pour la prévisualisation (liste blanche).
+PREVIEW_MIMES = ('image/jpeg', 'image/png', 'image/webp')
+
+#: Durée du cache serveur de l'instantané de monitoring (secondes).
+#: Les données sont SYSTÈME (aucune donnée d'utilisateur) : un cache GLOBAL suffit,
+#: l'app peut sonder à 1 Hz sans multiplier les allers-retours vers le pack.
+MONITOR_CACHE_S = 2.0
 #: Plafond du corps d'envoi : AU-DESSUS du plafond du pack (64 Mio par défaut)
 #: pour que son refus (413) soit relayé tel quel plutôt que coupé ici.
 MAX_UPLOAD_BYTES = 72 * 1024 * 1024
@@ -465,6 +487,209 @@ def comfy_node_image_size():
 
     response = jsonify(payload)
     response.status_code = status
+    for name, value in _hard_headers().items():
+        response.headers[name] = value
+    return response
+
+
+# ── Monitoring (app compagnon) : instantané + prévisualisation ────────
+
+#: Cache GLOBAL de l'instantané : ``{'entree': (horodatage, clé, corps)}``.
+_MONITOR_CACHE = {'entree': None}
+_MONITOR_VERROU = threading.Lock()
+
+
+def _monitor_cle(base, mcp_token):
+    """Clé de cache : la configuration change ⇒ l'entrée devient caduque."""
+    return (base, mcp_token)
+
+
+def vider_cache_monitor():
+    """Oublie l'instantané en cache (tests, ou changement de configuration)."""
+    with _MONITOR_VERROU:
+        _MONITOR_CACHE['entree'] = None
+
+
+def _monitor_cache_lire(cle):
+    """Corps en cache pour ``cle`` s'il a moins de ``MONITOR_CACHE_S``, sinon None."""
+    with _MONITOR_VERROU:
+        entree = _MONITOR_CACHE.get('entree')
+        if not entree:
+            return None
+        horodatage, cle_cache, corps = entree
+        if cle_cache != cle or (time.monotonic() - horodatage) >= MONITOR_CACHE_S:
+            return None
+        return corps
+
+
+def _monitor_cache_ecrire(cle, corps):
+    """Range le corps de l'instantané en cache (une seule entrée, globale)."""
+    with _MONITOR_VERROU:
+        _MONITOR_CACHE['entree'] = (time.monotonic(), cle, corps)
+
+
+def _json_verbatim(corps, status):
+    """Réponse JSON dont le corps est rendu VERBATIM (aucun en-tête du pack)."""
+    response = Response(corps, status=status, content_type='application/json')
+    for name, value in _hard_headers().items():
+        response.headers[name] = value
+    return response
+
+
+def _corps_instantane(upstream, mcp_token):
+    """Corps JSON du pack, VERBATIM ; ``None`` si ce n'est pas un objet JSON.
+
+    Le corps n'est re-sérialisé que dans le seul cas où il répéterait le jeton
+    MCP (défense en profondeur : le secret ne sort jamais d'ici).
+    """
+    brut = upstream.content or b''
+    texte = brut.decode('utf-8', 'replace')
+    try:
+        payload = json.loads(texte)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if mcp_token and mcp_token in texte:
+        logger.warning("[comfy] monitoring : le jeton MCP figurait dans la réponse du pack")
+        return json.dumps(json.loads(redact(texte, mcp_token))).encode('utf-8')
+    return brut
+
+
+def _mime_octets(octets):
+    """Type MIME déduit des octets magiques (repli si le pack n'en donne pas)."""
+    if octets.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if octets.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if len(octets) >= 12 and octets[:4] == b'RIFF' and octets[8:12] == b'WEBP':
+        return 'image/webp'
+    return ''
+
+
+@app.route('/api/comfy/monitor', methods=['GET'])
+def comfy_monitor():
+    """Instantané de monitoring du pack, relayé VERBATIM à l'app compagnon.
+
+    Contrairement aux routes de la page de dessin (le jeton à usage unique EST
+    la capacité), le monitoring décrit la MACHINE : il exige donc le Bearer de
+    l'app (``_login_required``).
+
+    Le corps JSON du pack (``{queue, system, gpu, preview, last_runs}``) revient
+    tel quel, sans aucun en-tête du pack ; le relais met l'instantané en cache
+    :data:`MONITOR_CACHE_S` (données système, cache global) pour amortir un
+    sondage rapide de l'app.
+
+    Returns:
+        flask.Response: le JSON du pack (200), ou ``{error}`` du relais
+            (401 sans Bearer, 503 pack non configuré, 502/504 pack muet).
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+
+    base = comfy_base_url()
+    if not base:
+        return _json_error(
+            "Le relais de monitoring n'est pas configuré sur ce serveur "
+            "(réglage « URL du pack ComfyUI »).", 503)
+
+    mcp_token = comfy_mcp_token()
+    cle = _monitor_cle(base, mcp_token)
+    en_cache = _monitor_cache_lire(cle)
+    if en_cache is not None:
+        return _json_verbatim(en_cache, 200)
+
+    try:
+        upstream = requests.get(
+            base + MONITOR_PATH,
+            headers=_auth_headers(mcp_token),
+            timeout=(CONNECT_TIMEOUT_S, READ_TIMEOUT_S),
+            allow_redirects=False,
+        )
+    except requests.Timeout:
+        logger.warning("[comfy] monitoring : délai dépassé côté pack")
+        return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504)
+    except requests.RequestException as exc:
+        logger.warning("[comfy] monitoring : %s", redact(str(exc), mcp_token))
+        return _json_error("Le serveur ComfyUI est injoignable.", 502)
+
+    status = int(upstream.status_code)
+    if status != 200:
+        # Redirection (vhost protégé), 5xx ou 503 du pack : jamais relayé tel
+        # quel (le texte d'une erreur interne ne sort pas d'AI-Helper).
+        logger.warning("[comfy] monitoring : statut inattendu %d du pack", status)
+        return _json_error(
+            f"Réponse inattendue du serveur ComfyUI (HTTP {status}).", 502)
+    if len(upstream.content or b'') > MAX_JSON_BYTES:
+        return _json_error("Réponse du serveur ComfyUI trop volumineuse.", 502)
+
+    corps = _corps_instantane(upstream, mcp_token)
+    if corps is None:
+        return _json_error("Réponse illisible du serveur ComfyUI.", 502)
+    _monitor_cache_ecrire(cle, corps)
+    return _json_verbatim(corps, 200)
+
+
+@app.route('/api/comfy/monitor/preview', methods=['GET'])
+def comfy_monitor_preview():
+    """Dernière image de prévisualisation du pack, relayée en OCTETS.
+
+    Le 404 du pack (aucune trame en mémoire) est relayé comme tel : l'app
+    distingue « rien à afficher » d'une panne. L'image n'est JAMAIS mise en
+    cache (``no-store``) : c'est une trame vivante, rafraîchie à chaque rendu.
+
+    Returns:
+        flask.Response: l'image (200, ``image/jpeg``/``image/webp``/``image/png``),
+            ou ``{error}`` du relais (401, 404, 503, 502/504).
+    """
+    guard = _login_required()
+    if guard:
+        return guard
+
+    base = comfy_base_url()
+    if not base:
+        return _json_error(
+            "Le relais de monitoring n'est pas configuré sur ce serveur "
+            "(réglage « URL du pack ComfyUI »).", 503)
+
+    mcp_token = comfy_mcp_token()
+    try:
+        upstream = requests.get(
+            base + MONITOR_PREVIEW_PATH,
+            headers=_auth_headers(mcp_token),
+            timeout=(CONNECT_TIMEOUT_S, READ_TIMEOUT_S),
+            allow_redirects=False,
+        )
+    except requests.Timeout:
+        logger.warning("[comfy] prévisualisation : délai dépassé côté pack")
+        return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504)
+    except requests.RequestException as exc:
+        logger.warning("[comfy] prévisualisation : %s", redact(str(exc), mcp_token))
+        return _json_error("Le serveur ComfyUI est injoignable.", 502)
+
+    status = int(upstream.status_code)
+    if status == 404:
+        return _json_error("Aucune image de prévisualisation disponible.", 404)
+    if status != 200:
+        logger.warning("[comfy] prévisualisation : statut inattendu %d du pack", status)
+        return _json_error(
+            f"Réponse inattendue du serveur ComfyUI (HTTP {status}).", 502)
+
+    octets = upstream.content or b''
+    if not octets:
+        return _json_error("Image de prévisualisation vide.", 502)
+    if len(octets) > MAX_PREVIEW_BYTES:
+        return _json_error("Image de prévisualisation trop volumineuse.", 502)
+
+    mime = str(upstream.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+    if mime not in PREVIEW_MIMES:
+        mime = _mime_octets(octets)
+    if mime not in PREVIEW_MIMES:
+        return _json_error(
+            "Type d'image inattendu pour la prévisualisation.", 502)
+
+    response = Response(octets, status=200, content_type=mime)
     for name, value in _hard_headers().items():
         response.headers[name] = value
     return response
