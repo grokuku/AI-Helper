@@ -352,7 +352,18 @@
         revokeOk: 'Clé révoquée.',
         actionError: 'Erreur : {msg}',
         unavailableLocal: 'Indisponible en mode local',
-        apiError: 'Erreur {status}'
+        apiError: 'Erreur {status}',
+        pairingWarning: '⚠️ Ce QR contient votre clé API — ne le partagez pas.',
+        pairingHint: 'Scannez ce code dans l\'app Android AI-Helper-Companion pour la configurer.',
+        pairingCopy: 'Copier le lien',
+        pairingDownload: 'Télécharger le QR',
+        pairingCopied: 'Lien d\'appairage copié !',
+        pairingCopyImpossible: 'Copie impossible.',
+        pairingNothingToCopy: 'Aucun QR d\'appairage : crée une nouvelle clé pour en afficher un.',
+        pairingQrUnavailable: 'QR indisponible : brique HolafQrcode absente (vendor/holaf). La clé reste copiable ci-dessus.',
+        pairingQrFailed: 'QR indisponible : rendu impossible. La clé reste copiable ci-dessus.',
+        pairingDownloaded: 'QR téléchargé.',
+        pairingDownloadImpossible: 'Téléchargement impossible.'
       },
       en: {
         title: 'API keys',
@@ -383,7 +394,18 @@
         revokeOk: 'Key revoked.',
         actionError: 'Error: {msg}',
         unavailableLocal: 'Unavailable in local mode',
-        apiError: 'Error {status}'
+        apiError: 'Error {status}',
+        pairingWarning: '⚠️ This QR contains your API key — do not share it.',
+        pairingHint: 'Scan this code in the AI-Helper-Companion Android app to configure it.',
+        pairingCopy: 'Copy link',
+        pairingDownload: 'Download QR',
+        pairingCopied: 'Pairing link copied!',
+        pairingCopyImpossible: 'Copy failed.',
+        pairingNothingToCopy: 'No pairing QR: create a new key to display one.',
+        pairingQrUnavailable: 'QR unavailable: HolafQrcode brick missing (vendor/holaf). The key above can still be copied.',
+        pairingQrFailed: 'QR unavailable: rendering failed. The key above can still be copied.',
+        pairingDownloaded: 'QR downloaded.',
+        pairingDownloadImpossible: 'Download failed.'
       }
     };
 
@@ -475,6 +497,10 @@
       var w = document.getElementById('api-token-reveal-warning'); if (w) w.textContent = tApi('revealWarning');
       var cp = document.getElementById('settings-copy-key'); if (cp) cp.textContent = tApi('copy');
       var empty = document.getElementById('api-tokens-empty'); if (empty) empty.textContent = tApi('empty');
+      var pw = document.getElementById('api-token-pairing-warning'); if (pw) pw.textContent = tApi('pairingWarning');
+      var ph = document.getElementById('api-token-pairing-hint'); if (ph) ph.textContent = tApi('pairingHint');
+      var pc = document.getElementById('api-token-pairing-copy'); if (pc) pc.textContent = tApi('pairingCopy');
+      var pd = document.getElementById('api-token-pairing-download'); if (pd) pd.textContent = tApi('pairingDownload');
     }
 
     function hideApiKeyReveal() {
@@ -484,10 +510,12 @@
       if (input) { input.value = ''; input.placeholder = ''; }
       apiKeyCopyable = false;
       updateApiKeyCopyButton();
+      hideApiTokenPairing();
     }
 
-    // Affiche UNE SEULE FOIS la clé en clair renvoyée par la création.
-    function showApiKeyReveal(token) {
+    // Affiche UNE SEULE FOIS la clé en clair renvoyée par la création (et, à
+    // côté d'elle, le QR d'appairage de l'app Android Companion).
+    function showApiKeyReveal(token, name) {
       var box = document.getElementById('api-token-reveal');
       var input = document.getElementById('settings-api-key');
       if (!box || !input) return;
@@ -498,6 +526,195 @@
       if (warn) warn.textContent = tApi('revealWarning');
       box.classList.remove('hidden');
       updateApiKeyCopyButton();
+      // Le QR ne doit JAMAIS empêcher l'affichage de la clé qui précède.
+      try { showApiTokenPairing(token, name); } catch (e) { hideApiTokenPairing(); }
+    }
+
+    // ── QR d'appairage de l'app Android AI-Helper-Companion ──────────────
+    //
+    // CONTRAT PARTAGÉ avec le Companion (décodage zxing) : JSON COMPACT, une
+    // seule ligne, ordre des clés FIXE :
+    //   {"v":1,"k":"aih-pair","u":"<base_url>","t":"<clé en clair>","n":"<nom>"}
+    // `n` (nom de la clé) est FACULTATIF : omis quand le nom est vide.
+    // Le QR est généré CÔTÉ CLIENT (brique vendue HolafQrcode) : le payload
+    // n'est envoyé nulle part, jamais journalisé, et n'est pas persisté.
+
+    var apiPairingText = '';   // dernier payload affiché (« Copier le lien »)
+
+    /** URL de base d'AI-Helper telle qu'un téléphone doit la joindre (sans « / » final). */
+    function apiPairingBaseUrl() {
+      var origin = '';
+      try { origin = String((window.location && window.location.origin) || ''); } catch (e) { origin = ''; }
+      return origin.replace(/\/+$/, '');
+    }
+
+    /**
+     * Construit le payload EXACT du QR d'appairage.
+     *
+     * Les valeurs sont sérialisées par JSON.stringify (guillemets, antislashs et
+     * caractères de contrôle échappés) : le JSON produit se re-parse à l'identique,
+     * quel que soit le contenu du nom de la clé. Renvoie '' si le jeton est vide.
+     */
+    function apiPairingPayload(token, name, baseUrl) {
+      var t = String(token == null ? '' : token);
+      if (!t) return '';
+      var u = String(baseUrl == null ? apiPairingBaseUrl() : baseUrl).trim().replace(/\/+$/, '');
+      var parts = [
+        '"v":1',
+        '"k":"aih-pair"',
+        '"u":' + JSON.stringify(u),
+        '"t":' + JSON.stringify(t)
+      ];
+      var n = String(name == null ? '' : name).trim();
+      if (n) parts.push('"n":' + JSON.stringify(n));
+      return '{' + parts.join(',') + '}';
+    }
+
+    /** Brique QR vendue (jamais modifiée) — absente → message d'aide, pas de QR. */
+    function apiPairingQrcode() {
+      return (typeof window !== 'undefined' && window.HolafQrcode) || null;
+    }
+
+    function showApiPairingStatus(kind, message, autoHideMs) {
+      var el = document.getElementById('api-token-pairing-status');
+      if (!el) return;
+      _applyTokensStatusClass(el, kind);
+      el.textContent = message;
+      el.classList.remove('hidden');
+      if (autoHideMs) {
+        setTimeout(function() { el.classList.add('hidden'); }, autoHideMs);
+      }
+    }
+
+    /** Vide la zone QR d'appairage (et le payload copiable). */
+    function hideApiTokenPairing() {
+      apiPairingText = '';
+      var box = document.getElementById('api-token-pairing');
+      if (box) box.classList.add('hidden');
+      var qrBox = document.getElementById('api-token-pairing-qr');
+      while (qrBox && qrBox.firstChild) qrBox.removeChild(qrBox.firstChild);
+      var copyBtn = document.getElementById('api-token-pairing-copy');
+      if (copyBtn) copyBtn.disabled = true;
+      var dlBtn = document.getElementById('api-token-pairing-download');
+      if (dlBtn) dlBtn.disabled = true;
+      var st = document.getElementById('api-token-pairing-status');
+      if (st) { st.classList.add('hidden'); st.textContent = ''; }
+    }
+
+    /**
+     * Affiche le QR d'appairage dans la zone de succès de création.
+     * Toute défaillance du QR (brique absente, rendu en erreur) est CONFINÉE
+     * ici : la clé reste affichée et copiable au-dessus, et le payload reste
+     * copiable via « Copier le lien ».
+     */
+    function showApiTokenPairing(token, name) {
+      var box = document.getElementById('api-token-pairing');
+      if (!box) return;
+      hideApiTokenPairing();
+      var payload = apiPairingPayload(token, name);
+      if (!payload) return;
+      apiPairingText = payload;
+      box.classList.remove('hidden');
+      var warning = document.getElementById('api-token-pairing-warning');
+      if (warning) warning.textContent = tApi('pairingWarning');
+      var hint = document.getElementById('api-token-pairing-hint');
+      if (hint) hint.textContent = tApi('pairingHint');
+      var copyBtn = document.getElementById('api-token-pairing-copy');
+      if (copyBtn) { copyBtn.textContent = tApi('pairingCopy'); copyBtn.disabled = false; }
+      var dlBtn = document.getElementById('api-token-pairing-download');
+      if (dlBtn) { dlBtn.textContent = tApi('pairingDownload'); dlBtn.disabled = true; }
+
+      var qrBox = document.getElementById('api-token-pairing-qr');
+      if (!qrBox) return;
+      var qr = apiPairingQrcode();
+      var svg = null;
+      if (qr && typeof qr.render === 'function') {
+        try {
+          svg = qr.render({
+            text: payload,
+            ecc: 'M',
+            size: 180,
+            margin: 2,
+            className: 'api-token-qr-svg',
+            alt: tApi('pairingHint'),
+          });
+        } catch (e) { svg = null; }
+      }
+      if (svg && svg.nodeType === 1) {
+        qrBox.appendChild(svg);
+        if (dlBtn) dlBtn.disabled = false;
+        return;
+      }
+      var help = document.createElement('p');
+      help.id = 'api-token-pairing-qr-help';
+      help.className = 'text-xs text-amber-700 dark:text-amber-300 max-w-[11rem]';
+      help.textContent = (qr && typeof qr.render === 'function') ? tApi('pairingQrFailed') : tApi('pairingQrUnavailable');
+      qrBox.appendChild(help);
+    }
+
+    /** « Copier le lien » : copie le JSON EXACT encodé dans le QR. */
+    function copyApiTokenPairingLink() {
+      if (!apiPairingText) {
+        showApiPairingStatus('warn', tApi('pairingNothingToCopy'));
+        return Promise.resolve(false);
+      }
+      return _copyTextToClipboard(apiPairingText).then(function (okv) {
+        showApiPairingStatus(okv ? 'success' : 'error',
+          okv ? tApi('pairingCopied') : tApi('pairingCopyImpossible'), okv ? 2000 : 0);
+        return okv;
+      });
+    }
+
+    /** « Télécharger le QR » : SVG rendu, téléchargé en fichier local. */
+    function downloadApiTokenPairingQr() {
+      var qrBox = document.getElementById('api-token-pairing-qr');
+      var svg = qrBox ? qrBox.querySelector('svg') : null;
+      if (!svg) { showApiPairingStatus('warn', tApi('pairingQrFailed')); return false; }
+      try {
+        var source = '<?xml version="1.0" encoding="UTF-8"?>'
+          + new window.XMLSerializer().serializeToString(svg);
+        var url = window.URL.createObjectURL(new window.Blob([source], { type: 'image/svg+xml' }));
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = 'aih-appairage.svg';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function() { try { window.URL.revokeObjectURL(url); } catch (e) {} }, 0);
+        showApiPairingStatus('success', tApi('pairingDownloaded'), 2000);
+        return true;
+      } catch (e) {
+        showApiPairingStatus('error', tApi('pairingDownloadImpossible'));
+        return false;
+      }
+    }
+
+    /** Copie de texte : brique presse-papiers, repli textarea (execCommand). */
+    function _copyTextToClipboard(text) {
+      var nav = window.navigator || {};
+      if (nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+        return nav.clipboard.writeText(text).then(function() { return true; }, function() {
+          return _copyTextFallback(text);
+        });
+      }
+      return Promise.resolve(_copyTextFallback(text));
+    }
+
+    function _copyTextFallback(text) {
+      try {
+        var area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', 'readonly');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        if (document.body) document.body.appendChild(area);
+        area.select();
+        var okv = (typeof document.execCommand === 'function') ? document.execCommand('copy') : false;
+        if (area.parentNode) area.parentNode.removeChild(area);
+        return !!okv;
+      } catch (e) {
+        return false;
+      }
     }
 
     function _formatTokenDate(value) {
@@ -681,7 +898,7 @@
         if (!res.ok) throw new Error((data && data.error) || tApi('apiError', { status: res.status }));
         if (nameInput) nameInput.value = '';
         await loadApiKey();
-        showApiKeyReveal((data && data.token) || '');
+        showApiKeyReveal((data && data.token) || '', (data && data.name) || name);
         showApiTokensStatus('success', tApi('createOk'));
       } catch (err) {
         showApiTokensStatus('error', tApi('actionError', { msg: err.message }));

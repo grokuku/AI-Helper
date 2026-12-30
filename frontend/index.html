@@ -815,6 +815,23 @@
                   <button onclick="copyApiKey()" id="settings-copy-key" type="button" disabled title="Aucune clé à copier — crée une nouvelle clé" class="px-3 py-2 text-xs font-medium bg-indigo-600 text-white rounded-md hover:bg-indigo-500 transition disabled:opacity-50 disabled:cursor-not-allowed">Copier</button>
                 </div>
                 <p id="settings-key-status" class="hidden text-xs mt-2"></p>
+                <!-- QR d'appairage de l'app Android AI-Helper-Companion.
+                     Contenu = JSON compact {"v":1,"k":"aih-pair","u":…,"t":…,"n":…}
+                     Il contient la clé EN CLAIR : rendu côté client uniquement. -->
+                <div id="api-token-pairing" class="hidden mt-3 pt-3 border-t border-amber-300 dark:border-amber-700">
+                  <p id="api-token-pairing-warning" class="text-xs font-medium text-amber-700 dark:text-amber-300 mb-2">⚠️ Ce QR contient votre clé API — ne le partagez pas.</p>
+                  <div class="flex flex-wrap items-start gap-3">
+                    <div id="api-token-pairing-qr" class="bg-white p-1 rounded border border-amber-200 dark:border-amber-700 shrink-0"></div>
+                    <div class="flex-1 min-w-[10rem] space-y-2">
+                      <p id="api-token-pairing-hint" class="text-xs text-slate-600 dark:text-slate-300">Scannez ce code dans l'app Android AI-Helper-Companion pour la configurer.</p>
+                      <div class="flex flex-wrap gap-2">
+                        <button onclick="copyApiTokenPairingLink()" id="api-token-pairing-copy" type="button" class="px-3 py-1.5 text-xs font-medium bg-indigo-600 text-white rounded-md hover:bg-indigo-500 transition disabled:opacity-50 disabled:cursor-not-allowed">Copier le lien</button>
+                        <button onclick="downloadApiTokenPairingQr()" id="api-token-pairing-download" type="button" disabled class="px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-slate-600 rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 transition disabled:opacity-50 disabled:cursor-not-allowed">Télécharger le QR</button>
+                      </div>
+                      <p id="api-token-pairing-status" class="hidden text-xs"></p>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
