@@ -403,6 +403,38 @@ def test_upload_par_tunnel_transmet_le_corps_en_base64(client, make_token, spy):
     assert b"-faux-png" in corps
 
 
+def test_upload_volumineux_par_tunnel_livre_la_frame_entiere(client, make_token, spy):
+    """Un envoi de 2 Mio : la frame de POLL porte TOUT le corps (aucune troncature).
+
+    Côté pack, une frame tronquée est un JSON illisible : la frame est jetée en
+    silence, aucun résultat n'est déposé et l'app reçoit un 504
+    ``tunnel_timeout`` alors que l'OUVERTURE (frame minuscule) fonctionne.
+    Ici on verrouille le contrat AI-Helper : la frame servie au poll est
+    complète, décodable, et le résultat du pack est bien relayé.
+    """
+    headers = _bearer(make_token, "u-upload-lourd")
+    _seed_draw_link(TOKEN, "u-upload-lourd")
+    _register_tunnel(client, headers)
+
+    data = b"\x89PNG\r\n\x1a\n" + b"x" * (2 * 1024 * 1024)
+    pack = _Pack(client, headers, handler=lambda f: _frame_result(
+        f, status=200, body='{"name":"drawing.png","uploads":1}',
+        headers={"Content-Type": "application/json"}))
+    pack.start()
+    resp = _multipart(client, TOKEN, data=data)
+    pack.join(5)
+
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert resp.get_json() == {"name": "drawing.png", "uploads": 1}
+    assert spy == []
+
+    frame = pack.frame
+    assert frame["method"] == "POST" and frame["path"] == "/aih/draw/" + TOKEN
+    assert len(frame["body_b64"]) >= len(data) * 4 // 3
+    corps = base64.b64decode(frame["body_b64"])
+    assert data in corps, "le PNG doit arriver ENTIER dans la frame de poll"
+
+
 def test_monitor_et_preview_par_tunnel(client, make_token, spy):
     """Le monitoring (Bearer de l'app) passe aussi par le tunnel."""
     headers = _bearer(make_token, "u-monitor-tunnel")
