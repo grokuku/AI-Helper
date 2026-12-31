@@ -9,7 +9,7 @@ Ce que ces tests PROUVENT (et non pas affirment) :
      l'image avec son type mime et ``Cache-Control: no-store`` ; le 404 du pack
      (aucune trame) est relayé comme tel ;
   3. BEARER DE L'APP : les deux routes exigent l'utilisateur (401 sans Bearer,
-     ZÉRO appel sortant) — contrairement à la page de dessin, ce n'est pas le
+     ZÉRO appel sortant) — contrairement aux routes de dessin, ce n'est pas le
      jeton qui est la capacité ;
   4. CACHE : l'instantané est mis en cache ``MONITOR_CACHE_S`` (un sondage
      rapide de l'app ne multiplie pas les allers-retours) ; un changement de

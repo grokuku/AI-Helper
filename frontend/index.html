@@ -541,7 +541,7 @@
                  configuré (case « Servir de repli »). -->
             <div>
               <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-300 mb-2">Relais ComfyUI — configuration par défaut du serveur</h3>
-              <p class="text-xs text-slate-400 mb-2">Le <b>dessin</b> passe désormais par le <b>tunnel inverse</b> : le pack de l'utilisateur se connecte lui-même à AI-Helper (long-poll), <b>aucune URL n'est nécessaire</b> (Paramètres ▸ onglet ComfyUI pour l'état du tunnel). Cette configuration est celle du <b>serveur</b> : elle n'est qu'un <b>repli HTTP</b> pour ceux qui n'ont rien configuré (et pour les appels serveur → pack), et porte le relais de la page de dessin du téléphone (<code>/api/comfy/draw/&lt;jeton&gt;</code>).</p>
+              <p class="text-xs text-slate-400 mb-2">Le <b>dessin</b> passe désormais par le <b>tunnel inverse</b> : le pack de l'utilisateur se connecte lui-même à AI-Helper (long-poll), <b>aucune URL n'est nécessaire</b> (Paramètres ▸ onglet ComfyUI pour l'état du tunnel). Cette configuration est celle du <b>serveur</b> : elle n'est qu'un <b>repli HTTP</b> pour ceux qui n'ont rien configuré (et pour les appels serveur → pack) ; le dessin lui-même se fait dans l'<b>application AI-Helper Companion</b> (onglet Dessin), et le lien <code>/api/comfy/draw/&lt;jeton&gt;</code> ne fait plus qu'indiquer d'ouvrir l'application.</p>
               <div class="space-y-2">
                 <div class="flex gap-2 items-center">
                   <label class="text-xs text-slate-500 w-28 shrink-0">URL du pack</label>

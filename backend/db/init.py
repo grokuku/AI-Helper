@@ -1003,7 +1003,7 @@ def _create_comfy_tables(conn):
         )
     """)
     # ── Jetons de dessin (lien téléphone → pack de SON utilisateur) ──
-    # ``token`` = jeton à usage unique de la node « AIH Phone Canvas » (22
+    # ``token`` = jeton de session de dessin de la node « AIH Phone Canvas » (22
     # caractères base64url) ; ``expires_at`` = epoch ISO 8601 UTC (chaîne
     # comparable lexicographiquement) ; ``pack_id`` = identifiant libre du pack
     # qui a enregistré le jeton (tunnel inverse, jamais un secret). Aucune FK

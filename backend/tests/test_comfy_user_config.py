@@ -18,10 +18,11 @@ Ce que ces tests PROUVENT (et non pas affirment) :
      inverse, cf. ``test_comfy_tunnel.py``), UPSERT sans changement de
      propriétaire, purge des expirés ; ``DELETE`` ne supprime que ses propres
      jetons ;
-  5. ROUTAGE PUBLIC : ``GET/POST /api/comfy/draw/<jeton>`` appellent le pack du
-     PROPRIÉTAIRE du jeton (URL + jeton MCP de CET utilisateur) ; jeton inconnu
-     ⇒ réponse générique + ``token_unknown`` sans repli, ou config globale avec
-     repli ;
+  5. ROUTAGE PUBLIC : ``POST /api/comfy/draw/<jeton>`` (et ``GET …/image``)
+     appellent le pack du PROPRIÉTAIRE du jeton (URL + jeton MCP de CET
+     utilisateur) ; ``GET /api/comfy/draw/<jeton>`` est une page d'information
+     (aucun appel au pack) ; jeton inconnu ⇒ réponse générique +
+     ``token_unknown`` sans repli, ou config globale avec repli (POST) ;
   6. ``/api/comfy/config`` : CRUD masqué (le jeton ne ressort jamais), ``user_id``
      du corps IGNORÉ, 401 sans authentification ;
   7. ``node-image/size`` par jeton (+ l'ancienne route globale conservée) et
@@ -81,9 +82,11 @@ def spy(monkeypatch):
         if str(url).endswith("/aih/monitor"):
             return _FakeResponse(200, '{"queue":{"running_count":0}}',
                                  {"Content-Type": "application/json"})
-        return _FakeResponse(200, "<!doctype html><h1>page de dessin</h1>",
-                             {"Content-Type": "text/html; charset=utf-8",
-                              "Cache-Control": "no-store"})
+        if str(url).endswith("/image"):
+            return _FakeResponse(200, b"\x89PNG\r\n\x1a\n-session",
+                                 {"Content-Type": "image/png"})
+        return _FakeResponse(200, '{"state":"connected"}',
+                             {"Content-Type": "application/json"})
 
     def _fake_post(url, **kwargs):
         calls.append({"method": "POST", "url": url, **kwargs})
@@ -434,7 +437,7 @@ def test_url_enregistree_devenue_refusee_donne_host_forbidden(client, spy):
     """Une URL enregistrée puis interdite (opt-in retiré) est bloquée à l'exécution."""
     _seed_user_relay("u-purge", base_url="http://192.168.1.20:8188", token=USER_TOKEN)
     _seed_draw_link(TOKEN, "u-purge")
-    resp = client.get("/api/comfy/draw/" + TOKEN)
+    resp = _multipart(client, TOKEN)
     assert resp.status_code == 403
     assert resp.headers["X-AIH-Reason"] == "host_forbidden"
     assert spy == [], "aucun appel sortant ne doit partir vers un hôte refusé"
@@ -508,7 +511,7 @@ def test_url_utilisateur_refusee_tunnel_actif_ne_renvoie_pas_403(client, make_to
 
     C'est le cas du constat : le pack de l'utilisateur est connecté au tunnel
     inverse, son ancienne URL ``http://10.10.0.5:9001`` est refusée par la
-    politique, et le relais doit servir la page par le tunnel (200, pas 403).
+    politique, et le relais doit servir le dessin par le tunnel (200, pas 403).
     """
     headers = _bearer(make_token, "u-priv-tunnel")
     _seed_refused_user_relay("u-priv-tunnel")
@@ -516,13 +519,15 @@ def test_url_utilisateur_refusee_tunnel_actif_ne_renvoie_pas_403(client, make_to
     _register_tunnel(client, headers, pack_id="poste-priv")
 
     pack = _Pack(client, headers, handler=lambda f: _frame_result(
-        f, body="<!doctype html><h1>page par tunnel</h1>"))
+        f, body='{"name":"drawing.png"}',
+        headers={"Content-Type": "application/json"}))
     pack.start()
-    resp = client.get("/api/comfy/draw/" + TOKEN)
+    resp = _multipart(client, TOKEN)
     pack.join(3)
 
     assert resp.status_code == 200, resp.get_data(as_text=True)
-    assert "page par tunnel" in resp.get_data(as_text=True)
+    assert resp.get_json() == {"name": "drawing.png"}
+    assert pack.frame["path"] == "/aih/draw/" + TOKEN
     assert spy == [], "aucun appel HTTP direct vers l'URL refusée"
 
 
@@ -533,11 +538,15 @@ def test_url_utilisateur_refusee_sans_repli_403_et_message_actionnable(client, m
     _seed_refused_user_relay("u-priv-seul")
     _seed_draw_link(TOKEN, "u-priv-seul")
 
+    # La page du lien de dessin est une simple information (aucun appel au pack).
     page = client.get("/api/comfy/draw/" + TOKEN)
-    assert page.status_code == 403
-    assert page.headers["X-AIH-Reason"] == "host_forbidden"
-    texte = page.get_data(as_text=True)
-    assert "mode direct" in texte and "comfy_allow_private_hosts" in texte
+    assert page.status_code == 200
+    assert "AI-Helper Companion" in page.get_data(as_text=True)
+
+    image = client.get("/api/comfy/draw/" + TOKEN + "/image")
+    assert image.status_code == 403
+    assert image.headers["X-AIH-Reason"] == "host_forbidden"
+    assert "mode direct" in image.get_json()["error"]
 
     upload = _multipart(client, TOKEN)
     assert upload.status_code == 403
@@ -555,7 +564,7 @@ def test_url_utilisateur_refusee_repli_global_utilise(client, make_token, spy):
     _seed_refused_user_relay("u-priv-repli")
     _seed_draw_link(TOKEN_B, "u-priv-repli")
 
-    resp = client.get("/api/comfy/draw/" + TOKEN_B)
+    resp = _multipart(client, TOKEN_B)
     assert resp.status_code == 200, resp.get_data(as_text=True)
     assert spy and spy[0]["url"] == GLOBAL_BASE + "/aih/draw/" + TOKEN_B
 
@@ -568,7 +577,7 @@ def test_url_utilisateur_refusee_repli_coupe_403(client, make_token, spy):
     _seed_refused_user_relay("u-priv-coupe")
     _seed_draw_link(TOKEN_C, "u-priv-coupe")
 
-    resp = client.get("/api/comfy/draw/" + TOKEN_C)
+    resp = _multipart(client, TOKEN_C)
     assert resp.status_code == 403
     assert resp.headers["X-AIH-Reason"] == "host_forbidden"
     assert spy == []
@@ -848,7 +857,25 @@ def test_draw_links_ne_journalise_pas_le_jeton(client, make_token, caplog):
 
 # ── 5. Routage public par jeton ───────────────────────────────────────
 
-def test_draw_page_route_vers_le_pack_du_proprietaire(client, spy):
+def test_draw_page_est_une_information_sans_appel_au_pack(client, spy):
+    """``GET /api/comfy/draw/<jeton>`` (QR / « Copier le lien ») ne relaie plus rien.
+
+    Le pack n'expose plus de page web de dessin : le lien répond un HTML court
+    qui renvoie vers l'application AI-Helper Companion (onglet Dessin).
+    """
+    _configure_global()
+    _seed_user_relay("u-proprio", base_url=USER_BASE, token=USER_TOKEN)
+    _seed_draw_link(TOKEN, "u-proprio")
+
+    resp = client.get("/api/comfy/draw/" + TOKEN + "?l=fr")
+
+    assert resp.status_code == 200
+    assert "AI-Helper Companion (onglet Dessin)" in resp.get_data(as_text=True)
+    assert resp.headers["Cache-Control"] == "no-store"
+    assert spy == [], "la page d'information ne doit contacter AUCUN pack"
+
+
+def test_draw_post_route_vers_le_pack_du_proprietaire(client, spy):
     """Le jeton route vers le pack de SON utilisateur, avec SON jeton MCP."""
     _configure_global()
     _seed_user_relay("u-proprio", base_url=USER_BASE, token=USER_TOKEN)
@@ -856,23 +883,14 @@ def test_draw_page_route_vers_le_pack_du_proprietaire(client, spy):
     _seed_draw_link(TOKEN, "u-proprio")
     _seed_draw_link(TOKEN_B, "u-autre")
 
-    assert client.get("/api/comfy/draw/" + TOKEN + "?l=fr").status_code == 200
-    assert spy[0]["url"] == USER_BASE + "/aih/draw/" + TOKEN
-    assert spy[0]["headers"]["Authorization"] == "Bearer " + USER_TOKEN
-
-    assert client.get("/api/comfy/draw/" + TOKEN_B).status_code == 200
-    assert spy[1]["url"] == USER_BASE_2 + "/aih/draw/" + TOKEN_B
-    assert spy[1]["headers"]["Authorization"] == "Bearer mcp_autre_0123456789"
-
-
-def test_draw_post_route_vers_le_pack_du_proprietaire(client, spy):
-    _seed_user_relay("u-post", base_url=USER_BASE, token=USER_TOKEN)
-    _seed_draw_link(TOKEN, "u-post")
-    resp = _multipart(client, TOKEN)
-    assert resp.status_code == 200
+    assert _multipart(client, TOKEN).status_code == 200
     assert spy[0]["method"] == "POST"
     assert spy[0]["url"] == USER_BASE + "/aih/draw/" + TOKEN
     assert spy[0]["headers"]["Authorization"] == "Bearer " + USER_TOKEN
+
+    assert _multipart(client, TOKEN_B).status_code == 200
+    assert spy[1]["url"] == USER_BASE_2 + "/aih/draw/" + TOKEN_B
+    assert spy[1]["headers"]["Authorization"] == "Bearer mcp_autre_0123456789"
 
 
 def test_draw_jeton_inconnu_generique_sans_repli(client, spy):
@@ -890,9 +908,19 @@ def test_draw_jeton_inconnu_generique_sans_repli(client, spy):
 
 
 def test_draw_jeton_inconnu_repli_global(client, spy):
-    """Repli activé (défaut) : comportement historique, config du serveur."""
+    """Repli activé : le POST relaie à la config du serveur ; le GET, non.
+
+    La page du lien de dessin ne contacte plus aucun pack : un jeton inconnu y
+    reçoit le 404 générique. Le POST garde le comportement historique (repli
+    sur la config globale du serveur).
+    """
     _configure_global()
-    assert client.get("/api/comfy/draw/" + TOKEN).status_code == 200
+    page = client.get("/api/comfy/draw/" + TOKEN)
+    assert page.status_code == 404
+    assert page.headers["X-AIH-Reason"] == "token_unknown"
+    assert spy == []
+
+    assert _multipart(client, TOKEN).status_code == 200
     assert spy[0]["url"] == GLOBAL_BASE + "/aih/draw/" + TOKEN
     assert spy[0]["headers"]["Authorization"] == "Bearer " + GLOBAL_TOKEN
 
@@ -1032,7 +1060,9 @@ def test_config_post_masque_et_ne_renvoie_jamais_le_jeton(client, make_token):
     assert data["source"] == "user"
     assert data["effective"]["base_url"] == USER_BASE
     # Le tunnel inverse est exposé (vue PUBLIQUE : aucun secret), inactif ici.
-    assert data["tunnel"] == {"active": False, "last_seen": None, "pack_id": ""}
+    assert data["tunnel"] == {"active": False, "last_seen": None, "pack_id": "",
+                             "polling": False, "pack_ready": None,
+                             "pack_reason": "", "last_miss": ""}
 
     # Le jeton est CHIFFRÉ en base.
     conn = get_db()
@@ -1055,7 +1085,7 @@ def test_config_post_vide_ou_masque_conserve_le_jeton(client, make_token, spy):
     assert data["token_set"] is True
 
     _seed_draw_link(TOKEN, "u-cfg2")
-    client.get("/api/comfy/draw/" + TOKEN)
+    _multipart(client, TOKEN)
     assert spy[0]["headers"]["Authorization"] == "Bearer " + USER_TOKEN
 
 

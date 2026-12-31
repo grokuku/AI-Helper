@@ -1,7 +1,7 @@
 """Politique anti-SSRF du relais ComfyUI PAR UTILISATEUR.
 
 Un utilisateur NON-ADMIN peut saisir sa propre URL de pack ComfyUI : cette
-valeur déclenche des appels serveur→cible (page de dessin, monitoring,
+valeur déclenche des appels serveur→cible (relais de dessin, monitoring,
 prévisualisation). Elle n'est donc PAS digne de confiance, contrairement au
 réglage GLOBAL ``comfy_base_url`` (saisi par un admin ⇒ « admin = confiance »,
 politique inchangée : ``http://`` accepté, port libre, aucun contrôle d'hôte).

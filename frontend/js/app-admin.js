@@ -1332,10 +1332,11 @@
 
     // Chaque utilisateur branche SON pack (onglet ComfyUI des paramètres) ;
     // ici c'est la config du SERVEUR : elle sert de repli à ceux qui n'ont rien
-    // configuré (case « Servir de repli ») et porte le relais de la page de
-    // dessin du téléphone. Le jeton ne revient JAMAIS en clair : le GET n'expose
-    // qu'un aperçu masqué (••••1234) et un drapeau de présence — laisser le
-    // champ vide conserve donc le jeton déjà enregistré.
+    // configuré (case « Servir de repli ») et porte le relais HTTP du dessin
+    // (image / envoi / monitor) quand le tunnel n'est pas joignable. Le jeton ne
+    // revient JAMAIS en clair : le GET n'expose qu'un aperçu masqué (••••1234)
+    // et un drapeau de présence — laisser le champ vide conserve donc le jeton
+    // déjà enregistré.
     async function loadComfyConfig() {
       try {
         var res = await fetch(API + '/admin/settings/comfy');
@@ -1358,7 +1359,7 @@
           var parts = [];
           parts.push(data.base_url_effective
             ? 'Relais actif → ' + escapeHtml(data.base_url_effective)
-            : 'Relais inactif (URL du pack manquante) : la page de dessin répondra 503');
+            : 'Relais inactif (URL du pack manquante) : le relais de dessin répondra 503');
           parts.push(data.fallback_enabled === false
             ? 'repli désactivé'
             : 'sert de repli aux utilisateurs sans configuration');
@@ -1459,12 +1460,14 @@
 
     // === TUNNEL INVERSE : état du pack dans l'onglet ComfyUI ===
     //
-    // `GET /api/comfy/config` expose `tunnel: {active, last_seen, pack_id}`
-    // (vue PUBLIQUE : aucun secret ; `last_seen` est un epoch en SECONDES).
-    // Le tunnel est le chemin NOMINAL du dessin : l'URL du pack n'est plus
-    // qu'un REPLI HTTP. Le badge est rafraîchi à l'ouverture de l'onglet puis
-    // toutes les 5 s TANT QUE l'onglet est visible (pause modale fermée) ; un
-    // rafraîchissement ne touche JAMAIS aux champs de saisie en cours.
+    // `GET /api/comfy/config` expose `tunnel: {active, last_seen, pack_id,
+    // polling, pack_ready, pack_reason, last_miss}` (7 champs — vue PUBLIQUE :
+    // aucun secret ; `last_seen` est un epoch en SECONDES). Le dessin se fait
+    // dans l'app AI-Helper Companion ; le tunnel est le chemin NOMINAL du
+    // relais (l'URL du pack n'est plus qu'un REPLI HTTP). Le badge est rafraîchi
+    // à l'ouverture de l'onglet puis toutes les 5 s TANT QUE l'onglet est
+    // visible (pause modale fermée) ; un rafraîchissement ne touche JAMAIS aux
+    // champs de saisie en cours.
 
     var USER_COMFY_TUNNEL_POLL_MS = 5000;
     var _userComfyTunnelTimer = null;
@@ -1472,6 +1475,17 @@
     var USER_COMFY_TUNNEL_LABELS = {
       active: 'Pack connecté par tunnel',
       inactive: 'Pack non connecté'
+    };
+
+    // Motifs pour lesquels le PACK n'a pas pu ouvrir le tunnel (il les DÉCLARE
+    // à l'enregistrement du jeton de dessin, cf. `aih/draw_tunnel.py`).
+    var USER_COMFY_TUNNEL_PACK_REASONS = {
+      no_server: "URL du serveur AI-Helper absente du pack",
+      no_api_key: "clé API AI-Helper absente dans le pack",
+      no_loopback: "serveur local ComfyUI introuvable dans le pack",
+      api_refused: "clé API refusée par AI-Helper (401/403)",
+      no_loop: "aucune boucle d'événements disponible dans le pack",
+      idle: "plus aucune session de dessin ouverte dans le pack"
     };
 
     // « 3 s » / « 2 min » / « 4 h » / « 3 j » écoulé depuis `lastSeen` (epoch s).
@@ -1485,15 +1499,26 @@
       return Math.floor(secs / 86400) + ' j';
     }
 
+    // Phrase qui dit POURQUOI le pack n'ouvre pas de tunnel (vide s'il n'a rien
+    // déclaré ou s'il a dit l'avoir ouvert).
+    function userComfyTunnelPackReason(tunnel) {
+      var t = (tunnel && typeof tunnel === 'object') ? tunnel : {};
+      if (t.pack_ready !== false) return '';
+      var code = typeof t.pack_reason === 'string' ? t.pack_reason : '';
+      var why = USER_COMFY_TUNNEL_PACK_REASONS[code] || code || 'credentials AI-Helper du pack';
+      return 'tunnel non démarré côté pack : ' + why;
+    }
+
     // Résumé PUR (aucun DOM) de l'état du tunnel : directement testable.
     function userComfyTunnelSummary(tunnel, nowSec) {
       var t = (tunnel && typeof tunnel === 'object') ? tunnel : {};
       var active = t.active === true;
       var age = userComfyTunnelAge(t.last_seen, nowSec);
+      var blocked = userComfyTunnelPackReason(tunnel);
       return {
         active: active,
         label: active ? USER_COMFY_TUNNEL_LABELS.active : USER_COMFY_TUNNEL_LABELS.inactive,
-        activity: age ? ((active ? 'vu il y a ' : 'dernière activité il y a ') + age) : '',
+        activity: blocked || (age ? ((active ? 'vu il y a ' : 'dernière activité il y a ') + age) : ''),
         pack_id: typeof t.pack_id === 'string' ? t.pack_id : ''
       };
     }

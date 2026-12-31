@@ -7,20 +7,23 @@ Ce que ces tests PROUVENT (et non pas affirment) :
      (``v``, ``id`` uuid4, ``method``, ``path``, ``query``, ``headers``,
      ``body_b64``, ``deadline_ms``) ; ``POST /api/comfy/tunnel/result`` solde le
      job ; 204 quand rien n'attend ; 401 sans Bearer ;
-  2. ALLER-RETOUR : la page de dessin (GET) ET l'upload PNG (POST, corps en
+  2. ALLER-RETOUR : l'image de session (GET) ET l'upload PNG (POST, corps en
      base64) reviennent au téléphone par le tunnel, sans AUCUNE config ComfyUI
      dans AI-Helper (pas de 412, pas de 503) ;
-  3. ROBUSTESSE : file pleine ⇒ 503 ``tunnel_busy``, silence du pack ⇒ 504
-     ``tunnel_timeout`` puis repli HTTP direct (config ``comfy_relays``), pack
-     qui refuse ⇒ 403 ``tunnel_denied``, corps trop gros ⇒ 413
-     ``tunnel_body_too_large`` ;
+  3. ROBUSTESSE : file pleine ⇒ 503 ``tunnel_busy``, silence du pack ⇒
+     ``tunnel_inactive``/``tunnel_timeout`` puis repli HTTP direct (config
+     ``comfy_relays``), pack qui refuse ⇒ 403 ``tunnel_denied``, corps trop gros
+     ⇒ 413 ``tunnel_request_too_large`` (requête) ou
+     ``tunnel_response_too_large`` (réponse du pack) ;
   4. ISOLATION : deux packs = deux files (le job de A n'est jamais servi à B) ;
   5. JETONS : ``POST /api/comfy/draw-links`` accepte ``"tunnel": true`` sans
      configuration (pas de 412) et range ``pack_id`` ; SANS ce champ, le 412
      ``user_not_configured`` est conservé ;
   6. SECRETS : ni le jeton de dessin ni le jeton MCP du pack n'apparaissent dans
      les logs d'un aller-retour par le tunnel ;
-  7. UI : ``GET /api/comfy/config`` expose ``tunnel: {active, last_seen, pack_id}``.
+  7. UI : ``GET /api/comfy/config`` expose le tunnel en 7 champs
+     (``active, last_seen, pack_id, polling, pack_ready, pack_reason,
+     last_miss``).
 
 Contrôles négatifs par mutation — chacun DOIT faire rougir ce fichier :
   R-tunnel  ``resolve_relay_target`` n'essaie plus le tunnel          → test_page_par_tunnel ;
@@ -38,7 +41,7 @@ import time
 
 import pytest
 from db import get_db
-from tunnel_comfy import MAX_FRAME_BYTES
+from tunnel_comfy import MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES
 
 #: URL PUBLIQUE (TEST-NET-2) du pack d'un utilisateur : passe l'anti-SSRF.
 USER_BASE = "https://198.51.100.10:8443"
@@ -48,6 +51,8 @@ TOKEN = "jetonTunnel01234567890"
 TOKEN_B = "jetonTunnelB0123456789"
 
 PAGE_HTML = "<!doctype html><h1>page de dessin (tunnel)</h1>"
+#: PNG minimal (magie PNG + quelques octets) : image de session par le tunnel.
+PNG_SESSION = b"\x89PNG\r\n\x1a\n" + b"image-de-session"
 
 
 # ── Doublures ──────────────────────────────────────────────────────────
@@ -69,8 +74,14 @@ def spy(monkeypatch):
 
     def _fake_get(url, **kwargs):
         calls.append({"method": "GET", "url": url, **kwargs})
-        return _FakeResponse(200, PAGE_HTML,
-                             {"Content-Type": "text/html; charset=utf-8"})
+        if str(url).endswith("/image"):
+            return _FakeResponse(200, PNG_SESSION,
+                                 {"Content-Type": "image/png"})
+        if str(url).endswith("/draw-session/" + TOKEN):
+            return _FakeResponse(200, SESSION_JSON,
+                                 {"Content-Type": "application/json"})
+        return _FakeResponse(200, '{"width":64,"height":48}',
+                             {"Content-Type": "application/json"})
 
     def _fake_post(url, **kwargs):
         calls.append({"method": "POST", "url": url, **kwargs})
@@ -190,42 +201,48 @@ def _frame_result(frame, status=200, body=b"", headers=None, error=None):
 
 
 class _Pack(threading.Thread):
-    """Simule le pack : UN long-poll, puis exécute la requête reçue.
+    """Simule le pack : un long-poll par frame (``frames``), puis exécute la requête.
 
     Args:
         handler: ``callable(frame) -> frame résultat | None`` (``None`` : ne
             répond pas — simule un pack muet).
+        frames: nombre de frames à servir (1 par défaut).
     """
 
-    def __init__(self, client, headers, handler=None, pack_id="pack-1", wait=5):
+    def __init__(self, client, headers, handler=None, pack_id="pack-1", wait=5,
+                 frames=1):
         super().__init__(daemon=True)
         self.client = client
         self.headers = headers
         self.handler = handler
         self.pack_id = pack_id
         self.wait = wait
+        self.frames = max(1, int(frames))
         self.frame = None
+        self.frames_seen = []
         self.status = None
         self.result_status = None
         self.error = None
 
     def run(self):
         try:
-            resp = self.client.get(
-                f"/api/comfy/tunnel/poll?wait={self.wait}&pack_id={self.pack_id}",
-                headers=self.headers)
-            self.status = resp.status_code
-            if resp.status_code != 200:
-                return
-            self.frame = resp.get_json()
-            if self.handler is None:
-                return
-            result = self.handler(self.frame)
-            if result is None:
-                return
-            post = self.client.post("/api/comfy/tunnel/result", json=result,
-                                    headers=self.headers)
-            self.result_status = post.status_code
+            for _ in range(self.frames):
+                resp = self.client.get(
+                    f"/api/comfy/tunnel/poll?wait={self.wait}&pack_id={self.pack_id}",
+                    headers=self.headers)
+                self.status = resp.status_code
+                if resp.status_code != 200:
+                    return
+                self.frame = resp.get_json()
+                self.frames_seen.append(self.frame)
+                if self.handler is None:
+                    continue
+                result = self.handler(self.frame)
+                if result is None:
+                    continue
+                post = self.client.post("/api/comfy/tunnel/result", json=result,
+                                        headers=self.headers)
+                self.result_status = post.status_code
         except Exception as exc:  # pragma: no cover - remonté par le test
             self.error = exc
 
@@ -247,6 +264,15 @@ def _queue_len(user_id):
     with tunnel_comfy._LOCK:
         tunnel = tunnel_comfy._TUNNELS.get(user_id)
         return len(tunnel.jobs) if tunnel else 0
+
+
+def _pollers(user_id):
+    """Nombre de long-polls EN ATTENTE pour un utilisateur (0 = pack muet)."""
+    import tunnel_comfy
+
+    with tunnel_comfy._LOCK:
+        tunnel = tunnel_comfy._TUNNELS.get(user_id)
+        return tunnel.pollers if tunnel else 0
 
 
 def _multipart(client, token, data=b"\x89PNG\r\n\x1a\n-faux-png"):
@@ -287,17 +313,18 @@ def test_poll_livre_une_frame_requete_complete(client, make_token):
     _seed_draw_link(TOKEN, "u-frame")
     _register_tunnel(client, headers)
 
-    pack = _Pack(client, headers, handler=lambda f: _frame_result(f, body=PAGE_HTML))
+    pack = _Pack(client, headers, handler=lambda f: _frame_result(
+        f, body=PNG_SESSION, headers={"Content-Type": "image/png"}))
     pack.start()
-    assert client.get("/api/comfy/draw/" + TOKEN).status_code == 200
+    assert client.get("/api/comfy/draw/" + TOKEN + "/image").status_code == 200
     pack.join(3)
 
     frame = pack.frame
     assert frame["v"] == 1
     assert len(frame["id"]) == 36 and frame["id"].count("-") == 4  # uuid4
     assert frame["method"] == "GET"
-    assert frame["path"] == "/aih/draw/" + TOKEN
-    assert frame["query"] == {"l": "fr"}
+    assert frame["path"] == "/aih/draw/" + TOKEN + "/image"
+    assert frame["query"] == {}
     # Aucun en-tête d'authentification dans la frame : le pack agit pour lui-même.
     assert frame["headers"] == {}
     assert frame["body_b64"] is None
@@ -331,24 +358,23 @@ def test_result_frame_illisible_400(client, make_token):
 
 # ── 2. Aller-retour par le tunnel (sans AUCUNE config ComfyUI) ─────────
 
-def test_page_par_tunnel_sans_config_comfy(client, make_token, spy):
-    """Tunnel actif + zéro config ``comfy_relays`` : la page sort quand même."""
+def test_image_par_tunnel_sans_config_comfy(client, make_token, spy):
+    """Tunnel actif + zéro config ``comfy_relays`` : l'image sort quand même."""
     headers = _bearer(make_token, "u-tunnel")
     _seed_draw_link(TOKEN, "u-tunnel")
     _register_tunnel(client, headers)
 
     pack = _Pack(client, headers, handler=lambda f: _frame_result(
-        f, status=200, body=PAGE_HTML,
-        headers={"Content-Type": "text/html; charset=utf-8",
-                 "Content-Security-Policy": "default-src 'none'"}))
+        f, status=200, body=PNG_SESSION,
+        headers={"Content-Type": "image/png"}))
     pack.start()
-    resp = client.get("/api/comfy/draw/" + TOKEN + "?l=fr")
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
     pack.join(3)
 
     assert resp.status_code == 200, resp.get_data(as_text=True)
-    assert PAGE_HTML in resp.get_data(as_text=True)
-    # En-tête du pack relayé, corps intact, jamais de cache.
-    assert resp.headers["Content-Security-Policy"] == "default-src 'none'"
+    assert resp.data == PNG_SESSION
+    # Corps intact, type conservé, jamais de cache.
+    assert resp.headers["Content-Type"] == "image/png"
     assert resp.headers["Cache-Control"] == "no-store"
     assert spy == [], "aucun appel HTTP direct ne doit partir quand le tunnel répond"
 
@@ -422,6 +448,40 @@ def test_node_image_size_par_tunnel(client, make_token, spy):
     assert spy == []
 
 
+def test_size_par_tunnel_sans_parametres_reprend_la_session(client, make_token, spy):
+    """Sans réglages : le relais lit la SESSION par le tunnel, puis relaie les 6."""
+    headers = _bearer(make_token, "u-size-session-tunnel")
+    _seed_draw_link(TOKEN, "u-size-session-tunnel")
+    _register_tunnel(client, headers)
+
+    session = ('{"token":"' + TOKEN + '","state":"connected","width":1024,'
+               '"height":1024,"mode":"crop","settings":{"model_type":"SDXL",'
+               '"use_hd":true,"megapixels":2.5,"multiple_of":16,'
+               '"aspect_ratio":"3:4","orientation":false}}')
+
+    def handler(frame):
+        if frame["path"] == "/aih/draw-session/" + TOKEN:
+            return _frame_result(frame, status=200, body=session,
+                                  headers={"Content-Type": "application/json"})
+        return _frame_result(frame, status=200, body='{"width":832,"height":1216}',
+                              headers={"Content-Type": "application/json"})
+
+    pack = _Pack(client, headers, handler=handler, frames=2)
+    pack.start()
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/node-image/size")
+    pack.join(3)
+
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert resp.get_json() == {"width": 832, "height": 1216}
+    chemins = [f["path"] for f in pack.frames_seen]
+    assert chemins == ["/aih/draw-session/" + TOKEN, "/aih/node-image/size"]
+    assert pack.frames_seen[1]["query"] == {
+        "model_type": "SDXL", "use_hd": "true", "megapixels": "2.5",
+        "multiple_of": "16", "aspect_ratio": "3:4", "orientation": "false",
+    }
+    assert spy == []
+
+
 # ── 3. Robustesse ──────────────────────────────────────────────────────
 
 def test_file_pleine_503_tunnel_busy(client, make_token, monkeypatch):
@@ -434,26 +494,29 @@ def test_file_pleine_503_tunnel_busy(client, make_token, monkeypatch):
     _seed_draw_link(TOKEN_B, "u-busy")
     _register_tunnel(client, headers)
     monkeypatch.setattr(tunnel_comfy, "MAX_QUEUE", 1)
-    monkeypatch.setattr(comfy_routes, "TUNNEL_TIMEOUT_PAGE_S", 0.6)
+    monkeypatch.setattr(comfy_routes, "TUNNEL_TIMEOUT_IMAGE_S", 0.6)
 
     # Aucun pack ne dépile : le job reste EN FILE.
     goulot = {}
 
     def _premier():
-        goulot["resp"] = client.get("/api/comfy/draw/" + TOKEN)
+        goulot["resp"] = client.get("/api/comfy/draw/" + TOKEN + "/image")
 
     premier = threading.Thread(target=_premier, daemon=True)
     premier.start()
     assert _wait_for(lambda: _queue_len("u-busy") == 1), "le 1er job n'est pas en file"
 
-    resp = client.get("/api/comfy/draw/" + TOKEN_B)
+    resp = client.get("/api/comfy/draw/" + TOKEN_B + "/image")
     assert resp.status_code == 503
     assert resp.headers["X-AIH-Reason"] == "tunnel_busy"
 
     premier.join(3)
-    # Le job resté en file: pas de pack, pas de repli HTTP ⇒ 504 tunnel_timeout.
+    # Le job resté en file : AUCUN pack n'écoute le tunnel (le poll d'enregistrement
+    # a rendu la main) ⇒ 504 ``tunnel_inactive`` (et non un « délai dépassé » qui
+    # laisserait croire que le pack a été appelé).
     assert goulot["resp"].status_code == 504
-    assert goulot["resp"].headers["X-AIH-Reason"] == "tunnel_timeout"
+    assert goulot["resp"].headers["X-AIH-Reason"] == "tunnel_inactive"
+    assert "tunnel AI-Helper" in goulot["resp"].get_data(as_text=True)
 
 
 def test_timeout_puis_repli_http_direct(client, make_token, spy, monkeypatch):
@@ -464,32 +527,87 @@ def test_timeout_puis_repli_http_direct(client, make_token, spy, monkeypatch):
     _seed_user_relay("u-repli")
     _seed_draw_link(TOKEN, "u-repli")
     _register_tunnel(client, headers)
-    monkeypatch.setattr(comfy_routes, "TUNNEL_TIMEOUT_PAGE_S", 0.3)
+    monkeypatch.setattr(comfy_routes, "TUNNEL_TIMEOUT_IMAGE_S", 0.3)
 
     # Pack MUET : le poll prend le job et ne renvoie jamais de résultat.
     pack = _Pack(client, headers, handler=lambda f: None)
     pack.start()
-    resp = client.get("/api/comfy/draw/" + TOKEN)
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
     pack.join(3)
 
     assert resp.status_code == 200, resp.get_data(as_text=True)
-    assert resp.get_data(as_text=True) == PAGE_HTML, "page servie par le repli HTTP"
-    assert len(spy) == 1 and spy[0]["url"] == USER_BASE + "/aih/draw/" + TOKEN
+    assert resp.data == PNG_SESSION, "image servie par le repli HTTP"
+    assert len(spy) == 1 and spy[0]["url"] == USER_BASE + "/aih/draw/" + TOKEN + "/image"
     assert spy[0]["headers"]["Authorization"] == "Bearer " + USER_TOKEN
 
 
 def test_timeout_sans_repli_504_tunnel_timeout(client, make_token, monkeypatch):
-    """Tunnel muet ET aucune config HTTP : 504 ``tunnel_timeout`` explicite."""
+    """Tunnel enregistré, plus AUCUN poll en attente, aucun repli HTTP ⇒ 504.
+
+    Le motif est ``tunnel_inactive`` (le pack n'écoute pas le tunnel) et le
+    message le dit en clair : rien à voir avec un délai dépassé.
+    """
     from routes import comfy as comfy_routes
 
     headers = _bearer(make_token, "u-muet")
     _seed_draw_link(TOKEN, "u-muet")
     _register_tunnel(client, headers)
-    monkeypatch.setattr(comfy_routes, "TUNNEL_TIMEOUT_PAGE_S", 0.2)
+    monkeypatch.setattr(comfy_routes, "TUNNEL_TIMEOUT_IMAGE_S", 0.2)
 
-    resp = client.get("/api/comfy/draw/" + TOKEN)
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
+    assert resp.status_code == 504
+    assert resp.headers["X-AIH-Reason"] == "tunnel_inactive"
+    assert "tunnel AI-Helper" in resp.get_data(as_text=True)
+
+
+def test_pack_a_l_ecoute_mais_muet_504_tunnel_timeout(client, make_token, monkeypatch):
+    """Un pack ÉCOUTE (long-poll en attente) mais ne rend rien ⇒ 504 ``tunnel_timeout``."""
+    from routes import comfy as comfy_routes
+
+    headers = _bearer(make_token, "u-ecoute-muette")
+    _seed_draw_link(TOKEN, "u-ecoute-muette")
+    _register_tunnel(client, headers)
+    monkeypatch.setattr(comfy_routes, "TUNNEL_TIMEOUT_IMAGE_S", 0.3)
+
+    pack = _Pack(client, headers, handler=lambda f: None)
+    pack.start()
+    assert _wait_for(lambda: _pollers("u-ecoute-muette") == 1), "le pack doit écouter"
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
+    pack.join(3)
+
     assert resp.status_code == 504
     assert resp.headers["X-AIH-Reason"] == "tunnel_timeout"
+    assert "répondu à temps par le tunnel" in resp.get_json()["error"]
+
+
+def test_pack_sans_tunnel_declare_504_tunnel_not_started(client, make_token, monkeypatch):
+    """Le pack a DÉCLARÉ ne pas avoir pu ouvrir le tunnel ⇒ 504 ``tunnel_not_started``.
+
+    C'est le cas « credentials absents / serveur local inconnu côté pack » : le
+    message doit dire QUOI renseigner, pas « n'a pas répondu à temps ».
+    """
+    from routes import comfy as comfy_routes
+
+    headers = _bearer(make_token, "u-pas-de-tunnel")
+    _seed_draw_link(TOKEN, "u-pas-de-tunnel")
+    resp = client.post("/api/comfy/draw-links",
+                       json={"token": TOKEN, "tunnel": True, "pack_id": "pack-1",
+                             "tunnel_ready": False,
+                             "tunnel_reason": "no_api_key"},
+                       headers=headers)
+    assert resp.status_code == 200
+    monkeypatch.setattr(comfy_routes, "TUNNEL_TIMEOUT_JSON_S", 0.2)
+
+    envoi = _multipart(client, TOKEN)
+    assert envoi.status_code == 504
+    assert envoi.headers["X-AIH-Reason"] == "tunnel_not_started"
+    message = envoi.get_json()["error"]
+    assert "clé API" in message, message
+
+    # La vue publique du tunnel dit aussi POURQUOI (onglet ComfyUI).
+    etat = client.get("/api/comfy/config", headers=headers).get_json()["tunnel"]
+    assert etat["pack_ready"] is False
+    assert etat["pack_reason"] == "no_api_key"
 
 
 def test_pack_qui_refuse_403_tunnel_denied(client, make_token):
@@ -500,7 +618,7 @@ def test_pack_qui_refuse_403_tunnel_denied(client, make_token):
     pack = _Pack(client, headers,
                  handler=lambda f: _frame_result(f, status=403, error="denied"))
     pack.start()
-    resp = client.get("/api/comfy/draw/" + TOKEN)
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
     pack.join(3)
 
     assert resp.status_code == 403
@@ -523,18 +641,21 @@ def test_pack_local_timeout_504_tunnel_timeout(client, make_token):
     assert resp.headers["X-AIH-Reason"] == "tunnel_timeout"
 
 
-def test_corps_trop_gros_413_tunnel_body_too_large(client, make_token, monkeypatch):
-    """Un corps au-delà du plafond de frame est refusé AVANT le pack."""
+def test_corps_trop_gros_413_tunnel_request_too_large(client, make_token, monkeypatch):
+    """Un corps au-delà du plafond de REQUÊTE est refusé AVANT le pack."""
     import tunnel_comfy
 
     headers = _bearer(make_token, "u-gros")
     _seed_draw_link(TOKEN, "u-gros")
     _register_tunnel(client, headers)
-    monkeypatch.setattr(tunnel_comfy, "MAX_FRAME_BYTES", 1024)
+    monkeypatch.setattr(tunnel_comfy, "MAX_REQUEST_BYTES", 1024)
 
     resp = _multipart(client, TOKEN, data=b"x" * 4096)
     assert resp.status_code == 413
-    assert resp.headers["X-AIH-Reason"] == "tunnel_body_too_large"
+    assert resp.headers["X-AIH-Reason"] == "tunnel_request_too_large", \
+        "un refus de REQUÊTE ne doit pas être annoncé comme une réponse trop grosse"
+    message = resp.get_json()["error"]
+    assert "requête" in message and "12 Mio" in message, message
 
 
 def test_resultat_trop_gros_413(client, make_token, monkeypatch):
@@ -544,37 +665,40 @@ def test_resultat_trop_gros_413(client, make_token, monkeypatch):
     headers = _bearer(make_token, "u-gros-resultat")
     _seed_draw_link(TOKEN, "u-gros-resultat")
     _register_tunnel(client, headers)
-    monkeypatch.setattr(tunnel_comfy, "MAX_FRAME_BYTES", 1024)
+    monkeypatch.setattr(tunnel_comfy, "MAX_RESPONSE_BYTES", 1024)
 
     pack = _Pack(client, headers, handler=lambda f: _frame_result(
-        f, body=b"y" * 8192, headers={"Content-Type": "text/html"}))
+        f, body=b"y" * 8192, headers={"Content-Type": "image/png"}))
     pack.start()
-    resp = client.get("/api/comfy/draw/" + TOKEN)
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
     pack.join(3)
 
     assert resp.status_code == 413
-    assert resp.headers["X-AIH-Reason"] == "tunnel_body_too_large"
+    assert resp.headers["X-AIH-Reason"] == "tunnel_response_too_large"
+    message = resp.get_json()["error"]
+    assert "réponse" in message and "8 Mio" in message, message
     assert pack.result_status == 413
 
 
-def test_plafond_de_frame_est_16_mio():
-    """Le plafond du contrat est bien 16 Mio."""
-    assert MAX_FRAME_BYTES == 16 * 1024 * 1024
+def test_plafonds_de_frame_alignes_sur_le_pack():
+    """Bomes DÉCODÉES : requête 12 Mio (16 Mio de base64 du pack), réponse 8 Mio."""
+    assert MAX_REQUEST_BYTES == 12 * 1024 * 1024
+    assert MAX_RESPONSE_BYTES == 8 * 1024 * 1024
 
 
 def test_en_tetes_non_autorises_ne_sont_pas_relayes(client, make_token):
-    """Seuls ``RELAYED_HEADERS`` sortent du paquet résultat du pack."""
+    """Seuls les en-têtes listés par le relais sortent du paquet résultat du pack."""
     headers = _bearer(make_token, "u-headers")
     _seed_draw_link(TOKEN, "u-headers")
     _register_tunnel(client, headers)
 
     pack = _Pack(client, headers, handler=lambda f: _frame_result(
-        f, body=PAGE_HTML,
-        headers={"Content-Type": "text/html; charset=utf-8",
+        f, body=PNG_SESSION,
+        headers={"Content-Type": "image/png",
                  "Content-Security-Policy": "default-src 'none'",
                  "X-Injected": "pwned", "Set-Cookie": "session=attaque"}))
     pack.start()
-    resp = client.get("/api/comfy/draw/" + TOKEN)
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
     pack.join(3)
 
     assert resp.status_code == 200
@@ -595,14 +719,15 @@ def test_deux_packs_deux_files(client, make_token):
     _register_tunnel(client, headers_b, pack_id="pack-b")
 
     pack_a = _Pack(client, headers_a, pack_id="pack-a",
-                   handler=lambda f: _frame_result(f, body=PAGE_HTML))
+                   handler=lambda f: _frame_result(f, body=PNG_SESSION,
+                                                   headers={"Content-Type": "image/png"}))
     pack_a.start()
-    resp = client.get("/api/comfy/draw/" + TOKEN)
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/image")
     pack_a.join(3)
 
     assert resp.status_code == 200
     # Le job de A porte bien le jeton de A, et le pack de B n'a rien reçu.
-    assert pack_a.frame["path"] == "/aih/draw/" + TOKEN
+    assert pack_a.frame["path"] == "/aih/draw/" + TOKEN + "/image"
     assert client.get("/api/comfy/tunnel/poll?wait=0&pack_id=pack-b",
                       headers=headers_b).status_code == 204
     assert _queue_len("u-pack-b") == 0
@@ -619,9 +744,9 @@ def test_poll_d_un_autre_utilisateur_ne_voit_pas_le_job(client, make_token, monk
     _seed_draw_link(TOKEN, "u-iso-a")
     _register_tunnel(client, headers_a, pack_id="pack-a")
     _register_tunnel(client, headers_b, pack_id="pack-b")
-    monkeypatch.setattr(comfy_routes, "TUNNEL_TIMEOUT_PAGE_S", 0.3)
+    monkeypatch.setattr(comfy_routes, "TUNNEL_TIMEOUT_IMAGE_S", 0.3)
 
-    assert client.get("/api/comfy/draw/" + TOKEN).status_code == 504
+    assert client.get("/api/comfy/draw/" + TOKEN + "/image").status_code == 504
     # B poll: rien pour lui, et le job de A est resté côté A.
     assert client.get("/api/comfy/tunnel/poll?wait=0&pack_id=pack-b",
                       headers=headers_b).status_code == 204
@@ -701,9 +826,10 @@ def test_aucun_secret_dans_les_logs(client, make_token, caplog):
                        headers=headers).status_code == 200
     _register_tunnel(client, headers)
 
-    pack = _Pack(client, headers, handler=lambda f: _frame_result(f, body=PAGE_HTML))
+    pack = _Pack(client, headers, handler=lambda f: _frame_result(
+        f, body=PNG_SESSION, headers={"Content-Type": "image/png"}))
     pack.start()
-    assert client.get("/api/comfy/draw/" + TOKEN).status_code == 200
+    assert client.get("/api/comfy/draw/" + TOKEN + "/image").status_code == 200
     pack.join(3)
 
     logs = "\n".join(rec.getMessage() for rec in caplog.records)
@@ -724,7 +850,9 @@ def test_loggable_path_masque_toujours_le_jeton():
 def test_config_expose_l_etat_du_tunnel(client, make_token):
     headers = _bearer(make_token, "u-config-tunnel")
     payload = client.get("/api/comfy/config", headers=headers).get_json()
-    assert payload["tunnel"] == {"active": False, "last_seen": None, "pack_id": ""}
+    assert payload["tunnel"] == {"active": False, "last_seen": None, "pack_id": "",
+                                "polling": False, "pack_ready": None,
+                                "pack_reason": "", "last_miss": ""}
 
     _register_tunnel(client, headers, pack_id="atelier")
     payload = client.get("/api/comfy/config", headers=headers).get_json()
@@ -732,7 +860,8 @@ def test_config_expose_l_etat_du_tunnel(client, make_token):
     assert payload["tunnel"]["pack_id"] == "atelier"
     assert payload["tunnel"]["last_seen"] is not None
     # Aucun secret dans la vue publique du tunnel.
-    assert set(payload["tunnel"]) == {"active", "last_seen", "pack_id"}
+    assert set(payload["tunnel"]) == {"active", "last_seen", "pack_id", "polling",
+                                     "pack_ready", "pack_reason", "last_miss"}
 
 
 def test_tunnel_purge_apres_inactivite(client, make_token, monkeypatch):
@@ -756,7 +885,6 @@ def test_tunnel_purge_apres_inactivite(client, make_token, monkeypatch):
 # prouvent que la FRAME porte le bon chemin et que la réponse (binaire, 204,
 # JSON) revient par le tunnel, sans aucun appel HTTP direct.
 
-PNG_SESSION = b"\x89PNG\r\n\x1a\n" + b"image-de-session"
 SESSION_JSON = ('{"token":"' + TOKEN + '","state":"connected","name":"img.png",'
                 '"width":64,"height":48,"uploads":0}')
 
@@ -911,3 +1039,76 @@ def test_secrets_absents_des_logs_du_parcours_natif(client, make_token, caplog):
     logs = "\n".join(rec.getMessage() for rec in caplog.records)
     assert TOKEN not in logs, "le jeton de dessin ne doit pas être journalisé"
     assert USER_TOKEN not in logs, "le jeton MCP ne doit pas être journalisé"
+
+
+# ── 8. Diagnostics du tunnel : motif + message actionnable ─────────────
+
+def test_node_image_size_sans_repli_504_motif_et_message(client, make_token, monkeypatch):
+    """La résolution cible ne doit JAMAIS exploser en 500 quand le tunnel est muet.
+
+    Régression : le contrôle de repli référençait une variable ``target`` hors
+    portée → ``NameError`` → 500 « Internal Server Error » au lieu d'un 504
+    motivé (l'app recevait une erreur illisible à l'ouverture du dessin).
+    """
+    from routes import comfy as comfy_routes
+
+    headers = _bearer(make_token, "u-size-muet")
+    _seed_draw_link(TOKEN, "u-size-muet")
+    _register_tunnel(client, headers)
+    monkeypatch.setattr(comfy_routes, "TUNNEL_TIMEOUT_JSON_S", 0.2)
+
+    resp = client.get("/api/comfy/draw/" + TOKEN + "/node-image/size?model_type=SDXL")
+    assert resp.status_code == 504
+    assert resp.headers["X-AIH-Reason"] == "tunnel_inactive"
+    assert "tunnel AI-Helper" in resp.get_json()["error"]
+
+
+def test_envoi_sans_poller_transforme_le_504_en_tunnel_inactive(client, make_token,
+                                                               monkeypatch):
+    """Un envoi sans pack à l'écoute répond VITE (pas 35 s) avec un motif clair.
+
+    ``TUNNEL_TIMEOUT_UPLOAD_S`` vaut 35 s : sans la grâce ``POLLER_GRACE_S``, le
+    téléphone attendait 35 s pour un 504 « n'a pas répondu à temps » alors que
+    personne n'écoutait le tunnel.
+    """
+    import tunnel_comfy
+    from routes import comfy as comfy_routes
+
+    headers = _bearer(make_token, "u-envoi-vite")
+    _seed_draw_link(TOKEN, "u-envoi-vite")
+    _register_tunnel(client, headers)          # poll wait=0 → plus aucun poller
+    assert _pollers("u-envoi-vite") == 0
+    monkeypatch.setattr(comfy_routes, "TUNNEL_TIMEOUT_UPLOAD_S", 30.0)
+
+    debut = time.monotonic()
+    resp = _multipart(client, TOKEN)
+    duree = time.monotonic() - debut
+
+    assert resp.status_code == 504
+    assert resp.headers["X-AIH-Reason"] == "tunnel_inactive"
+    assert "tunnel AI-Helper" in resp.get_json()["error"]
+    assert duree < tunnel_comfy.POLLER_GRACE_S + 2.0, (
+        f"l'envoi a attendu {duree:.1f} s alors qu'aucun pack n'écoute")
+
+
+def test_pack_qui_declare_son_tunnel_est_visible_dans_la_config(client, make_token):
+    """``tunnel_ready``/``tunnel_reason`` du pack remontent dans la vue publique."""
+    headers = _bearer(make_token, "u-declare")
+    resp = client.post("/api/comfy/draw-links",
+                       json={"token": TOKEN, "tunnel": True, "pack_id": "pack-1",
+                             "tunnel_ready": False, "tunnel_reason": "no_loopback"},
+                       headers=headers)
+    assert resp.status_code == 200
+    tunnel = client.get("/api/comfy/config", headers=headers).get_json()["tunnel"]
+    assert tunnel["pack_ready"] is False
+    assert tunnel["pack_reason"] == "no_loopback"
+
+    # Le pack redémarre et déclare cette fois un tunnel prêt : l'état suit.
+    resp = client.post("/api/comfy/draw-links",
+                       json={"token": TOKEN, "tunnel": True, "pack_id": "pack-1",
+                             "tunnel_ready": True},
+                       headers=headers)
+    assert resp.status_code == 200
+    tunnel = client.get("/api/comfy/config", headers=headers).get_json()["tunnel"]
+    assert tunnel["pack_ready"] is True
+    assert tunnel["pack_reason"] == ""

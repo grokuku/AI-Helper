@@ -63,7 +63,7 @@ from routes.admin import *
 from routes.albums import *
 from routes.auth import *
 from routes.blobby import *
-# Relais AI-Helper → pack ComfyUI-AI-Helper (page de dessin smartphone).
+# Relais AI-Helper → pack ComfyUI-AI-Helper (dessin smartphone, monitoring).
 from routes.comfy import *
 from routes.elements_presets import *
 from routes.enhance import *

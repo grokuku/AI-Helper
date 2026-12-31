@@ -186,6 +186,32 @@ const S_NEVER = window.userComfyTunnelSummary(
 assert.strictEqual(S_NEVER.label, "Pack non connecté", "jamais connecté → « Pack non connecté »");
 assert.strictEqual(S_NEVER.activity, "", "aucune activité connue → pas de texte d'activité");
 
+// Le PACK a DÉCLARÉ ne pas avoir pu ouvrir le tunnel : la ligne d'activité
+// dit POURQUOI (et remplace la date) — c'est le seul endroit où l'utilisateur
+// apprend qu'il manque une clé API côté pack.
+const S_PACK_KO = window.userComfyTunnelSummary(
+    { active: false, last_seen: null, pack_id: "", pack_ready: false,
+      pack_reason: "no_api_key" }, T0);
+assert.strictEqual(S_PACK_KO.label, "Pack non connecté", "tunnel non démarré → badge gris");
+assert.strictEqual(S_PACK_KO.activity,
+    "tunnel non démarré côté pack : clé API AI-Helper absente dans le pack",
+    "motif déclaré par le pack affiché en clair");
+const S_PACK_KO_INCONNU = window.userComfyTunnelSummary(
+    { active: false, last_seen: null, pack_id: "", pack_ready: false,
+      pack_reason: "code_inconnu" }, T0);
+assert.strictEqual(S_PACK_KO_INCONNU.activity,
+    "tunnel non démarré côté pack : code_inconnu", "code inconnu rendu littéralement");
+const S_PACK_OK = window.userComfyTunnelSummary(
+    { active: true, last_seen: T0 - 5, pack_id: "pack-1", pack_ready: true }, T0);
+assert.strictEqual(S_PACK_OK.activity, "vu il y a 5 s",
+    "pack_ready=true → la date suffit");
+const S_PACK_NO_SERVER = window.userComfyTunnelSummary(
+    { active: false, last_seen: null, pack_id: "", pack_ready: false,
+      pack_reason: "no_server" }, T0);
+assert.strictEqual(S_PACK_NO_SERVER.activity,
+    "tunnel non démarré côté pack : URL du serveur AI-Helper absente du pack",
+    "motif no_server (URL du serveur absente du pack) traduit");
+
 // Unités de l'âge relatif.
 assert.strictEqual(window.userComfyTunnelAge(T0 - 0, T0), "0 s", "0 s");
 assert.strictEqual(window.userComfyTunnelAge(T0 - 59, T0), "59 s", "secondes < 60");

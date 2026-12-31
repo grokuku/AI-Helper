@@ -10,7 +10,7 @@ LONG-POLL sortant vers AI-Helper, qui lui CONFIE les requêtes du relais. Le
 chemin nominal du dessin ne dépend donc PLUS d'une URL ComfyUI configurée dans
 AI-Helper (la config ``comfy_relays`` ne sert plus que de repli HTTP direct).
 
-Contrat (le pack l'implémente en parallèle, ``aih/tunnel.py``)
+Contrat (le pack l'implémente en parallèle, ``aih/draw_tunnel.py``)
 --------------------------------------------------------------
     GET  /api/comfy/tunnel/poll?wait=25&pack_id=<id>   Bearer <clé API>
          → 200 {FRAME requête} | 204 (rien dans le wait) | 401
@@ -63,8 +63,9 @@ FRAME_VERSION = 1
 JOB_METHODS = ('GET', 'POST')
 #: Motifs d'erreur admis dans une frame résultat (``None`` = succès).
 FRAME_ERRORS = ('denied', 'local_timeout', 'too_large')
-#: En-têtes d'une frame RÉSULTAT conservés (liste blanche stricte). Les routes
-#: refiltrent ensuite avec ``RELAYED_HEADERS`` : défense en profondeur.
+#: En-têtes d'une frame RÉSULTAT conservés (liste blanche stricte) : seule la
+#: ``Content-Type`` est ensuite exploitée (le type binaire est revalidé par
+#: liste blanche côté route) — défense en profondeur.
 RESULT_HEADERS = (
     'Content-Type',
     'Content-Security-Policy',
@@ -85,8 +86,20 @@ JOB_TTL_S = 30.0
 INACTIVE_TTL_S = 60.0
 #: Attente maximale d'un long-poll (secondes) — borne défensive de ``wait``.
 MAX_POLL_WAIT_S = 25.0
-#: Plafond du CORPS binaire transporté par une frame (avant base64) : 16 Mio.
-MAX_FRAME_BYTES = 16 * 1024 * 1024
+#: Grâce accordée à un job quand AUCUN long-poll n'est en attente (secondes).
+#: Un pack qui écoute le tunnel a TOUJOURS un poll en attente (``wait`` ≈ 25 s) :
+#: sans poller, inutile de faire patienter l'appelant (et le téléphone) 35 s
+#: avant de répondre 504. Dès qu'un poll arrive, le budget complet est réarmé.
+POLLER_GRACE_S = 1.5
+#: Plafond du CORPS binaire d'une frame REQUÊTE (octets DÉCODÉS) : le pack
+#: plafonne la chaîne base64 à 16 Mio (``MAX_BODY_B64_CHARS``), soit 12 Mio
+#: d'octets décodés — on aligne la borne sur les octets décodés pour refuser ICI
+#: ce que le pack refuserait (et ne pas transformer un refus de REQUÊTE en
+#: message de « réponse trop grosse »).
+MAX_REQUEST_BYTES = 12 * 1024 * 1024
+#: Plafond du CORPS binaire d'une frame RÉSULTAT (octets DÉCODÉS) — miroir du
+#: ``MAX_RESPONSE_BYTES`` du pack (8 Mio).
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 #: Longueur maximale d'un ``pack_id`` (identifiant libre du pack, non secret).
 MAX_PACK_ID_LEN = 64
 #: Nombre maximal de paramètres de query dans une frame requête.
@@ -117,7 +130,7 @@ class TunnelTimeout(TunnelError):
 
 
 class FrameTooLarge(TunnelError):
-    """Corps (ou frame) au-delà de :data:`MAX_FRAME_BYTES`."""
+    """Corps (ou frame) au-delà du plafond de frame."""
 
 
 class FrameInvalid(TunnelError):
@@ -145,12 +158,19 @@ class _Job:
 class _Tunnel:
     """Tunnel d'UN utilisateur : identité du pack, file de jobs, job in-flight."""
 
-    __slots__ = ('pack_id', 'last_seen', 'jobs', 'inflight', 'inflight_at')
+    __slots__ = ('pack_id', 'last_seen', 'jobs', 'inflight', 'inflight_at', 'pollers',
+                 'last_miss')
 
     def __init__(self):
         self.pack_id = ''
         #: ``time.monotonic()`` du dernier poll (mis à jour pendant l'attente).
         self.last_seen = time.monotonic()
+        #: Nombre de long-polls EN ATTENTE (un pack vivant en a toujours un).
+        self.pollers = 0
+        #: Motif du DERNIER échec d'attente : ``''`` (aucun), ``no_poller`` (le
+        #: pack n'écoutait pas) ou ``timeout`` (il écoutait mais n'a pas rendu
+        #: son résultat dans le délai). Sert à ne pas confondre les deux.
+        self.last_miss = ''
         self.jobs = collections.deque()
         #: 1 job in-flight par pack : le pack exécute UNE requête à la fois.
         self.inflight = None
@@ -173,6 +193,13 @@ class TunnelResult:
 _LOCK = threading.Condition(threading.RLock())
 #: ``user_id`` → :class:`_Tunnel`.
 _TUNNELS = {}
+#: ``user_id`` → dernier état DÉCLARÉ par le pack (``{ready, reason, at}``) :
+#: le pack dit s'il a pu ouvrir le tunnel (credentials + serveur local) au
+#: moment où il enregistre le jeton de dessin. Conservé ici (et non en base)
+#: car c'est un état d'EXÉCUTION, perdu avec le process comme le tunnel.
+_PACK_STATES = {}
+#: Durée de vie d'un état déclaré par le pack (secondes).
+PACK_STATE_TTL_S = 600.0
 
 
 # ── Utilitaires ────────────────────────────────────────────────────────
@@ -203,12 +230,46 @@ def _clean_result_headers(raw):
     return out
 
 
+def _purge_pack_states_locked(now):
+    """Oublie les états de pack trop anciens (appelée sous ``_LOCK``)."""
+    for uid in [u for u, st in _PACK_STATES.items()
+                if (now - st['at']) >= PACK_STATE_TTL_S]:
+        _PACK_STATES.pop(uid, None)
+
+
+def note_pack_state(user_id, ready, reason=''):
+    """Enregistre ce que le PACK déclare de son tunnel (jamais un secret).
+
+    Appelé par ``POST /api/comfy/draw-links`` : le pack y joint ``tunnel_ready``
+    (vrai si la boucle de long-poll a pu démarrer) et ``tunnel_reason`` (code
+    court : ``no_api_key``, ``no_loopback``…). Le relais peut alors dire
+    POURQUOI aucun tunnel ne se présentera, au lieu de laisser l'appelant
+    attendre puis répondre « n'a pas répondu à temps ».
+
+    Args:
+        user_id (str): propriétaire du pack (Bearer qui a enregistré le jeton).
+        ready (bool): le pack a-t-il pu ouvrir le tunnel ?
+        reason (str): code court du motif quand ``ready`` est faux (vide sinon).
+    """
+    user_id = str(user_id or '').strip()
+    if not user_id:
+        return
+    with _LOCK:
+        now = time.monotonic()
+        _purge_pack_states_locked(now)
+        _PACK_STATES[user_id] = {
+            'ready': bool(ready),
+            'reason': clean_pack_id(reason),
+            'at': now,
+        }
+
+
 def _build_request_frame(frame, timeout):
     """Frame REQUÊTE complétée (``v``, ``id`` uuid4, ``deadline_ms``), validée.
 
     Raises:
         FrameInvalid: hors contrat (méthode, chemin, corps…).
-        FrameTooLarge: corps au-delà de :data:`MAX_FRAME_BYTES`.
+        FrameTooLarge: corps de la REQUÊTE au-delà de :data:`MAX_REQUEST_BYTES`.
     """
     if not isinstance(frame, dict):
         raise FrameInvalid("frame requête illisible")
@@ -242,8 +303,8 @@ def _build_request_frame(frame, timeout):
     if body_b64 is not None:
         if not isinstance(body_b64, str):
             raise FrameInvalid("« body_b64 » doit être une chaîne ou null")
-        if _b64_size(body_b64) > MAX_FRAME_BYTES:
-            raise FrameTooLarge("corps de frame au-delà du plafond")
+        if _b64_size(body_b64) > MAX_REQUEST_BYTES:
+            raise FrameTooLarge("corps de requête au-delà du plafond")
     else:
         body_b64 = None
 
@@ -326,6 +387,7 @@ def reset():
             tunnel.inflight_at = 0.0
             _close_job(inflight, 'aborted')
         _TUNNELS.clear()
+        _PACK_STATES.clear()
         _LOCK.notify_all()
 
 
@@ -345,21 +407,41 @@ def tunnel_status(user_id):
     """Vue PUBLIQUE (sans secret) du tunnel d'un utilisateur, pour l'UI.
 
     Returns:
-        dict: ``{'active': bool, 'last_seen': float | None, 'pack_id': str}`` —
-            ``last_seen`` est un epoch (secondes), ``None`` sans tunnel.
+        dict: ``{'active': bool, 'last_seen': float | None, 'pack_id': str,
+            'polling': bool, 'pack_ready': bool | None, 'pack_reason': str,
+            'last_miss': str}`` —
+            ``last_seen`` est un epoch (secondes), ``None`` sans tunnel ;
+            ``polling`` dit qu'un pack ÉCOUTE à cet instant (un long-poll en
+            attente, ou un job en cours d'exécution chez lui) — un tunnel
+            « actif » mais sans poller ne répondra pas ;
+            ``pack_ready``/``pack_reason`` reprennent ce que le pack a DÉCLARÉ
+            de son tunnel (``None``/``''`` s'il n'a rien dit) ; ``last_miss``
+            est le motif du dernier échec d'attente (``''``, ``no_poller`` ou
+            ``timeout``) : c'est lui qui distingue « le pack n'écoute pas » de
+            « le pack n'a pas répondu à temps ».
     """
     user_id = str(user_id or '').strip()
     now = time.monotonic()
     with _LOCK:
         _purge_locked(now)
+        _purge_pack_states_locked(now)
+        declared = _PACK_STATES.get(user_id) if user_id else None
         tunnel = _TUNNELS.get(user_id) if user_id else None
+        pack_ready = declared['ready'] if declared else None
+        pack_reason = declared['reason'] if declared else ''
         if tunnel is None:
-            return {'active': False, 'last_seen': None, 'pack_id': ''}
+            return {'active': False, 'last_seen': None, 'pack_id': '',
+                    'polling': False, 'pack_ready': pack_ready,
+                    'pack_reason': pack_reason, 'last_miss': ''}
         age = max(0.0, now - tunnel.last_seen)
         return {
             'active': age < INACTIVE_TTL_S,
             'last_seen': round(time.time() - age, 3),
             'pack_id': tunnel.pack_id,
+            'polling': tunnel.pollers > 0 or tunnel.inflight is not None,
+            'pack_ready': pack_ready,
+            'pack_reason': pack_reason,
+            'last_miss': tunnel.last_miss,
         }
 
 
@@ -380,7 +462,7 @@ def enqueue_job(user_id, frame, timeout=8.0):
         TunnelInactive: aucun pack connecté pour cet utilisateur.
         TunnelBusy: :data:`MAX_QUEUE` jobs déjà en attente.
         TunnelTimeout: pas de résultat dans ``timeout`` secondes.
-        FrameTooLarge: corps de la frame au-delà de :data:`MAX_FRAME_BYTES`.
+        FrameTooLarge: corps de la REQUÊTE au-delà de :data:`MAX_REQUEST_BYTES`.
         FrameInvalid: frame hors contrat.
     """
     user_id = str(user_id or '').strip()
@@ -407,7 +489,7 @@ def enqueue_job(user_id, frame, timeout=8.0):
         tunnel.jobs.append(job)
         _LOCK.notify_all()
 
-    job.event.wait(budget)
+    had_poller = _wait_for_result(job, tunnel, budget)
 
     with _LOCK:
         if job.closed == 'ok' and job.result is not None:
@@ -421,9 +503,44 @@ def enqueue_job(user_id, frame, timeout=8.0):
             tunnel.inflight = None
             tunnel.inflight_at = 0.0
         etat = job.closed
+        if etat == 'ok':
+            tunnel.last_miss = ''
+        else:
+            tunnel.last_miss = 'timeout' if had_poller else 'no_poller'
     if etat == 'aborted':
         raise TunnelInactive("tunnel fermé pendant l'attente")
     raise TunnelTimeout("le pack n'a pas répondu dans le délai")
+
+
+def _wait_for_result(job, tunnel, budget):
+    """Attend le résultat de ``job`` au plus ``budget`` secondes.
+
+    Le budget est ÉCOURTÉ à :data:`POLLER_GRACE_S` tant qu'AUCUN long-poll
+    n'est en attente pour ce tunnel : un pack qui écoute a toujours un poll en
+    attente (``wait`` ≈ 25 s), donc une file sans poller signifie « le pack ne
+    répondra pas » — inutile de faire attendre l'appelant 35 s. Dès qu'un poll
+    se met en attente, le budget complet est réarmé.
+
+    Returns:
+        bool: ``True`` si un pack ÉCOUTAIT le tunnel (un long-poll en attente
+            ou un job en cours chez lui) pendant l'attente — ``False`` si
+            personne n'a jamais écouté (le job est alors resté EN FILE).
+    """
+    deadline = time.monotonic() + budget
+    with _LOCK:
+        had_poller = tunnel.pollers > 0 or tunnel.inflight is not None
+    idle_deadline = deadline if had_poller else time.monotonic() + POLLER_GRACE_S
+    while True:
+        remaining = min(deadline, idle_deadline) - time.monotonic()
+        if remaining <= 0:
+            return had_poller
+        job.event.wait(min(remaining, 0.25))
+        if job.closed:
+            return had_poller
+        with _LOCK:
+            if tunnel.pollers > 0 or tunnel.inflight is not None:
+                had_poller = True
+                idle_deadline = deadline
 
 
 def poll(user_id, pack_id, wait_s=0.0):
@@ -465,18 +582,25 @@ def poll(user_id, pack_id, wait_s=0.0):
         if pack_id:
             tunnel.pack_id = pack_id
         tunnel.last_seen = now
-        while True:
-            now = time.monotonic()
-            _expire_locked(tunnel, now)
-            if tunnel.inflight is None and tunnel.jobs:
-                job = tunnel.jobs.popleft()
-                tunnel.inflight = job
-                tunnel.inflight_at = now
-                return dict(job.frame)
-            remaining = deadline - now
-            if remaining <= 0:
-                return None
-            _LOCK.wait(timeout=min(remaining, 1.0))
+        # Compté pendant TOUTE l'attente : ``enqueue_job`` s'en sert pour
+        # savoir si un pack écoute réellement le tunnel.
+        tunnel.pollers += 1
+        try:
+            while True:
+                now = time.monotonic()
+                _expire_locked(tunnel, now)
+                if tunnel.inflight is None and tunnel.jobs:
+                    job = tunnel.jobs.popleft()
+                    tunnel.inflight = job
+                    tunnel.inflight_at = now
+                    return dict(job.frame)
+                remaining = deadline - now
+                if remaining <= 0:
+                    return None
+                _LOCK.wait(timeout=min(remaining, 1.0))
+                tunnel.last_seen = time.monotonic()
+        finally:
+            tunnel.pollers = max(0, tunnel.pollers - 1)
             tunnel.last_seen = time.monotonic()
 
 
@@ -494,9 +618,9 @@ def post_result(user_id, frame):
 
     Raises:
         FrameInvalid: frame hors contrat.
-        FrameTooLarge: corps au-delà de :data:`MAX_FRAME_BYTES` — le job en
-            attente est alors soldé en ``error='too_large'`` (la route répond
-            413 sans rester bloquée).
+        FrameTooLarge: corps de la RÉPONSE au-delà de :data:`MAX_RESPONSE_BYTES`
+            — le job en attente est alors soldé en ``error='too_large'`` (la
+            route répond 413 sans rester bloquée).
     """
     user_id = str(user_id or '').strip()
     if not isinstance(frame, dict):
@@ -511,7 +635,7 @@ def post_result(user_id, frame):
     elif error not in FRAME_ERRORS:
         raise FrameInvalid("« error » hors contrat")
 
-    # Décodage HORS verrou (jusqu'à 16 Mio) : on ne bloque pas le registre.
+    # Décodage HORS verrou (jusqu'à 8 Mio) : on ne bloque pas le registre.
     body = b''
     headers = {}
     status = 502
@@ -520,14 +644,14 @@ def post_result(user_id, frame):
     if raw_b64 is not None:
         if not isinstance(raw_b64, str):
             raise FrameInvalid("« body_b64 » doit être une chaîne ou null")
-        if _b64_size(raw_b64) > MAX_FRAME_BYTES:
+        if _b64_size(raw_b64) > MAX_RESPONSE_BYTES:
             too_large = True
         else:
             try:
                 body = base64.b64decode(raw_b64)
             except (binascii.Error, ValueError):
                 raise FrameInvalid("« body_b64 » n'est pas du base64")
-            if len(body) > MAX_FRAME_BYTES:
+            if len(body) > MAX_RESPONSE_BYTES:
                 too_large = True
     if error is None and not too_large:
         raw_status = frame.get('status')

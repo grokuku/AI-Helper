@@ -7,24 +7,26 @@ serveur » : elle sert de REPLI (``app_settings.comfy_global_fallback=1`` par
 défaut) pour les utilisateurs qui n'ont rien configuré.
 
 La node « AIH Phone Canvas » du pack appaire un téléphone par QR code : le
-téléphone ouvre une PAGE de dessin (``aih/phone_draw_page.py``) puis renvoie un
-PNG (``POST /aih/draw/<jeton>``). Servie par le pack, cette page vit sur
-l'origine de ComfyUI — derrière Authentik, donc injoignable d'un téléphone en
-4G. Ce module expose le même service derrière AI-Helper (joignable de partout)
-en le RELAYANT au pack de l'utilisateur propriétaire du jeton :
+téléphone dessine dans l'APPLICATION AI-Helper Companion (onglet Dessin), qui
+ouvre la session (``GET /aih/draw/<jeton>/image``), se connecte
+(``POST /aih/draw/<jeton>/connect``) puis renvoie ses PNG
+(``POST /aih/draw/<jeton>``). Le pack n'expose plus de page web de dessin : le
+seul client est l'app native. Ce module expose le même service derrière
+AI-Helper (joignable de partout, y compris en 4G) en le RELAYANT au pack de
+l'utilisateur propriétaire du jeton :
 
     POST   /api/comfy/draw-links          → le PACK enregistre {token, expires}
     DELETE /api/comfy/draw-links/<jeton>  → le PACK jette le jeton (re-clic)
+    GET    /api/comfy/draw/<jeton>            → page d'INFORMATION (aucun appel au pack)
     GET    /api/comfy/draw/<jeton>/image      → {base}/aih/draw/<jeton>/image
     POST   /api/comfy/draw/<jeton>/connect    → {base}/aih/draw/<jeton>/connect
     POST   /api/comfy/draw/<jeton>            → {base}/aih/draw/<jeton> (multipart)
     GET    /api/comfy/draw/<jeton>/node-image/size?...  → {base}/aih/node-image/size
     GET    /api/comfy/node-image/size?...     → idem, config GLOBALE (compat)
 
-Le pack a SUPPRIMÉ sa page web de dessin (l'app native est le seul client) :
-``GET /api/comfy/draw/<jeton>`` (ci-dessous, conservée pour compatibilité) n'a
-plus de contrepartie côté pack — elle répond désormais 403 ``tunnel_denied``
-(chemin hors whitelist du tunnel) ou le 404 du pack en HTTP direct.
+``GET /api/comfy/draw/<jeton>`` est l'URL du QR code et du bouton « Copier le
+lien » : elle ne relaie RIEN — elle répond une page HTML courte (200) disant
+que le lien s'ouvre dans l'application AI-Helper Companion (onglet Dessin).
 
 La SONDE d'état de session de l'app (authentifiée, ``_login_required``) :
 
@@ -45,21 +47,21 @@ sortant et AI-Helper lui CONFIE les requêtes :
     GET  /api/comfy/tunnel/poll[?wait=25&pack_id=<id>]  → FRAME requête | 204
     POST /api/comfy/tunnel/result                       → 200 {"status":"ok"}
 
-``resolve_relay_target`` est LA résolution commune aux cinq routes relayées :
+``resolve_relay_target`` est LA résolution commune aux routes relayées :
 tunnel actif → exécution par le tunnel ; pas de tunnel, ou pas de réponse dans
 le délai → HTTP direct (``comfy_relays`` / config globale, comportement
 historique). Une URL ComfyUI configurée ici n'est donc plus qu'un REPLI : le
 dessin fonctionne avec le seul tunnel, sans aucun 412 ni 503.
 
-**Aucune authentification utilisateur sur les routes de dessin** : le JETON À
-USAGE UNIQUE (le pack pose son échéance ; elle est bornée ici à
-``draw_link_ttl_max_s()``, 24 h par défaut) EST la
-capacité — c'est le contrat du pack (``tests/test_no_password.py``) et le
-téléphone arrive par un QR code, hors de tout compte AI-Helper. Le jeton est
-RÉSOLU en ``user_id`` via ``comfy_draw_links`` (alimentée par le pack) ; un
-jeton inconnu ou expiré reçoit une réponse GÉNÉRIQUE (aucun oracle sur
-l'existence d'un utilisateur) et, si ``comfy_global_fallback=1``, retombe sur la
-config globale du serveur (comportement historique).
+**Aucune authentification utilisateur sur les routes de dessin** : le JETON DE
+SESSION de dessin (le pack pose son échéance ; elle est bornée ici à
+``draw_link_ttl_max_s()``, 24 h par défaut) EST la capacité — c'est le contrat
+du pack (``tests/test_no_password.py``) et le téléphone arrive par un QR code,
+hors de tout compte AI-Helper. Le jeton est RÉSOLU en ``user_id`` via
+``comfy_draw_links`` (alimentée par le pack) ; un jeton inconnu ou expiré reçoit
+une réponse GÉNÉRIQUE (aucun oracle sur l'existence d'un utilisateur). En
+relais, il n'a PAS de durée d'usage unique (la session du pack est multi-envoi) :
+seule son échéance le borne.
 
 Garde-fous :
 
@@ -116,22 +118,13 @@ TOKEN_LENGTH = 22
 #: Format STRICT du jeton : base64url, rien d'autre (aucun ``/``, ``..``, ``%``).
 TOKEN_RE = re.compile(rf'^[A-Za-z0-9_-]{{{TOKEN_LENGTH}}}$')
 
-#: En-têtes du pack relayés au téléphone (LISTE BLANCHE : rien d'autre ne sort).
-RELAYED_HEADERS = (
-    'Content-Security-Policy',
-    'Cache-Control',
-    'X-Robots-Tag',
-    'Referrer-Policy',
-    'X-Content-Type-Options',
-)
-
 #: Paramètres de résolution relayés vers ``/aih/node-image/size`` (liste blanche).
 SIZE_PARAMS = (
     'model_type', 'use_hd', 'megapixels', 'multiple_of', 'aspect_ratio', 'orientation',
 )
 
-#: Tailles maximales relues (défensif : les réelles sont de l'ordre du Kio).
-MAX_HTML_BYTES = 1_048_576
+#: Taille maximale d'une réponse JSON relue (défensif : les réelles sont de
+#: l'ordre du Kio).
 MAX_JSON_BYTES = 262_144
 #: Plafond d'une image de prévisualisation relayée (le pack borne à 2 Mio).
 MAX_PREVIEW_BYTES = 4 * 1024 * 1024
@@ -172,7 +165,7 @@ UPLOAD_TIMEOUT_S = 60.0
 
 #: Délais du TUNNEL INVERSE par nature de requête (secondes). Au-delà, le pack
 #: est considéré comme muet : repli sur le HTTP direct (s'il est configuré).
-TUNNEL_TIMEOUT_PAGE_S = 12.0
+TUNNEL_TIMEOUT_IMAGE_S = 12.0
 TUNNEL_TIMEOUT_JSON_S = 8.0
 TUNNEL_TIMEOUT_UPLOAD_S = 35.0
 
@@ -180,10 +173,6 @@ TUNNEL_TIMEOUT_UPLOAD_S = 35.0
 #: Tout le reste (redirection, 5xx…) devient un 502 générique : le texte d'une
 #: erreur interne du pack (chemins disque…) ne sort jamais vers l'extérieur.
 RELAYED_POST_STATUSES = (200, 400, 404, 410, 413)
-
-#: Statuts de ``GET /aih/draw/{jeton}`` relayés tels quels (page et pages
-#: d'erreur du pack : introuvable 404, expirée/déjà utilisée 410).
-RELAYED_GET_STATUSES = (200, 404, 410)
 
 #: Statuts de ``GET /aih/draw/{jeton}/image`` relayés tels quels : 200 (PNG de
 #: l'image courante), 204 (aucune image : canvas vierge), 404 (jeton inconnu),
@@ -196,9 +185,11 @@ RELAYED_CONNECT_STATUSES = (200, 404, 410)
 #: Statuts de ``GET /aih/draw-session/{jeton}`` (sonde, LECTURE SEULE).
 RELAYED_SESSION_STATUSES = (200, 404)
 
-#: Plafond de l'image de session relayée (``GET …/image``) : le pack borne déjà
-#: la sienne, on refuse au-delà plutôt que de relayer un corps arbitraire.
-MAX_DRAW_IMAGE_BYTES = 4 * 1024 * 1024
+#: Plafond de l'image de session relayée (``GET …/image``) : ALIGNÉ sur le
+#: plafond de RÉPONSE du tunnel (8 Mio, comme le pack) — une image de node en
+#: 2048² dépasse 4 Mio, et un plafond plus bas fermait le canvas en relais alors
+#: que le mode direct fonctionnait.
+MAX_DRAW_IMAGE_BYTES = 8 * 1024 * 1024
 
 #: Types d'image acceptés pour l'image de session (liste blanche).
 DRAW_IMAGE_MIMES = ('image/png',)
@@ -225,7 +216,7 @@ def redact(text, *secrets_):
     return out
 
 
-#: Chemin du relais dont le jeton (capacité à usage unique) est masqué au log.
+#: Chemin du relais dont le jeton (capacité de session) est masqué au log.
 #: Le motif couvre les SOUS-CHEMINS (``/api/comfy/draw/<jeton>/node-image/size``,
 #: ``/api/comfy/draw/<jeton>/image``, ``/api/comfy/draw/<jeton>/connect``) et la
 #: gestion des jetons (``/api/comfy/draw-links/<jeton>``,
@@ -630,7 +621,17 @@ REASON_PAYLOAD_TOO_LARGE = 'payload_too_large'
 REASON_TUNNEL_TIMEOUT = 'tunnel_timeout'
 REASON_TUNNEL_BUSY = 'tunnel_busy'
 REASON_TUNNEL_DENIED = 'tunnel_denied'
-REASON_TUNNEL_BODY_TOO_LARGE = 'tunnel_body_too_large'
+#: La REQUÊTE dépasse le plafond du tunnel (12 Mio d'octets décodés, miroir du
+#: plafond base64 du pack) — refusée ICI, avant le pack.
+REASON_TUNNEL_REQUEST_TOO_LARGE = 'tunnel_request_too_large'
+#: La RÉPONSE du pack dépasse le plafond du tunnel (8 Mio d'octets décodés).
+REASON_TUNNEL_RESPONSE_TOO_LARGE = 'tunnel_response_too_large'
+#: Aucun pack n'écoute le tunnel (aucun tunnel enregistré, ou plus aucun
+#: long-poll en attente).
+REASON_TUNNEL_INACTIVE = 'tunnel_inactive'
+#: Le pack a DÉCLARÉ ne pas avoir pu ouvrir le tunnel (clé API / URL du serveur
+#: AI-Helper absente côté pack, ou serveur local ComfyUI introuvable).
+REASON_TUNNEL_NOT_STARTED = 'tunnel_not_started'
 
 #: Message ACTIONNABLE renvoyé (et affiché TEL QUEL par l'app compagnon) quand
 #: l'URL du pack enregistrée pour le compte est refusée par la politique
@@ -643,6 +644,83 @@ HOST_FORBIDDEN_MESSAGE = (
     "ou demandez à l'admin d'autoriser les hôtes privés "
     "(réglage comfy_allow_private_hosts)."
 )
+
+#: Messages ACTIONNABLES du tunnel (aucun repli HTTP disponible). Le texte part
+#: TEL QUEL dans le corps ``{"error"}`` : l'app compagnon l'affiche mot pour mot
+#: (« Envoi refusé : … (HTTP 504) »). Le motif machine (``X-AIH-Reason``) dit la
+#: même chose en une clé stable.
+TUNNEL_INACTIVE_MESSAGE = (
+    "Le pack ComfyUI n'est pas branché au tunnel AI-Helper : aucun pack n'écoute "
+    "le tunnel pour ce compte. Ouvrez la node « Dessiner sur le téléphone » "
+    "(c'est la création de la session qui ouvre le tunnel), vérifiez que ComfyUI "
+    "tourne, puis relancez le QR code."
+)
+
+TUNNEL_NOT_STARTED_MESSAGE = (
+    "Le pack ComfyUI n'a pas pu ouvrir le tunnel vers AI-Helper : renseignez "
+    "l'URL du serveur et la clé API dans Paramètres ▸ AIH · Compte du pack, "
+    "vérifiez que ComfyUI tourne, puis relancez le QR code."
+)
+
+TUNNEL_TIMEOUT_MESSAGE = (
+    "Le pack ComfyUI n'a pas répondu à temps par le tunnel AI-Helper : "
+    "réessayez dans un instant (si cela dure, vérifiez que ComfyUI tourne "
+    "et relancez le QR code)."
+)
+
+
+def _tunnel_diagnosis(user_id):
+    """``(motif, message)`` quand le tunnel n'a rien rendu et qu'aucun repli HTTP n'existe.
+
+    Le tunnel peut manquer de TROIS façons très différentes, et l'appelant doit
+    le dire :
+
+      * le pack a DÉCLARÉ ne pas avoir pu ouvrir le tunnel (``pack_ready=False``
+        dans ``POST /api/comfy/draw-links``) → ``tunnel_not_started`` : il faut
+        renseigner les credentials AI-Helper du pack ;
+      * aucun tunnel enregistré, ou plus aucun long-poll en attente
+        (``active`` faux ou ``polling`` faux, ``last_miss='no_poller'``) →
+        ``tunnel_inactive`` : le pack n'écoute pas le tunnel (ComfyUI arrêté,
+        node non relancée) ;
+      * un pack écoute mais n'a pas rendu son résultat dans le délai
+        (``last_miss='timeout'``) → ``tunnel_timeout``.
+
+    Returns:
+        tuple[str, str]: ``(reason, message)`` — ``message`` est destiné à
+        l'utilisateur (corps ``error``), ``reason`` à l'en-tête ``X-AIH-Reason``.
+    """
+    state = tunnel_comfy.tunnel_status(user_id) if user_id else {}
+    if state.get('pack_ready') is False:
+        return REASON_TUNNEL_NOT_STARTED, TUNNEL_NOT_STARTED_MESSAGE
+    if state.get('last_miss') == 'timeout' \
+            or (state.get('active') and state.get('polling')):
+        return REASON_TUNNEL_TIMEOUT, TUNNEL_TIMEOUT_MESSAGE
+    return REASON_TUNNEL_INACTIVE, TUNNEL_INACTIVE_MESSAGE
+
+
+def _no_relay_target_response(target):
+    """Réponse quand NI tunnel NI URL HTTP n'est exploitable, AVANT tout appel.
+
+    Args:
+        target (dict): résultat de :func:`resolve_relay_target`.
+
+    Returns:
+        flask.Response | None: la réponse actionnable JSON (504
+            ``tunnel_not_started`` ou ``tunnel_inactive``) quand le pack a PARLÉ
+            de son tunnel ; ``None`` quand rien n'a jamais été déclaré —
+            l'appelant garde alors le comportement historique (503 « relais non
+            configuré » ou 404 générique).
+    """
+    user_id = target.get('user_id')
+    state = tunnel_comfy.tunnel_status(user_id) if user_id else {}
+    if state.get('pack_ready') is False:
+        reason, message = REASON_TUNNEL_NOT_STARTED, TUNNEL_NOT_STARTED_MESSAGE
+    elif state.get('active') or state.get('pack_ready') is True:
+        reason, message = REASON_TUNNEL_INACTIVE, TUNNEL_INACTIVE_MESSAGE
+    else:
+        return None
+    logger.warning("[comfy] relais : %s", reason)
+    return _json_error(message, 504, reason)
 
 
 def _hard_headers(reason=None):
@@ -730,16 +808,6 @@ def _auth_headers(mcp_token):
     return headers
 
 
-def _relay_headers(upstream_headers):
-    """En-têtes du pack à relayer (liste blanche stricte)."""
-    out = {}
-    for name in RELAYED_HEADERS:
-        value = upstream_headers.get(name)
-        if value:
-            out[name] = value
-    return out
-
-
 # ── Tunnel inverse (le pack exécute, AI-Helper confie) ─────────────────
 
 class _TunnelRefused(Exception):
@@ -799,8 +867,8 @@ def _tunnel_forward(user_id, method, path, timeout, query=None, headers=None,
     except tunnel_comfy.FrameTooLarge:
         logger.warning("[comfy] tunnel : corps de requête au-delà du plafond")
         raise _TunnelRefused(
-            "Le corps de la requête dépasse le plafond du tunnel (16 Mio).",
-            413, REASON_TUNNEL_BODY_TOO_LARGE)
+            "Le corps de la requête dépasse le plafond du tunnel (12 Mio).",
+            413, REASON_TUNNEL_REQUEST_TOO_LARGE)
     except tunnel_comfy.FrameInvalid:
         logger.warning("[comfy] tunnel : requête hors contrat")
         raise _TunnelRefused("Requête hors contrat du tunnel.", 400, REASON_BAD_REQUEST)
@@ -810,10 +878,12 @@ def _tunnel_forward(user_id, method, path, timeout, query=None, headers=None,
         raise _TunnelRefused(
             "Le pack ComfyUI a refusé la requête.", 403, REASON_TUNNEL_DENIED)
     if result.error == 'too_large':
+        # La requête est DÉJÀ bornée à 12 Mio (ce que le pack accepte) : un
+        # ``too_large`` renvoyé par le pack ne peut venir que de la RÉPONSE.
         logger.warning("[comfy] tunnel : réponse du pack au-delà du plafond")
         raise _TunnelRefused(
-            "La réponse du pack ComfyUI dépasse le plafond du tunnel (16 Mio).",
-            413, REASON_TUNNEL_BODY_TOO_LARGE)
+            "La réponse du pack ComfyUI dépasse le plafond du tunnel (8 Mio).",
+            413, REASON_TUNNEL_RESPONSE_TOO_LARGE)
     if result.error == 'local_timeout':
         logger.warning("[comfy] tunnel : le pack n'a pas répondu à temps")
         raise _TunnelRefused(
@@ -825,7 +895,7 @@ def _tunnel_forward(user_id, method, path, timeout, query=None, headers=None,
 # ── Utilitaires des routes jeton (image / connect / session) ──────────
 
 def _draw_pack_call(target, method, pack_path, timeout, label, query=None,
-                    headers=None, body=None):
+                    headers=None, body=None, token=None):
     """Appelle le pack du PROPRIÉTAIRE du jeton : tunnel d'abord, HTTP direct sinon.
 
     Args:
@@ -838,6 +908,8 @@ def _draw_pack_call(target, method, pack_path, timeout, label, query=None,
         query (dict | None): paramètres (liste blanche de l'appelant).
         headers (dict | None): en-têtes à transmettre (``Content-Type`` seul).
         body (bytes | None): corps binaire éventuel.
+        token (str | None): jeton de dessin présent dans ``pack_path`` — masqué
+            dans les logs (une exception réseau cite l'URL complète).
 
     Returns:
         tuple: ``(payload, error)``. ``payload`` vaut ``(status, headers,
@@ -856,9 +928,9 @@ def _draw_pack_call(target, method, pack_path, timeout, label, query=None,
             logger.warning("[comfy] %s : %s", label, exc.reason)
             return None, _json_error(exc.message, exc.status, exc.reason)
         if payload is None and (not base or target['host_error']):
-            return None, _json_error(
-                "Le serveur ComfyUI n'a pas répondu à temps.", 504,
-                REASON_TUNNEL_TIMEOUT)
+            reason, message = _tunnel_diagnosis(target.get('user_id'))
+            logger.warning("[comfy] %s : %s", label, reason)
+            return None, _json_error(message, 504, reason)
 
     if payload is None:
         host_err = runtime_host_error(base, source)
@@ -892,7 +964,7 @@ def _draw_pack_call(target, method, pack_path, timeout, label, query=None,
                 REASON_PACK_TIMEOUT)
         except requests.RequestException as exc:
             logger.warning("[comfy] %s : %s", label,
-                           redact(str(exc), mcp_token))
+                           redact(str(exc), mcp_token, token))
             return None, _json_error(
                 "Le serveur ComfyUI est injoignable.", 502,
                 REASON_PACK_UNREACHABLE)
@@ -928,108 +1000,66 @@ def _draw_json_response(status, content, mcp_token):
 
 # ── Routes relais (AUCUNE authentification : le jeton est la capacité) ──
 
-@app.route('/api/comfy/draw/<token>', methods=['GET'])
-def comfy_draw_page(token):
-    """Page de dessin du téléphone, relayée depuis le pack du PROPRIÉTAIRE du jeton.
+#: Phrase de la page d'INFORMATION servie par ``GET /api/comfy/draw/<jeton>``.
+DRAW_LINK_INFO_FR = (
+    "Ce lien de dessin s'ouvre dans l'application AI-Helper Companion "
+    "(onglet Dessin)."
+)
+DRAW_LINK_INFO_EN = (
+    "This drawing link opens in the AI-Helper Companion app (Drawing tab)."
+)
 
-    Le ``<jeton>`` est validé AVANT tout appel sortant, puis résolu en
-    ``user_id`` via ``comfy_draw_links`` (purge paresseuse des expirés) : l'URL
-    cible et le jeton MCP sont ceux de CET utilisateur (jamais une valeur venue
-    du client). Les en-têtes durcis du pack (CSP, ``no-store``, ``noindex``…)
-    sont relayés.
 
-    Le TUNNEL INVERSE est tenté d'abord (si le pack de ce propriétaire est
-    connecté) : c'est le seul moyen de servir un pack qu'AI-Helper ne peut pas
-    joindre. Le HTTP direct reste le repli (config ``comfy_relays`` / globale).
+def _draw_link_info_page(lang='fr'):
+    """Page HTML courte du lien de dessin (AUCUN appel au pack).
+
+    Args:
+        lang (str): ``'en'`` pour la phrase anglaise, ``'fr'`` sinon.
 
     Returns:
-        flask.Response: la page HTML du pack (ou sa page 404/410), ou une page
-            d'erreur du relais (400 jeton invalide, 403 ``host_forbidden``,
-            404 générique ``token_unknown``, 502/504 pack muet, 503 pack non
-            configuré, 503 ``tunnel_busy``, 504 ``tunnel_timeout``). Le MOTIF de
-            l'erreur du relais part aussi dans l'en-tête ``X-AIH-Reason``
-            (``REASON_*``) : le compagnon l'affiche tel quel au lieu d'un code
-            HTTP brut.
+        flask.Response: 200 HTML (``no-store``) — le dessin vit dans l'app.
+    """
+    message = DRAW_LINK_INFO_EN if lang == 'en' else DRAW_LINK_INFO_FR
+    title = 'AI-Helper · Drawing' if lang == 'en' else 'AI-Helper · Dessin'
+    body = (
+        f'<!doctype html><html lang="{escape(lang)}"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f'<title>{escape(title)}</title></head><body>'
+        f'<h1>{escape(title)}</h1><p>{escape(message)}</p></body></html>'
+    )
+    response = Response(body, status=200, content_type='text/html; charset=utf-8')
+    for name, value in _hard_headers().items():
+        response.headers[name] = value
+    return response
+
+
+@app.route('/api/comfy/draw/<token>', methods=['GET'])
+def comfy_draw_page(token):
+    """Page d'INFORMATION du lien de dessin (le dessin vit dans l'APP native).
+
+    Le pack n'expose plus de page web de dessin : le téléphone dessine dans
+    l'application AI-Helper Companion (onglet Dessin). Cette URL — celle du QR
+    code et du bouton « Copier le lien » — ne relaie donc RIEN : elle répond
+    une page HTML courte (200, ``no-store``) qui le dit, SANS aucun appel au
+    pack (ni tunnel, ni HTTP direct).
+
+    Le jeton est résolu via ``comfy_draw_links`` (purge paresseuse des expirés) :
+    un jeton inconnu/expiré, ou un compte sans configuration exploitable ni
+    repli, reçoit la réponse GÉNÉRIQUE 404 ``token_unknown`` (aucun oracle).
+
+    Returns:
+        flask.Response: 200 page d'information HTML ; 400 ``token_invalid``
+            (jeton malformé, avant toute lecture) ; 404 générique
+            ``token_unknown``. Le motif part dans l'en-tête ``X-AIH-Reason``.
     """
     if not _token_is_valid(token):
         return _html_error("Lien de dessin invalide.", 400, REASON_TOKEN_INVALID)
 
-    lang = 'en' if str(request.args.get('l') or '').strip().lower().startswith('en') else 'fr'
     target = resolve_relay_target(token=token)
-    base, mcp_token, source = target['base'], target['mcp_token'], target['source']
-    if not base and not target['tunnel']:
-        if comfy_global_fallback_enabled():
-            return _html_error(
-                "Le relais de dessin n'est pas configuré sur ce serveur "
-                "(réglage « URL du pack ComfyUI » / comfy_base_url).",
-                503, REASON_RELAY_NOT_CONFIGURED)
-        # Jeton inconnu/expiré ET aucun repli global : réponse GÉNÉRIQUE.
+    if not target['user_id'] or (not target['base'] and not target['tunnel']):
         return _unknown_token_page()
-
-    payload = None
-    if target['tunnel']:
-        try:
-            payload = _tunnel_forward(
-                target['user_id'], 'GET', '/aih/draw/' + token,
-                TUNNEL_TIMEOUT_PAGE_S, query={'l': lang})
-        except _TunnelRefused as exc:
-            logger.warning("[comfy] page de dessin : %s", exc.reason)
-            return _html_error(exc.message, exc.status, exc.reason)
-        if payload is None and (not base or target['host_error']):
-            # Tunnel muet ET aucun repli HTTP possible : on le dit clairement.
-            return _html_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
-                               REASON_TUNNEL_TIMEOUT)
-
-    if payload is None:
-        host_err = runtime_host_error(base, source)
-        if host_err:
-            logger.warning("[comfy] page de dessin : %s", host_err)
-            return _html_error(
-                HOST_FORBIDDEN_MESSAGE, 403, REASON_HOST_FORBIDDEN)
-        try:
-            upstream = requests.get(
-                base + '/aih/draw/' + token,
-                params={'l': lang},
-                headers=_auth_headers(mcp_token),
-                timeout=(CONNECT_TIMEOUT_S, READ_TIMEOUT_S),
-                allow_redirects=False,
-            )
-        except requests.Timeout:
-            logger.warning("[comfy] page de dessin : délai dépassé côté pack")
-            return _html_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
-                               REASON_PACK_TIMEOUT)
-        except requests.RequestException as exc:
-            logger.warning("[comfy] page de dessin : %s", redact(str(exc), mcp_token, token))
-            return _html_error("Le serveur ComfyUI est injoignable.", 502,
-                               REASON_PACK_UNREACHABLE)
-        payload = (int(upstream.status_code), upstream.headers, upstream.content)
-
-    status, headers, content = payload
-    if 300 <= status < 400:
-        # Un vhost protégé (Authentik) répond par une redirection vers sa page
-        # de connexion : la relayer enverrait le téléphone se connecter.
-        logger.warning("[comfy] page de dessin : redirection HTTP %d du pack", status)
-        return _html_error(
-            "Le serveur ComfyUI a répondu par une redirection "
-            "(hôte protégé par un portail de connexion ?).", 502, REASON_PACK_REDIRECT)
-    if status not in RELAYED_GET_STATUSES:
-        logger.warning("[comfy] page de dessin : statut inattendu %d du pack", status)
-        return _html_error(
-            f"R\u00e9ponse inattendue du serveur ComfyUI (HTTP {status}).", 502,
-            REASON_PACK_STATUS)
-    if len(content or b'') > MAX_HTML_BYTES:
-        return _html_error("La page renvoyée par ComfyUI est trop volumineuse.", 502,
-                           REASON_PACK_TOO_LARGE)
-
-    response = Response(content, status=status,
-                        content_type='text/html; charset=utf-8')
-    for name, value in _relay_headers(headers).items():
-        response.headers[name] = value
-    # Le jeton de la page est à USAGE UNIQUE : jamais de cache, quoi que dise
-    # l'amont.
-    response.headers['Cache-Control'] = 'no-store'
-    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
-    return response
+    lang = 'en' if str(request.args.get('l') or '').strip().lower().startswith('en') else 'fr'
+    return _draw_link_info_page(lang)
 
 
 @app.route('/api/comfy/draw/<token>', methods=['POST'])
@@ -1039,7 +1069,8 @@ def comfy_draw_post(token):
     Le corps multipart (champ ``data`` + les 6 réglages de résolution) et son
     ``Content-Type`` (frontière comprise) sont transmis VERBATIM : le relais ne
     réécrit rien. Le code et le JSON du pack (200/400/404/410/413) sont rendus
-    tels quels ; l'usage unique (410 au 2e envoi) reste donc la règle.
+    tels quels. La session du pack est MULTI-ENVOI (son compteur ``uploads``
+    s'incrémente à chaque image) ; seul un jeton expiré côté pack répond 410.
 
     Returns:
         flask.Response: le JSON du pack, ou ``{error}`` du relais
@@ -1052,6 +1083,9 @@ def comfy_draw_post(token):
     target = resolve_relay_target(token=token)
     base, mcp_token, source = target['base'], target['mcp_token'], target['source']
     if not base and not target['tunnel']:
+        diagnostic = _no_relay_target_response(target)
+        if diagnostic is not None:
+            return diagnostic
         if comfy_global_fallback_enabled():
             return _json_error(
                 "Le relais de dessin n'est pas configuré sur ce serveur "
@@ -1084,8 +1118,9 @@ def comfy_draw_post(token):
             logger.warning("[comfy] envoi du dessin : %s", exc.reason)
             return _json_error(exc.message, exc.status, exc.reason)
         if payload is None and (not base or target['host_error']):
-            return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
-                               REASON_TUNNEL_TIMEOUT)
+            reason, message = _tunnel_diagnosis(target.get('user_id'))
+            logger.warning("[comfy] envoi du dessin : %s", reason)
+            return _json_error(message, 504, reason)
 
     if payload is None:
         host_err = runtime_host_error(base, source)
@@ -1156,12 +1191,14 @@ def comfy_draw_image(token):
     inverse prioritaire, HTTP direct en repli.
 
     Returns:
-        flask.Response: ``200`` + l'image (``image/png``, ``no-store``) ; ``204``
-            sans corps (aucune image : canvas vierge) ; ``404``/``410`` JSON du
-            pack (jeton inconnu / session expirée) ; ou ``{error}`` du relais
-            (400 jeton invalide, 403 ``host_forbidden``/``tunnel_denied``,
-            502/504 pack muet, 503 pack non configuré, 503 ``tunnel_busy``,
-            504 ``tunnel_timeout``).
+        flask.Response: ``200`` + l'image (``image/png``, ``no-store``, plafond
+            :data:`MAX_DRAW_IMAGE_BYTES` = 8 Mio) ; ``204`` sans corps (aucune
+            image : canvas vierge) ; ``404``/``410`` JSON du pack (jeton inconnu
+            / session expirée) ; ou ``{error}`` du relais (400 jeton invalide,
+            403 ``host_forbidden``/``tunnel_denied``, 502 ``pack_too_large`` /
+            ``pack_status``, 502/504 pack muet, 503 pack non configuré, 503
+            ``tunnel_busy``, 504 ``tunnel_timeout`` / ``tunnel_inactive`` /
+            ``tunnel_not_started``, 413 ``tunnel_response_too_large``).
     """
     if not _token_is_valid(token):
         return _json_error("Lien de dessin invalide.", 400, REASON_TOKEN_INVALID)
@@ -1169,6 +1206,9 @@ def comfy_draw_image(token):
     target = resolve_relay_target(token=token)
     base, mcp_token = target['base'], target['mcp_token']
     if not base and not target['tunnel']:
+        diagnostic = _no_relay_target_response(target)
+        if diagnostic is not None:
+            return diagnostic
         if comfy_global_fallback_enabled():
             return _json_error(
                 "Le relais de dessin n'est pas configuré sur ce serveur "
@@ -1177,8 +1217,8 @@ def comfy_draw_image(token):
         return _unknown_token_json()
 
     payload, error = _draw_pack_call(
-        target, 'GET', '/aih/draw/' + token + '/image', TUNNEL_TIMEOUT_PAGE_S,
-        "image de session")
+        target, 'GET', '/aih/draw/' + token + '/image', TUNNEL_TIMEOUT_IMAGE_S,
+        "image de session", token=token)
     if error is not None:
         return error
 
@@ -1208,8 +1248,12 @@ def comfy_draw_image(token):
     if not octets:
         return _json_error("Image de session vide.", 502, REASON_PACK_STATUS)
     if len(octets) > MAX_DRAW_IMAGE_BYTES:
-        return _json_error("Image de session trop volumineuse.", 502,
-                           REASON_PACK_TOO_LARGE)
+        logger.warning("[comfy] image de session : %d octets > plafond %d",
+                       len(octets), MAX_DRAW_IMAGE_BYTES)
+        return _json_error(
+            "L'image de session renvoyée par le pack ComfyUI dépasse la taille "
+            "maximale relayée (" + str(MAX_DRAW_IMAGE_BYTES // (1024 * 1024)) +
+            " Mio).", 502, REASON_PACK_TOO_LARGE)
 
     mime = str(headers.get('Content-Type') or '').split(';')[0].strip().lower()
     if mime not in DRAW_IMAGE_MIMES:
@@ -1243,6 +1287,9 @@ def comfy_draw_connect(token):
     target = resolve_relay_target(token=token)
     base, mcp_token = target['base'], target['mcp_token']
     if not base and not target['tunnel']:
+        diagnostic = _no_relay_target_response(target)
+        if diagnostic is not None:
+            return diagnostic
         if comfy_global_fallback_enabled():
             return _json_error(
                 "Le relais de dessin n'est pas configuré sur ce serveur "
@@ -1252,7 +1299,7 @@ def comfy_draw_connect(token):
 
     payload, error = _draw_pack_call(
         target, 'POST', '/aih/draw/' + token + '/connect', TUNNEL_TIMEOUT_JSON_S,
-        "connexion du dessin")
+        "connexion du dessin", token=token)
     if error is not None:
         return error
 
@@ -1295,6 +1342,9 @@ def comfy_draw_session(token):
     target = resolve_relay_target(token=token)
     base, mcp_token = target['base'], target['mcp_token']
     if not base and not target['tunnel']:
+        diagnostic = _no_relay_target_response(target)
+        if diagnostic is not None:
+            return diagnostic
         if comfy_global_fallback_enabled():
             return _json_error(
                 "Le relais de dessin n'est pas configuré sur ce serveur "
@@ -1304,7 +1354,7 @@ def comfy_draw_session(token):
 
     payload, error = _draw_pack_call(
         target, 'GET', '/aih/draw-session/' + token, TUNNEL_TIMEOUT_JSON_S,
-        "état de session")
+        "état de session", token=token)
     if error is not None:
         return error
 
@@ -1318,15 +1368,15 @@ def comfy_draw_session(token):
 
 @app.route('/api/comfy/node-image/size', methods=['GET'])
 def comfy_node_image_size():
-    """Résolution cible demandée par la page de dessin, relayée au pack GLOBAL.
+    """Résolution cible relayée au pack GLOBAL (route historique, compat).
 
     Route HISTORIQUE (compatibilité) : elle utilise la configuration globale du
-    serveur. La page de dessin relayée par jeton utilise désormais la sous-route
+    serveur. L'app de dessin relayée par jeton utilise désormais la sous-route
     ``/api/comfy/draw/<jeton>/node-image/size`` (pack de l'utilisateur
     propriétaire du jeton).
 
-    La page de dessin interroge ``/aih/node-image/size`` à chaque changement de
-    réglage (SOURCE UNIQUE de la formule : le pack). Relayée ici, la même page
+    L'app interroge ``/aih/node-image/size`` à chaque changement de réglage
+    (SOURCE UNIQUE de la formule : le pack). Relayée ici, la même requête
     fonctionne à l'identique derrière AI-Helper. Seuls les 6 réglages de
     résolution sont transmis (liste blanche) : cette route ne relaie rien
     d'autre.
@@ -1343,15 +1393,73 @@ def comfy_node_image_size():
     return _node_image_size_response(base, mcp_token)
 
 
+def _has_size_params():
+    """Vrai si la requête porte AU MOINS un des 6 réglages de résolution."""
+    return any(str(request.args.get(name) or '').strip() for name in SIZE_PARAMS)
+
+
+def _session_size_params(target, token):
+    """Les 6 réglages de résolution de la SESSION du jeton (``{}`` si inconnus).
+
+    L'app native demande la résolution cible SANS paramètres (elle n'a que le
+    jeton) : sans ce préremplissage, le pack retomberait sur les VALEURS PAR
+    DÉFAUT de ses widgets, qui ne sont pas forcément celles de la session. On
+    interroge donc ``GET /aih/draw-session/<jeton>`` (champ ``settings``) et on
+    transmet les 6 valeurs à ``/aih/node-image/size``. Toute indisponibilité
+    (pack muet, 404, JSON illisible) rend ``{}`` : la requête part alors avec
+    les 6 clés vides, comportement historique.
+
+    Args:
+        target (dict): cible du relais (tunnel prioritaire, HTTP direct sinon).
+        token (str): jeton de dessin (capacité de la session).
+
+    Returns:
+        dict[str, str]: les 6 clés de :data:`SIZE_PARAMS` (chaînes), ``{}`` si
+            aucune information n'a pu être lue.
+    """
+    if not token or not _token_is_valid(token):
+        return {}
+    payload, error = _draw_pack_call(
+        target, 'GET', '/aih/draw-session/' + token, TUNNEL_TIMEOUT_JSON_S,
+        "réglages de session", token=token)
+    if error is not None or not payload:
+        return {}
+    status, _headers, content = payload
+    if status != 200 or len(content or b'') > MAX_JSON_BYTES:
+        return {}
+    try:
+        data = json.loads(redact((content or b'').decode('utf-8', 'replace'),
+                                 target.get('mcp_token')))
+    except ValueError:
+        return {}
+    settings = data.get('settings') if isinstance(data, dict) else None
+    if not isinstance(settings, dict):
+        return {}
+    out = {}
+    for name in SIZE_PARAMS:
+        value = settings.get(name)
+        if isinstance(value, bool):
+            out[name] = 'true' if value else 'false'
+        elif value is None or isinstance(value, (dict, list)):
+            out[name] = ''
+        else:
+            out[name] = str(value)
+    return out
+
+
 @app.route('/api/comfy/draw/<token>/node-image/size', methods=['GET'])
 def comfy_draw_node_image_size(token):
     """Idem, mais pour le pack de l'utilisateur PROPRIÉTAIRE du jeton.
 
-    La page de dessin (``GET /api/comfy/draw/<jeton>``) est servie par le pack
-    de cet utilisateur : sa sous-route ``node-image/size`` doit donc interroger
-    LE MÊME pack, avec SON jeton MCP. Jeton inconnu/expiré : réponse générique
+    L'app de dessin relayée par jeton doit interroger LE MÊME pack que celui qui
+    sert le jeton, avec SON jeton MCP. Jeton inconnu/expiré : réponse générique
     (``X-AIH-Reason: token_unknown``) ou repli sur la config globale si
     ``comfy_global_fallback=1``.
+
+    Requête SANS aucun des 6 réglages (cas de l'app native en relais) : les 6
+    valeurs sont d'abord lues dans la SESSION du jeton (voir
+    :func:`_session_size_params`) pour que la cible soit celle de la session et
+    non les valeurs par défaut des widgets du pack.
 
     Returns:
         flask.Response: le JSON du pack (``{width, height}``), ou ``{error}``.
@@ -1362,18 +1470,25 @@ def comfy_draw_node_image_size(token):
     target = resolve_relay_target(token=token)
     base, mcp_token, source = target['base'], target['mcp_token'], target['source']
     if not base and not target['tunnel']:
+        diagnostic = _no_relay_target_response(target)
+        if diagnostic is not None:
+            return diagnostic
         if comfy_global_fallback_enabled():
             return _json_error(
                 "Le relais de dessin n'est pas configuré sur ce serveur "
                 "(réglage « URL du pack ComfyUI » / comfy_base_url).",
                 503, REASON_RELAY_NOT_CONFIGURED)
         return _unknown_token_json()
+    params = None
+    if not _has_size_params():
+        params = _session_size_params(target, token) or None
     return _node_image_size_response(
         base, mcp_token, tunnel_user_id=target['user_id'] if target['tunnel'] else None,
-        source=source)
+        source=source, host_error=target['host_error'], params=params)
 
 
-def _node_image_size_response(base, mcp_token, tunnel_user_id=None, source='global'):
+def _node_image_size_response(base, mcp_token, tunnel_user_id=None, source='global',
+                              host_error='', params=None):
     """Relaie ``GET {base}/aih/node-image/size`` (liste blanche de paramètres).
 
     Args:
@@ -1383,8 +1498,14 @@ def _node_image_size_response(base, mcp_token, tunnel_user_id=None, source='glob
         tunnel_user_id (str | None): si fourni, le TUNNEL INVERSE de cet
             utilisateur est tenté EN PREMIER.
         source (str): provenance de ``base`` (``user`` → URL revalidée anti-SSRF).
+        host_error (str): motif de refus anti-SSRF de l'URL utilisateur — non
+            vide quand AUCUN repli HTTP n'est exploitable (le tunnel reste alors
+            la seule voie).
+        params (dict | None): les 6 réglages à transmettre ; ``None`` ⇒ lus dans
+            la query de la requête (comportement historique).
     """
-    params = {name: str(request.args.get(name) or '') for name in SIZE_PARAMS}
+    if params is None:
+        params = {name: str(request.args.get(name) or '') for name in SIZE_PARAMS}
 
     payload = None
     if tunnel_user_id:
@@ -1394,9 +1515,10 @@ def _node_image_size_response(base, mcp_token, tunnel_user_id=None, source='glob
         except _TunnelRefused as exc:
             logger.warning("[comfy] résolution cible : %s", exc.reason)
             return _json_error(exc.message, exc.status, exc.reason)
-        if payload is None and (not base or target['host_error']):
-            return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
-                               REASON_TUNNEL_TIMEOUT)
+        if payload is None and (not base or host_error):
+            reason, message = _tunnel_diagnosis(tunnel_user_id)
+            logger.warning("[comfy] résolution cible : %s", reason)
+            return _json_error(message, 504, reason)
 
     if payload is None:
         host_err = runtime_host_error(base, source)
@@ -1448,7 +1570,7 @@ def _node_image_size_response(base, mcp_token, tunnel_user_id=None, source='glob
 def comfy_draw_link_create():
     """Enregistre un jeton de dessin pour l'utilisateur authentifié (le PACK).
 
-    Contrat partagé avec le pack ComfyUI (``aih/phone_draw_page`` /
+    Contrat partagé avec le pack ComfyUI (``aih/draw_relay.py`` /
     ``aih/routes.py``) : ``Authorization: Bearer <clé API de l'utilisateur>``
     (le Bearer de l'app fonctionne aussi), corps ``{"token": …, "expires": …}``,
     réponse ``{"status": "ok", "expires_at": <epoch>}``. Le pack appelle cette
@@ -1462,7 +1584,12 @@ def comfy_draw_link_create():
     s'il déclare ``"tunnel": true`` (champ additif) : le pack s'engage alors à
     ouvrir le TUNNEL INVERSE, aucune URL ComfyUI n'est requise et le 412 est
     levé. ``"pack_id"`` (additif, optionnel) est conservé dans
-    ``comfy_draw_links`` (info UI/debug, jamais un secret).
+    ``comfy_draw_links`` (info UI/debug, jamais un secret). ``"tunnel_ready"``
+    (additif, optionnel) dit si le pack a RÉELLEMENT pu ouvrir sa boucle de
+    long-poll, et ``"tunnel_reason"`` le code court du motif quand il ne l'a
+    pas pu (``no_api_key``, ``no_loopback``…) : le relais répond alors
+    ``tunnel_not_started`` au lieu d'un 504 muet. Cet état d'EXÉCUTION vit en
+    mémoire (``tunnel_comfy.note_pack_state``), jamais en base.
 
     UPSERT : un jeton déjà connu voit sa DATE d'expiration mise à jour, jamais
     son propriétaire (pas de détournement de jeton).
@@ -1518,6 +1645,11 @@ def comfy_draw_link_create():
             412, REASON_USER_NOT_CONFIGURED)
 
     pack_id = tunnel_comfy.clean_pack_id(data.get('pack_id'))
+    # État du tunnel DÉCLARÉ par le pack : un booléen absent (pack plus ancien)
+    # ne dit rien → on n'écrase pas un état connu.
+    raw_ready = data.get('tunnel_ready')
+    if isinstance(raw_ready, bool):
+        tunnel_comfy.note_pack_state(g.user_id, raw_ready, data.get('tunnel_reason'))
     conn = get_db()
     try:
         _purge_expired_links(conn, now)
@@ -1567,7 +1699,7 @@ def comfy_draw_link_delete(token):
 def comfy_tunnel_poll():
     """LONG-POLL du pack ComfyUI : enregistre le tunnel ET sert un job.
 
-    Contrat partagé avec le pack (``aih/tunnel.py``) :
+    Contrat partagé avec le pack (``aih/draw_tunnel.py``) :
     ``Authorization: Bearer <clé API de l'utilisateur>`` (le Bearer de l'app
     fonctionne aussi), ``?wait=25&pack_id=<id>``. Le POLL VAUT ENREGISTREMENT
     du tunnel : ``user_id`` = ``g.user_id``, ``pack_id`` vient de la query,
@@ -1601,8 +1733,9 @@ def comfy_tunnel_result():
     """Résultat d'un job exécuté par le pack (tunnel inverse).
 
     Le corps est la FRAME RÉSULTAT ``{id,status,headers,body_b64,error}``.
-    Bornes : corps binaire ≤ :data:`tunnel_comfy.MAX_FRAME_BYTES` (au-delà :
-    413 ``tunnel_body_too_large``), en-têtes filtrés par liste blanche,
+    Bornes : corps binaire ≤ :data:`tunnel_comfy.MAX_RESPONSE_BYTES` (8 Mio
+    décodés — miroir du plafond de réponse du pack ; au-delà : 413
+    ``tunnel_response_too_large``), en-têtes filtrés par liste blanche,
     ``error`` ∈ {denied, local_timeout, too_large, null}. Le corps de la frame
     n'est JAMAIS journalisé.
 
@@ -1615,17 +1748,17 @@ def comfy_tunnel_result():
     if guard:
         return guard
 
-    # Marge : une frame de 16 Mio de corps fait ~21,4 Mio en base64.
-    limit = tunnel_comfy.MAX_FRAME_BYTES * 4 // 3 + 65536
+    # Marge : une frame de 8 Mio de corps fait ~10,7 Mio en base64.
+    limit = tunnel_comfy.MAX_RESPONSE_BYTES * 4 // 3 + 65536
     declared = request.content_length
     if declared is not None and declared > limit:
         return _json_error("Résultat de frame trop volumineux.", 413,
-                           REASON_TUNNEL_BODY_TOO_LARGE)
+                           REASON_TUNNEL_RESPONSE_TOO_LARGE)
     try:
         raw = _read_request_body(limit)
     except _TooLargeError:
         return _json_error("Résultat de frame trop volumineux.", 413,
-                           REASON_TUNNEL_BODY_TOO_LARGE)
+                           REASON_TUNNEL_RESPONSE_TOO_LARGE)
     try:
         frame = json.loads(raw.decode('utf-8', 'replace')) if raw else None
     except ValueError:
@@ -1637,8 +1770,8 @@ def comfy_tunnel_result():
         tunnel_comfy.post_result(g.user_id, frame)
     except tunnel_comfy.FrameTooLarge:
         logger.warning("[comfy] tunnel : frame résultat au-delà du plafond")
-        return _json_error("Corps de frame trop volumineux.", 413,
-                           REASON_TUNNEL_BODY_TOO_LARGE)
+        return _json_error("Corps de frame résultat trop volumineux.", 413,
+                           REASON_TUNNEL_RESPONSE_TOO_LARGE)
     except tunnel_comfy.FrameInvalid:
         logger.warning("[comfy] tunnel : frame résultat hors contrat")
         return _json_error("Frame résultat hors contrat.", 400, REASON_BAD_REQUEST)
@@ -1964,9 +2097,9 @@ def _mime_octets(octets):
 def comfy_monitor():
     """Instantané de monitoring du pack, relayé VERBATIM à l'app compagnon.
 
-    Contrairement aux routes de la page de dessin (le jeton à usage unique EST
-    la capacité), le monitoring décrit la MACHINE : il exige donc le Bearer de
-    l'app (``_login_required``).
+    Contrairement aux routes de dessin (le jeton de session EST la capacité),
+    le monitoring décrit la MACHINE : il exige donc le Bearer de l'app
+    (``_login_required``).
 
     Le corps JSON du pack (``{queue, system, gpu, preview, last_runs}``) revient
     tel quel, sans aucun en-tête du pack ; le relais met l'instantané en cache
@@ -2004,8 +2137,9 @@ def comfy_monitor():
             logger.warning("[comfy] monitoring : %s", exc.reason)
             return _json_error(exc.message, exc.status, exc.reason)
         if payload is None and (not base or target['host_error']):
-            return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
-                               REASON_TUNNEL_TIMEOUT)
+            reason, message = _tunnel_diagnosis(target.get('user_id'))
+            logger.warning("[comfy] monitoring : %s", reason)
+            return _json_error(message, 504, reason)
 
     if payload is None:
         host_err = runtime_host_error(base, source)
@@ -2078,8 +2212,9 @@ def comfy_monitor_preview():
             logger.warning("[comfy] prévisualisation : %s", exc.reason)
             return _json_error(exc.message, exc.status, exc.reason)
         if payload is None and (not base or target['host_error']):
-            return _json_error("Le serveur ComfyUI n'a pas répondu à temps.", 504,
-                               REASON_TUNNEL_TIMEOUT)
+            reason, message = _tunnel_diagnosis(target.get('user_id'))
+            logger.warning("[comfy] prévisualisation : %s", reason)
+            return _json_error(message, 504, reason)
 
     if payload is None:
         host_err = runtime_host_error(base, source)
