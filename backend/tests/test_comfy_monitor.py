@@ -25,7 +25,10 @@ Contrôles négatifs par mutation — chacun DOIT faire rougir ce fichier :
   M8 503 non géré (base vide)           → test_non_configure_*.
 """
 
+import base64
+import json
 import logging
+import threading
 
 import pytest
 import requests
@@ -461,3 +464,105 @@ def test_jeton_mcp_masque_s_il_traine_dans_le_json_du_pack(client, spy, auth_hea
     assert resp.status_code == 200
     assert MCP_TOKEN not in resp.get_data(as_text=True)
     assert resp.get_json()["note"] == "jeton ••••"
+
+
+# ── 6. Monitoring par le TUNNEL (pack derrière un NAT) ─────────────────
+
+
+def _drop_user_relays(user_id):
+    """Aucune URL ComfyUI par utilisateur : le tunnel est le SEUL chemin."""
+    conn = get_db()
+    try:
+        conn.execute("DELETE FROM comfy_relays WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM comfy_draw_links WHERE user_id = ?", (user_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _register_tunnel(client, headers, pack_id="pack-companion"):
+    """Enregistre le tunnel du pack SANS job (poll ``wait=0`` → 204)."""
+    resp = client.get(f"/api/comfy/tunnel/poll?wait=0&pack_id={pack_id}",
+                      headers=headers)
+    assert resp.status_code == 204
+
+
+class _PackPermanent(threading.Thread):
+    """Simule le pack PERMANENT : long-polle, exécute la frame, poste le résultat."""
+
+    def __init__(self, client, headers, body, pack_id="pack-companion",
+                 content_type="application/json", wait=5):
+        super().__init__(daemon=True)
+        self.client = client
+        self.headers = headers
+        self.body = body.encode("utf-8") if isinstance(body, str) else body
+        self.pack_id = pack_id
+        self.content_type = content_type
+        self.wait = wait
+        self.frame = None
+        self.error = None
+
+    def run(self):
+        try:
+            resp = self.client.get(
+                f"/api/comfy/tunnel/poll?wait={self.wait}&pack_id={self.pack_id}",
+                headers=self.headers)
+            if resp.status_code != 200:
+                return
+            self.frame = resp.get_json()
+            self.client.post("/api/comfy/tunnel/result", headers=self.headers,
+                             json={
+                                 "id": self.frame["id"],
+                                 "status": 200,
+                                 "headers": {"Content-Type": self.content_type},
+                                 "body_b64": base64.b64encode(self.body).decode("ascii"),
+                                 "error": None,
+                             })
+        except Exception as exc:  # pragma: no cover - remonté par le test
+            self.error = exc
+
+
+def test_un_tunnel_actif_sert_le_monitoring_sans_aucune_config(
+        client, spy, auth_headers):
+    """RÉGRESSION (onglet Monitoring hors dessin) : le tunnel PERMANENT suffit.
+
+    Cas réel : le pack est derrière un NAT (son URL http privée serait refusée
+    → 403 ``host_forbidden``) et AUCUN ``comfy_relays`` n'est configuré. Le pack
+    ouvre son tunnel dès son démarrage (sans session de dessin) et la frame
+    ``GET /aih/monitor`` — whitelistée côté pack — ramène l'instantané.
+    """
+    _drop_user_relays("app-companion")
+    _register_tunnel(client, auth_headers)
+    pack = _PackPermanent(client, auth_headers, INSTANTANE)
+    pack.start()
+
+    resp = client.get("/api/comfy/monitor", headers=auth_headers)
+
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert resp.get_json() == json.loads(INSTANTANE)
+    assert spy == [], "aucun appel HTTP direct : tout passe par le tunnel"
+    pack.join(timeout=5)
+    assert pack.error is None
+    assert pack.frame is not None
+    assert pack.frame["method"] == "GET"
+    assert pack.frame["path"] == "/aih/monitor"
+    assert pack.frame["query"] == {}
+
+
+def test_un_tunnel_actif_sert_la_previsualisation_sans_aucune_config(
+        client, spy, auth_headers):
+    """Idem pour la dernière trame de prévisualisation (octets + type mime)."""
+    _drop_user_relays("app-companion")
+    _register_tunnel(client, auth_headers)
+    pack = _PackPermanent(client, auth_headers, JPEG, content_type="image/jpeg")
+    pack.start()
+
+    resp = client.get("/api/comfy/monitor/preview", headers=auth_headers)
+
+    assert resp.status_code == 200
+    assert resp.get_data() == JPEG
+    assert resp.headers["Content-Type"].startswith("image/jpeg")
+    assert spy == [], "aucun appel HTTP direct"
+    pack.join(timeout=5)
+    assert pack.error is None
+    assert pack.frame["path"] == "/aih/monitor/preview"

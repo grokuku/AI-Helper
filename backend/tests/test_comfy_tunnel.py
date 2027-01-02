@@ -909,6 +909,38 @@ def test_tunnel_purge_apres_inactivite(client, make_token, monkeypatch):
     assert tunnel_comfy.tunnel_status("u-purge")["active"] is False
 
 
+def test_un_tunnel_permanent_n_est_jamais_purge_pendant_son_long_poll(
+        client, make_token, monkeypatch):
+    """Le tunnel PERMANENT du pack ne doit pas être purgé entre deux polls.
+
+    ``last_seen`` est remis à jour PENDANT toute l'attente du long-poll (au plus
+    une seconde d'écart) : un TTL volontairement minuscule (1,5 s) ne suffit
+    donc pas à purger un pack vivant, même sur un ``wait`` de 4 s.
+    """
+    import tunnel_comfy
+
+    headers = _bearer(make_token, "u-permanent")
+    monkeypatch.setattr(tunnel_comfy, "INACTIVE_TTL_S", 1.5)
+    holder = {}
+
+    def _long_poll():
+        holder["resp"] = client.get(
+            "/api/comfy/tunnel/poll?wait=4&pack_id=pack-permanent",
+            headers=headers)
+
+    thread = threading.Thread(target=_long_poll, daemon=True)
+    thread.start()
+    assert _wait_for(lambda: _pollers("u-permanent") >= 1)
+    # 2,2 s d'attente = bien plus que le TTL (1,5 s) : sans le rafraîchissement
+    # de ``last_seen``, le tunnel serait purgé et redeviendrait inactif.
+    time.sleep(2.2)
+    assert tunnel_comfy.tunnel_active("u-permanent") is True
+    assert tunnel_comfy.tunnel_status("u-permanent")["polling"] is True
+    thread.join(timeout=6)
+    assert holder["resp"].status_code == 204
+    assert tunnel_comfy.tunnel_active("u-permanent") is True
+
+
 # ── 8. Contrat de l'APP NATIVE par le TUNNEL ───────────────────────────
 #
 # Le pack a supprimé sa page web : l'app appelle /draw/<jeton>/image (ouverture

@@ -81,8 +81,14 @@ RESULT_HEADERS = (
 MAX_QUEUE = 8
 #: Durée de vie d'un job (secondes) : en file ou livré, il est jeté après ça.
 JOB_TTL_S = 30.0
-#: Un tunnel sans poll depuis ce délai est purgé (secondes). Le long-poll dure
-#: au plus :data:`MAX_POLL_WAIT_S` : un pack vivant repolle bien avant.
+#: Un tunnel sans poll depuis ce délai est purgé (secondes) : c'est le filet de
+#: sécurité d'un pack MORT (process tué, réseau coupé). Un pack VIVANT ne peut
+#: pas être purgé : ``last_seen`` est remis à jour pendant toute l'attente du
+#: long-poll (au moins une fois par seconde) ET à sa sortie, si bien qu'un
+#: tunnel PERMANENT (``wait`` = 25 s, re-poll immédiat après un 204) ne laisse
+#: jamais plus d'une seconde d'écart. Le seul trou est l'exécution d'une frame
+#: chez le pack : bornée à 30 s (``deadline_ms``) + 10 s de dépôt du résultat,
+#: donc très en-dessous de :data:`INACTIVE_TTL_S`.
 INACTIVE_TTL_S = 60.0
 #: Attente maximale d'un long-poll (secondes) — borne défensive de ``wait``.
 MAX_POLL_WAIT_S = 25.0

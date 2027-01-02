@@ -1485,6 +1485,8 @@
       no_loopback: "serveur local ComfyUI introuvable dans le pack",
       api_refused: "clé API refusée par AI-Helper (401/403)",
       no_loop: "aucune boucle d'événements disponible dans le pack",
+      // Hérité : le tunnel du pack est désormais PERMANENT (il ne s'arrête plus
+      // avec la dernière session de dessin) — gardé pour un pack plus ancien.
       idle: "plus aucune session de dessin ouverte dans le pack"
     };
 
